@@ -243,3 +243,20 @@ fn debug_output_redacts_receiver_capability() {
     assert!(debug.contains("<redacted>"));
     assert!(!debug.contains(&"44".repeat(32)));
 }
+
+#[test]
+fn single_buffer_matches_v2_header_and_payload_layout() {
+    for frame in frames() {
+        if matches!(frame, ManifestV2Frame::Offer(_)) {
+            continue;
+        }
+        let mut payload = Vec::new();
+        let kind = encode_payload(&frame, &mut payload).unwrap();
+        let mut expected = MAGIC.to_vec();
+        expected.extend_from_slice(&MANIFEST_V2_PROTOCOL_VERSION.to_be_bytes());
+        expected.extend_from_slice(&(kind as u16).to_be_bytes());
+        expected.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        expected.extend_from_slice(&payload);
+        assert_eq!(encode_manifest_v2_frame(&frame).unwrap(), expected);
+    }
+}

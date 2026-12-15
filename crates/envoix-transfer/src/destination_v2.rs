@@ -781,10 +781,15 @@ impl LocalDestinationProviderV2 {
         for (entry_id, next_plaintext_block, plaintext_bytes, payload_complete) in
             ledger.pending_payload_boundaries()
         {
+            let entry = &self.manifest.entries[entry_id as usize];
             if next_plaintext_block == 0 && !payload_complete {
+                // The first write may have reached disk before its checkpoint.
+                // No payload bytes have been committed for this entry yet.
+                if entry.kind == ManifestEntryKindV2::RegularFile {
+                    self.retire_staged_file(entry_id).await?;
+                }
                 continue;
             }
-            let entry = &self.manifest.entries[entry_id as usize];
             let root_state = &self.save_ledger.roots[entry.root_id as usize];
             if matches!(
                 root_state,
@@ -799,6 +804,11 @@ impl LocalDestinationProviderV2 {
                 continue;
             }
             let path = &self.entry_paths[entry_id as usize];
+            if entry.kind == ManifestEntryKindV2::Directory {
+                // A completed directory has no byte boundary. Restore it before its children.
+                fs::create_dir_all(path).await?;
+                continue;
+            }
             let boundary_is_owned = match fs::metadata(path).await {
                 Ok(metadata) => metadata.is_file() && metadata.len() == plaintext_bytes,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
@@ -807,14 +817,21 @@ impl LocalDestinationProviderV2 {
             if boundary_is_owned {
                 continue;
             }
-            match fs::remove_file(path).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
+            self.retire_staged_file(entry_id).await?;
             ledger
                 .reset_payload_checkpoint(&self.manifest, entry_id, store)
                 .await?;
+        }
+        Ok(())
+    }
+
+    async fn retire_staged_file(&mut self, entry_id: u32) -> Result<(), ManifestV2DataError> {
+        self.payloads.remove(&entry_id);
+        let path = &self.entry_paths[entry_id as usize];
+        match fs::remove_file(path).await {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
         Ok(())
     }
@@ -1335,14 +1352,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
     }
 
     async fn retire_payload(&mut self, entry: &ManifestEntryV2) -> Result<(), ManifestV2DataError> {
-        self.payloads.remove(&entry.entry_id);
-        let path = &self.entry_paths[entry.entry_id as usize];
-        match fs::remove_file(path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        Ok(())
+        self.retire_staged_file(entry.entry_id).await
     }
 }
 

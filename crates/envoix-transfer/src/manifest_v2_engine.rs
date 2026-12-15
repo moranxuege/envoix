@@ -343,6 +343,10 @@ impl ReceiverDataPlaneLedgerV2 {
             .iter()
             .filter(|entry| {
                 entry.result.is_none()
+                    && entry.arbiter != EntryArbiterV2::ReuseChosen
+                    && (entry.start.is_some()
+                        || entry.next_plaintext_block > 0
+                        || entry.completion.is_some())
                     && self.accept.entry_plans[entry.entry_id as usize].disposition
                         == EntryDispositionV2::ReceivePayload
             })
@@ -1125,7 +1129,7 @@ where
                     block_index,
                     plaintext_offset,
                     plaintext_length: length as u32,
-                    encoded_bytes: encode_block(encoding, &bytes)?,
+                    encoded_bytes: encode_block(encoding, bytes)?,
                 })
                 .await?;
             if let Some(frame) = response {
@@ -1440,8 +1444,8 @@ where
                 let start = ledger.entries[checkpoint_index].start.ok_or_else(|| {
                     ManifestV2DataError::InvalidLedger("entry start is missing".into())
                 })?;
-                let plaintext_block = decode_block(start.encoding, &block)?;
-                sink.write_block(entry, &plaintext_block).await?;
+                let block = decode_block(start.encoding, block)?;
+                sink.write_block(entry, &block).await?;
                 let checkpoint = &mut ledger.entries[checkpoint_index];
                 checkpoint.next_plaintext_block = checkpoint
                     .next_plaintext_block
@@ -1538,12 +1542,9 @@ where
                 return Err(error);
             }
             ledger.entries[checkpoint_index].arbiter = EntryArbiterV2::PayloadCompleteChosen;
-            store.save(ledger).await?;
         }
     }
-    ledger.entries[checkpoint_index].completion = Some(completion);
-    store.save(ledger).await?;
-    Ok(())
+    store.save(ledger).await
 }
 
 async fn retire_mismatch<S>(
@@ -1949,11 +1950,11 @@ async fn legacy_entry_encoding(
 
 fn encode_block(
     encoding: EntryEncodingV2,
-    plaintext: &[u8],
+    plaintext: Vec<u8>,
 ) -> Result<Vec<u8>, ManifestV2DataError> {
     let encoded = match encoding {
-        EntryEncodingV2::Identity => Ok(plaintext.to_vec()),
-        EntryEncodingV2::Zstd => zstd::bulk::compress(plaintext, ZSTD_COMPRESSION_LEVEL)
+        EntryEncodingV2::Identity => Ok(plaintext),
+        EntryEncodingV2::Zstd => zstd::bulk::compress(&plaintext, ZSTD_COMPRESSION_LEVEL)
             .map_err(|_| ManifestV2DataError::InvalidCompressedBlock),
     }?;
     if encoded.is_empty() || encoded.len() > MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES as usize {
@@ -1964,20 +1965,20 @@ fn encode_block(
 
 fn decode_block(
     encoding: EntryEncodingV2,
-    block: &EntryBlockV2,
+    mut block: EntryBlockV2,
 ) -> Result<EntryBlockV2, ManifestV2DataError> {
     let expected = block.plaintext_length as usize;
-    let plaintext = match encoding {
-        EntryEncodingV2::Identity => block.encoded_bytes.clone(),
-        EntryEncodingV2::Zstd => zstd::bulk::decompress(&block.encoded_bytes, expected)
-            .map_err(|_| ManifestV2DataError::InvalidCompressedBlock)?,
-    };
-    if plaintext.len() != expected {
+    match encoding {
+        EntryEncodingV2::Identity => {}
+        EntryEncodingV2::Zstd => {
+            block.encoded_bytes = zstd::bulk::decompress(&block.encoded_bytes, expected)
+                .map_err(|_| ManifestV2DataError::InvalidCompressedBlock)?;
+        }
+    }
+    if block.encoded_bytes.len() != expected {
         return Err(ManifestV2DataError::InvalidCompressedBlock);
     }
-    let mut decoded = block.clone();
-    decoded.encoded_bytes = plaintext;
-    Ok(decoded)
+    Ok(block)
 }
 
 fn set_or_equal_digest(

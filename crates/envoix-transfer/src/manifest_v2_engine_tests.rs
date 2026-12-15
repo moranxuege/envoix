@@ -571,3 +571,135 @@ fn sender_rejects_a_result_digest_that_differs_from_entry_complete() {
         Err(ManifestV2DataError::FinalMismatch)
     ));
 }
+
+#[tokio::test]
+async fn resume_discards_first_block_synced_before_checkpoint() {
+    check_first_block_restart(false).await;
+}
+
+#[tokio::test]
+async fn resume_preserves_parent_directory_after_first_block_crash() {
+    check_first_block_restart(true).await;
+}
+
+async fn check_first_block_restart(in_directory: bool) {
+    use crate::test_support::FILE_BYTES;
+
+    let temporary = tempdir().unwrap();
+    let offer = if in_directory {
+        let folder = temporary.path().join("folder");
+        fs::create_dir(&folder).await.unwrap();
+        fs::write(folder.join("report.txt"), FILE_BYTES)
+            .await
+            .unwrap();
+        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+        job.add_local_path(folder).await.unwrap();
+        job.prepare_all().await.unwrap();
+        build_manifest_offer_v2(job.seal_for_send().unwrap().clone()).unwrap()
+    } else {
+        offer()
+    };
+    let plan = DestinationWritePlanV2::create(
+        &offer,
+        DestinationRequestV2 {
+            target_directory: temporary.path().join("received"),
+            copy_staging_directory: None,
+            decision: DestinationDecisionV2::UseDirectSave,
+            target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES * 4),
+            staging_allocatable_bytes: None,
+            stable_object_identity: true,
+            exceptional_transfer_approved: false,
+            preplanned_root_names: None,
+        },
+    )
+    .await
+    .unwrap();
+    let accept = plan.create_initial_accept(&offer).unwrap();
+    let identity = accept.identity;
+    let file_index = usize::from(in_directory);
+    let entry = &offer.manifest.entries[file_index];
+    let start = EntryStartV2 {
+        identity,
+        entry_id: entry.entry_id,
+        encoding: EntryEncodingV2::Identity,
+        plaintext_block_bytes: DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
+    };
+    let block = EntryBlockV2 {
+        identity,
+        entry_id: entry.entry_id,
+        block_index: 0,
+        plaintext_offset: 0,
+        plaintext_length: FILE_BYTES.len() as u32,
+        encoded_bytes: FILE_BYTES.to_vec(),
+    };
+    let store = ReceiverDataPlaneStoreV2::new(temporary.path().join("data"));
+    {
+        let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
+        let mut sink = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
+            .await
+            .unwrap();
+        if in_directory {
+            sink.stage_directory(&offer.manifest.entries[0])
+                .await
+                .unwrap();
+            let parent = &mut ledger.entries[0];
+            parent.start = Some(EntryStartV2 {
+                entry_id: 0,
+                ..start
+            });
+            parent.arbiter = EntryArbiterV2::PayloadCompleteChosen;
+            parent.completion = Some(EntryCompleteV2 {
+                identity,
+                entry_id: 0,
+                final_size: 0,
+                final_digest: empty_digest(),
+                completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+            });
+        }
+        ledger.entries[file_index].start = Some(start);
+        store.save(&ledger).await.unwrap();
+        sink.begin_entry(entry, start, 0).await.unwrap();
+        sink.write_block(entry, &block).await.unwrap();
+        // Crash after sync_data but before the first block checkpoint.
+    }
+
+    let mut ledger = store.load(identity).await.unwrap().unwrap();
+    ledger.validate(&offer.manifest).unwrap();
+    let mut sink = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    sink.reconcile_resume(&mut ledger, &store).await.unwrap();
+    assert_eq!(
+        ledger.resume_status().entries[file_index].next_plaintext_block,
+        0
+    );
+    sink.begin_entry(entry, start, 0).await.unwrap();
+    sink.write_block(entry, &block).await.unwrap();
+    sink.verify_payload(entry, ContentDigestV2(*blake3::hash(FILE_BYTES).as_bytes()))
+        .await
+        .unwrap();
+}
+
+#[test]
+fn identity_block_reuses_storage_and_validates_length() {
+    let bytes = crate::test_support::FILE_BYTES.to_vec();
+    let original = bytes.as_ptr();
+    let encoded_bytes = encode_block(EntryEncodingV2::Identity, bytes).unwrap();
+    assert_eq!(encoded_bytes.as_ptr(), original);
+    let block = EntryBlockV2 {
+        identity: accept(&offer()).identity,
+        entry_id: 0,
+        block_index: 0,
+        plaintext_offset: 0,
+        plaintext_length: encoded_bytes.len() as u32,
+        encoded_bytes,
+    };
+    let mut decoded = decode_block(EntryEncodingV2::Identity, block).unwrap();
+    assert_eq!(decoded.encoded_bytes.as_ptr(), original);
+    assert_eq!(decoded.encoded_bytes, crate::test_support::FILE_BYTES);
+    decoded.plaintext_length += 1;
+    assert!(matches!(
+        decode_block(EntryEncodingV2::Identity, decoded),
+        Err(ManifestV2DataError::InvalidCompressedBlock)
+    ));
+}

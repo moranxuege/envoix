@@ -390,20 +390,31 @@ pub fn encode_manifest_v2_frame(
             .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()));
     }
 
-    let mut payload = Vec::new();
-    let frame_type = encode_payload(frame, &mut payload)?;
-    let maximum = maximum_payload_bytes(frame_type)?;
-    if payload.len() > maximum {
+    // Reserve the header in the same allocation as the payload. Validate the
+    // block bound before using its length as a capacity hint.
+    let capacity = match frame {
+        ManifestV2Frame::EntryBlock(block)
+            if block.encoded_bytes.len() <= MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES as usize =>
+        {
+            HEADER_BYTES + ENTRY_BLOCK_FIXED_PAYLOAD_BYTES + block.encoded_bytes.len()
+        }
+        _ => HEADER_BYTES,
+    };
+    let mut encoded = Vec::with_capacity(capacity);
+    encoded.extend_from_slice(MAGIC);
+    encoded.extend_from_slice(&MANIFEST_V2_PROTOCOL_VERSION.to_be_bytes());
+    let type_offset = encoded.len();
+    let length_offset = type_offset + std::mem::size_of::<u16>();
+    encoded.resize(HEADER_BYTES, 0);
+    let frame_type = encode_payload(frame, &mut encoded)?;
+    let payload_len = encoded.len() - HEADER_BYTES;
+    if payload_len > maximum_payload_bytes(frame_type)? {
         return Err(ManifestV2FrameCodecError::FrameTooLarge);
     }
     let payload_length =
-        u32::try_from(payload.len()).map_err(|_| ManifestV2FrameCodecError::FrameTooLarge)?;
-    let mut encoded = Vec::with_capacity(HEADER_BYTES + payload.len());
-    encoded.extend_from_slice(MAGIC);
-    encoded.extend_from_slice(&MANIFEST_V2_PROTOCOL_VERSION.to_be_bytes());
-    encoded.extend_from_slice(&(frame_type as u16).to_be_bytes());
-    encoded.extend_from_slice(&payload_length.to_be_bytes());
-    encoded.extend_from_slice(&payload);
+        u32::try_from(payload_len).map_err(|_| ManifestV2FrameCodecError::FrameTooLarge)?;
+    encoded[type_offset..length_offset].copy_from_slice(&(frame_type as u16).to_be_bytes());
+    encoded[length_offset..HEADER_BYTES].copy_from_slice(&payload_length.to_be_bytes());
     Ok(encoded)
 }
 
