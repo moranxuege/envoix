@@ -402,6 +402,7 @@ pub struct FfiAgentStatus {
 pub enum FfiAgentControlTransport {
     UnixSocket,
     WindowsNamedPipe,
+    InProcess,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
@@ -1116,6 +1117,7 @@ fn ffi_diagnostics(diagnostics: AgentDiagnostics) -> FfiAgentDiagnostics {
         engine_schema_version: diagnostics.engine_schema_version,
         platform: diagnostics.platform,
         control_transport: match diagnostics.control_transport {
+            AgentControlTransport::InProcess => FfiAgentControlTransport::InProcess,
             AgentControlTransport::UnixSocket => FfiAgentControlTransport::UnixSocket,
             AgentControlTransport::WindowsNamedPipe => FfiAgentControlTransport::WindowsNamedPipe,
         },

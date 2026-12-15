@@ -115,11 +115,6 @@ pub struct AgentHostConfiguration {
 
 impl AgentHostConfiguration {
     fn validate(&self) -> Result<(), AgentHostError> {
-        if !self.state_directory.is_absolute() || !self.inbox_directory.is_absolute() {
-            return Err(AgentHostError::invalid_configuration(
-                "Agent state and Inbox directories must be absolute",
-            ));
-        }
         #[cfg(unix)]
         if !self.control_endpoint.is_absolute() {
             return Err(AgentHostError::invalid_configuration(
@@ -129,6 +124,15 @@ impl AgentHostConfiguration {
         #[cfg(windows)]
         validate_windows_pipe_endpoint(&self.control_endpoint)
             .map_err(AgentHostError::invalid_configuration)?;
+        self.validate_runtime()
+    }
+
+    fn validate_runtime(&self) -> Result<(), AgentHostError> {
+        if !self.state_directory.is_absolute() || !self.inbox_directory.is_absolute() {
+            return Err(AgentHostError::invalid_configuration(
+                "Agent state and Inbox directories must be absolute",
+            ));
+        }
         let device_name = self.device_name.trim();
         if device_name != self.device_name
             || device_name.is_empty()
@@ -385,6 +389,13 @@ impl AgentHost {
             return Ok(());
         }
         let lifecycle = self.lifecycle.clone();
+        let runtime = self.open_runtime()?;
+        let result = serve(runtime.clone(), &lifecycle).await;
+        shutdown_background_tasks(&runtime).await;
+        result
+    }
+
+    fn open_runtime(self) -> Result<Arc<AgentRuntime>> {
         create_private_directory(&self.config.state_directory)?;
         let preferences = load_agent_preferences(
             &self.config.state_directory,
@@ -420,9 +431,75 @@ impl AgentHost {
             spawn_remembered_receiver(runtime.clone(), device_id);
         }
 
-        let result = serve(runtime.clone(), &lifecycle).await;
-        shutdown_background_tasks(&runtime).await;
-        result
+        Ok(runtime)
+    }
+}
+
+/// An application-owned engine. Keep the Tokio executor running until shutdown.
+pub struct EnvoixRuntime {
+    inner: Arc<AgentRuntime>,
+}
+
+impl EnvoixRuntime {
+    /// Open the existing desktop store without binding a control endpoint.
+    /// Only a missing settings file permits first-run defaults.
+    pub fn open_desktop(
+        state: &Path,
+        settings_path: &Path,
+        default_name: &str,
+    ) -> Result<Self, AgentHostError> {
+        tokio::runtime::Handle::try_current().map_err(AgentHostError::invalid_configuration)?;
+        let settings = if settings_path
+            .try_exists()
+            .map_err(AgentHostError::invalid_configuration)?
+        {
+            read_agent_settings(settings_path).map_err(AgentHostError::invalid_configuration)?
+        } else {
+            AgentSettings {
+                version: envoix_client::product::AGENT_SETTINGS_VERSION,
+                device_name: default_name.into(),
+                inbox_directory: state.join("inbox"),
+                broker: DEFAULT_RENDEZVOUS_BROKER.to_string(),
+                relay: Some(DEFAULT_RELAY_URL.to_string()),
+            }
+        };
+        let config = AgentHostConfiguration {
+            state_directory: state.into(),
+            inbox_directory: settings.inbox_directory,
+            control_endpoint: PathBuf::new(),
+            device_name: settings.device_name,
+            broker: settings.broker,
+            relay: settings.relay,
+        };
+        config.validate_runtime()?;
+        let client = agent_client(None).map_err(AgentHostError::invalid_configuration)?;
+        let inner = AgentHost::with_desktop_vault(config, client)
+            .open_runtime()
+            .map_err(AgentHostError::from_runtime)?;
+        Ok(Self { inner })
+    }
+
+    pub async fn call(&self, request: AgentRequest) -> AgentResponse {
+        if let Err(error) = request.validate() {
+            return AgentResponse::error("invalid_request", error.to_string());
+        }
+        dispatch(
+            self.inner.clone(),
+            request,
+            AgentControlTransport::InProcess,
+        )
+        .await
+    }
+
+    /// Cancel network work and drain tracked tasks before releasing the store.
+    pub async fn shutdown(self) {
+        shutdown_background_tasks(&self.inner).await;
+    }
+}
+
+impl Drop for EnvoixRuntime {
+    fn drop(&mut self) {
+        self.inner.shutdown.cancel();
     }
 }
 
@@ -890,13 +967,9 @@ impl AgentRuntime {
         })
     }
 
-    fn diagnostics(&self) -> Result<AgentDiagnostics> {
+    fn diagnostics(&self, control_transport: AgentControlTransport) -> Result<AgentDiagnostics> {
         let store = lock(&self.store)?;
         let engine = store.engine_snapshot();
-        #[cfg(unix)]
-        let control_transport = AgentControlTransport::UnixSocket;
-        #[cfg(windows)]
-        let control_transport = AgentControlTransport::WindowsNamedPipe;
         Ok(AgentDiagnostics {
             agent_protocol_version: AGENT_PROTOCOL_VERSION,
             application_contract_version: envoix_client::APPLICATION_CONTRACT_VERSION,
@@ -1922,7 +1995,19 @@ fn decode_request(bytes: &[u8]) -> Result<AgentRequestEnvelope, RequestDecodeErr
 }
 
 async fn handle_request(runtime: Arc<AgentRuntime>, request: AgentRequest) -> AgentResponse {
-    match handle_request_result(runtime, request).await {
+    #[cfg(unix)]
+    let control_transport = AgentControlTransport::UnixSocket;
+    #[cfg(windows)]
+    let control_transport = AgentControlTransport::WindowsNamedPipe;
+    dispatch(runtime, request, control_transport).await
+}
+
+async fn dispatch(
+    runtime: Arc<AgentRuntime>,
+    request: AgentRequest,
+    control_transport: AgentControlTransport,
+) -> AgentResponse {
+    match handle_request_result(runtime, request, control_transport).await {
         Ok(response) => response,
         Err(error) => AgentResponse::error("operation_failed", format!("{error:#}")),
     }
@@ -1931,6 +2016,7 @@ async fn handle_request(runtime: Arc<AgentRuntime>, request: AgentRequest) -> Ag
 async fn handle_request_result(
     runtime: Arc<AgentRuntime>,
     request: AgentRequest,
+    control_transport: AgentControlTransport,
 ) -> Result<AgentResponse> {
     match request {
         AgentRequest::Status => Ok(AgentResponse::Status {
@@ -2020,7 +2106,7 @@ async fn handle_request_result(
             item: lock(&runtime.store)?.latest_inbox(),
         }),
         AgentRequest::Diagnostics => Ok(AgentResponse::Diagnostics {
-            diagnostics: runtime.diagnostics()?,
+            diagnostics: runtime.diagnostics(control_transport)?,
         }),
         AgentRequest::Pair { label } => begin_pairing(runtime, label).await,
         AgentRequest::JoinPairing { pairing } => join_pairing(runtime, pairing).await,
@@ -4859,6 +4945,74 @@ mod tests {
         let mut credential = b"ENVR\x01".to_vec();
         credential.extend_from_slice(&[0x42; 32]);
         credential
+    }
+
+    #[tokio::test]
+    async fn in_process_runtime_preserves_managed_settings_and_rejects_corruption() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let path = directory.path().join("agent.json");
+        let open = || EnvoixRuntime::open_desktop(&state, &path, "first-run");
+        fs::write(&path, b"{").unwrap();
+        assert_eq!(
+            open().err().unwrap().code(),
+            AgentHostErrorCode::InvalidConfiguration
+        );
+        assert!(!state.exists());
+
+        let settings = AgentSettings {
+            version: envoix_client::product::AGENT_SETTINGS_VERSION,
+            device_name: "existing".into(),
+            inbox_directory: directory.path().join("legacy-inbox"),
+            broker: DEFAULT_RENDEZVOUS_BROKER.into(),
+            relay: None,
+        };
+        fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let runtime = open().unwrap();
+        let AgentResponse::Status { status } = runtime.call(AgentRequest::Status).await else {
+            panic!("runtime did not return status");
+        };
+        assert_eq!(status.device_name, settings.device_name);
+        assert_eq!(
+            status.inbox_directory,
+            settings.inbox_directory.display().to_string()
+        );
+        assert_eq!(status.relay, None);
+        runtime.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn in_process_runtime_validates_requests_and_releases_state_on_quit() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let inbox = directory.path().join("new-inbox");
+        let settings = state.join("config/agent.json");
+        let open = || EnvoixRuntime::open_desktop(&state, &settings, "runtime-test");
+        let runtime = open().unwrap();
+        assert!(!state.join("agent.sock").exists());
+        assert_eq!(
+            open().err().unwrap().code(),
+            AgentHostErrorCode::StateAlreadyOwned
+        );
+        assert!(matches!(runtime.call(AgentRequest::Diagnostics).await,
+            AgentResponse::Diagnostics { diagnostics } if diagnostics.control_transport == AgentControlTransport::InProcess));
+        assert!(
+            matches!(runtime.call(AgentRequest::SetInboxDirectory { path: "relative".into() }).await,
+            AgentResponse::Error { code, .. } if code == "invalid_request")
+        );
+        assert!(matches!(
+            runtime
+                .call(AgentRequest::SetInboxDirectory {
+                    path: inbox.clone()
+                })
+                .await,
+            AgentResponse::PreferencesUpdated { .. }
+        ));
+        runtime.shutdown().await;
+        let reopened = open().unwrap();
+        assert!(matches!(reopened.call(AgentRequest::Status).await,
+            AgentResponse::Status { status } if status.inbox_directory == inbox.canonicalize().unwrap().display().to_string()));
+        reopened.shutdown().await;
     }
 
     #[cfg(unix)]

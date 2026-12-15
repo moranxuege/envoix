@@ -304,7 +304,14 @@ impl AgentRequestEnvelope {
             ));
         }
         validate_request_id(self.request_id.clone())?;
-        match &self.request {
+        self.request.validate()
+    }
+}
+
+impl AgentRequest {
+    /// Shared request checks for IPC and direct calls inside the application.
+    pub fn validate(&self) -> io::Result<()> {
+        match self {
             AgentRequest::Events { after, .. } => after.validate()?,
             AgentRequest::JoinPairing { pairing } => pairing.validate()?,
             AgentRequest::UpdateDeviceRoute {
@@ -531,6 +538,7 @@ pub struct AgentStatus {
 pub enum AgentControlTransport {
     UnixSocket,
     WindowsNamedPipe,
+    InProcess,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
