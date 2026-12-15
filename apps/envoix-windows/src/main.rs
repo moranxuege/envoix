@@ -1,4 +1,4 @@
-//! Native Windows shell for the persistent per-user Envoix Agent.
+//! Native Windows application with an in-process Envoix runtime.
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -9,7 +9,8 @@ mod theme;
 
 #[cfg(windows)]
 mod app;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 mod controller;
 
 #[cfg(windows)]

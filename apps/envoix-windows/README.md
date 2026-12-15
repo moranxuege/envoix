@@ -1,13 +1,16 @@
 # Envoix for Windows
 
-`envoix-windows` is the graphical Windows shell for the persistent per-user
-Envoix Agent. It is a native Windows executable built from Rust and egui; it is
-not a web view and does not embed a second transfer Engine.
+`envoix-windows` hosts the Rust transfer runtime inside the egui application.
+The UI sends typed requests to a dedicated worker thread. While the window
+is open the worker drives network tasks even when there are no UI commands.
+Quitting cancels those tasks and releases the state directory. The next
+launch opens the same store, DPAPI credentials and Inbox preferences.
 
-The GUI uses the typed `AgentRequest`/`AgentResponse` contract over the
-owner-only Named Pipe. The Agent remains the only owner of durable Engine
-state, paired-device credentials, the Inbox, and active network sessions.
-Closing the GUI therefore does not stop queued or in-flight work.
+The GUI does not install or launch a service. For an existing installation,
+stop the standalone Agent with `envoix agent stop` before opening the GUI.
+The old scheduled task remains installed until explicitly removed. If another
+process owns the store, the UI reports the conflict and offers a retry.
+Existing `%LOCALAPPDATA%\Envoix\config\agent.json` settings are honored.
 
 ## Development
 
@@ -19,13 +22,10 @@ bash scripts/with-build-cache-guard.sh cargo.exe clippy --locked `
 bash scripts/with-build-cache-guard.sh cargo.exe test --locked `
   -p envoix-windows
 bash scripts/with-build-cache-guard.sh cargo.exe build --locked --release `
-  -p envoix-windows -p envoix-cli -p envoix-agent
+  -p envoix-windows
 ```
 
-Keep `envoix-windows.exe`, `envoix.exe`, and `envoix-agent.exe` together for a
-development run. The release bundle uses the equivalent architecture-suffixed
-names. If no Agent is reachable, the GUI can install and start that sibling
-CLI/Agent pair without elevation.
+The GUI can run on its own without sibling CLI or Agent executables.
 
 The interface loads an installed Microsoft YaHei or SimSun font as a CJK
 fallback. It never writes invitation material, verification codes, or raw
@@ -62,8 +62,10 @@ tests. Use a non-sensitive fixture and retain these observations together:
    Queued or 100% uploaded is not sufficient.
 4. On the receiver, reveal the saved Inbox root and compare its size and
    SHA-256 with the sender fixture.
-5. Repeat once after closing the GUI immediately after queueing, proving that
-   the per-user Agent, rather than the window, owns completion.
+5. Queue another transfer with the peer offline and exit the application.
+   Verify no Agent was launched. Bring the peer online and check that nothing
+   arrives until the application reopens. Check the original transfer ID and
+   verify the delivered hash.
 
 ### Authenticode and SmartScreen
 

@@ -1,19 +1,17 @@
-use std::path::{Path, PathBuf};
-use std::process::Command as ProcessCommand;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
-use envoix_client::agent_control::AgentControlClient;
+use envoix_agent::{AgentHostErrorCode, EnvoixRuntime};
 use envoix_client::model::Transfer;
+use envoix_client::product::default_agent_state_directory;
 use envoix_client::product::{
     AgentDiagnostics, AgentOfferDecision, AgentPairingInput, AgentPendingOffer, AgentRequest,
     AgentResponse, AgentStatus, AgentTransferPath, AgentTransferTelemetry, DeviceSummary,
     InboxItem,
 };
+use tokio::sync::{mpsc, oneshot};
 
-const WINDOWS_CLI_NAMES: [&str; 2] = ["envoix.exe", "envoix-cli-windows-x86_64.exe"];
-const WINDOWS_AGENT_NAMES: [&str; 2] = ["envoix-agent.exe", "envoix-agent-windows-x86_64.exe"];
-const WINDOWS_NO_CONSOLE: u32 = 0x0800_0000;
+const DASHBOARD_INBOX_LIMIT: usize = 50;
 const DEFAULT_WINDOWS_DEVICE_NAME: &str = "Envoix Windows";
 
 #[derive(Clone, Debug)]
@@ -42,9 +40,6 @@ pub(crate) enum Operation {
     RemoveTransfer,
     RevokeDevice,
     SetInboxDirectory,
-    InstallAgent,
-    StartAgent,
-    RestartAgent,
 }
 
 pub(crate) enum ControllerCommand {
@@ -53,40 +48,51 @@ pub(crate) enum ControllerCommand {
         operation: Operation,
         request: AgentRequest,
     },
-    Lifecycle(Operation),
 }
 
 pub(crate) enum ControllerEvent {
     Dashboard(Box<Result<Dashboard, String>>),
     Operation {
         operation: Operation,
-        result: Result<Option<AgentResponse>, String>,
+        result: Result<AgentResponse, String>,
     },
 }
 
-pub(crate) struct AgentController {
-    commands: Sender<ControllerCommand>,
+pub(crate) struct RuntimeController {
+    commands: mpsc::UnboundedSender<ControllerCommand>,
     events: Receiver<ControllerEvent>,
+    stop: Option<oneshot::Sender<()>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
-impl AgentController {
+impl RuntimeController {
     pub fn start(context: egui::Context) -> Self {
-        let (command_sender, command_receiver) = channel();
-        let (event_sender, event_receiver) = channel();
-        thread::Builder::new()
-            .name("envoix-windows-agent-control".to_owned())
-            .spawn(move || run_worker(command_receiver, event_sender, context))
-            .expect("start Envoix Agent control worker");
+        Self::start_with(context, open_runtime)
+    }
+
+    fn start_with(
+        context: egui::Context,
+        open: impl Fn() -> Result<EnvoixRuntime, String> + Send + 'static,
+    ) -> Self {
+        let (commands, receiver) = mpsc::unbounded_channel();
+        let (sender, events) = channel();
+        let (stop, stopped) = oneshot::channel();
+        let worker = thread::Builder::new()
+            .name("envoix-windows-runtime".to_owned())
+            .spawn(move || run_worker(receiver, sender, context, stopped, open))
+            .expect("start Envoix runtime worker");
         Self {
-            commands: command_sender,
-            events: event_receiver,
+            commands,
+            events,
+            stop: Some(stop),
+            worker: Some(worker),
         }
     }
 
     pub fn send(&self, command: ControllerCommand) -> Result<(), String> {
         self.commands
             .send(command)
-            .map_err(|_| "后台传输控制已经停止".to_owned())
+            .map_err(|_| "传输引擎已经停止".to_owned())
     }
 
     pub fn try_event(&self) -> Option<ControllerEvent> {
@@ -94,10 +100,38 @@ impl AgentController {
     }
 }
 
+impl Drop for RuntimeController {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn open_runtime() -> Result<EnvoixRuntime, String> {
+    let state = default_agent_state_directory().map_err(|error| error.to_string())?;
+    let settings = std::env::var_os("LOCALAPPDATA")
+        .filter(|value| !value.is_empty())
+        .map(std::path::PathBuf::from)
+        .ok_or("无法确定 Windows 用户配置目录")?
+        .join("Envoix/config/agent.json");
+    EnvoixRuntime::open_desktop(&state, &settings, DEFAULT_WINDOWS_DEVICE_NAME)
+        .map_err(|error| match error.code() {
+            AgentHostErrorCode::StateAlreadyOwned =>
+                "数据目录正在使用。请退出其他 Envoix 窗口，或使用 envoix agent stop 停止旧版服务后重试。".into(),
+            _ => format!("无法打开传输引擎：{error}"),
+        })
+}
+
 fn run_worker(
-    commands: Receiver<ControllerCommand>,
+    mut commands: mpsc::UnboundedReceiver<ControllerCommand>,
     events: Sender<ControllerEvent>,
     context: egui::Context,
+    stopped: oneshot::Receiver<()>,
+    open: impl Fn() -> Result<EnvoixRuntime, String>,
 ) {
     let runtime = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -106,57 +140,74 @@ fn run_worker(
         Ok(runtime) => runtime,
         Err(error) => {
             let _ = events.send(ControllerEvent::Dashboard(Box::new(Err(format!(
-                "无法启动后台传输控制：{error}"
+                "无法启动传输引擎：{error}"
             )))));
             context.request_repaint();
             return;
         }
     };
 
-    while let Ok(command) = commands.recv() {
-        let event = match command {
-            ControllerCommand::Refresh => {
-                ControllerEvent::Dashboard(Box::new(runtime.block_on(load_dashboard())))
+    runtime.block_on(async {
+        let mut engine = None;
+        let process = async {
+            while let Some(command) = commands.recv().await {
+                let ready = match &engine {
+                    Some(current) => Ok(current),
+                    None => open().map(|current| &*engine.insert(current)),
+                };
+                let event = match command {
+                    ControllerCommand::Refresh => {
+                        let dashboard = match ready {
+                            Ok(current) => load_dashboard(current).await,
+                            Err(error) => Err(error),
+                        };
+                        ControllerEvent::Dashboard(Box::new(dashboard))
+                    }
+                    ControllerCommand::Agent { operation, request } => {
+                        let result = match ready {
+                            Ok(current) => Ok(current.call(request).await),
+                            Err(error) => Err(error),
+                        };
+                        ControllerEvent::Operation { operation, result }
+                    }
+                };
+                if events.send(event).is_err() {
+                    break;
+                }
+                context.request_repaint();
             }
-            ControllerCommand::Agent { operation, request } => ControllerEvent::Operation {
-                operation,
-                result: runtime.block_on(call_agent(request)).map(Some),
-            },
-            ControllerCommand::Lifecycle(operation) => ControllerEvent::Operation {
-                operation,
-                result: run_lifecycle(operation).map(|_| None),
-            },
         };
-        if events.send(event).is_err() {
-            return;
+        // Drive network tasks while the UI is idle and interrupt pending calls on quit.
+        tokio::select! {
+            biased;
+            _ = stopped => {},
+            _ = process => {},
         }
-        context.request_repaint();
-    }
+        if let Some(engine) = engine {
+            engine.shutdown().await;
+        }
+    });
 }
 
-async fn call_agent(request: AgentRequest) -> Result<AgentResponse, String> {
-    let client = AgentControlClient::for_current_user()
-        .map_err(|error| format!("无法确定后台服务接口：{error}"))?;
-    client
-        .call(request)
+async fn load_dashboard(engine: &EnvoixRuntime) -> Result<Dashboard, String> {
+    let snapshot = match engine
+        .call(AgentRequest::Snapshot {
+            inbox_limit: DASHBOARD_INBOX_LIMIT,
+        })
         .await
-        .map_err(|error| format!("后台服务请求失败：{error}"))
-}
-
-async fn load_dashboard() -> Result<Dashboard, String> {
-    let snapshot = match call_agent(AgentRequest::Snapshot { inbox_limit: 50 }).await? {
+    {
         AgentResponse::Snapshot { snapshot } => snapshot,
         response => return Err(unexpected_response("snapshot", &response)),
     };
-    let devices = match call_agent(AgentRequest::ListDevices).await? {
+    let devices = match engine.call(AgentRequest::ListDevices).await {
         AgentResponse::Devices { devices } => devices,
         response => return Err(unexpected_response("devices", &response)),
     };
-    let transfers = match call_agent(AgentRequest::ListTransfers).await? {
+    let transfers = match engine.call(AgentRequest::ListTransfers).await {
         AgentResponse::Transfers { transfers } => transfers,
         response => return Err(unexpected_response("transfers", &response)),
     };
-    let diagnostics = match call_agent(AgentRequest::Diagnostics).await? {
+    let diagnostics = match engine.call(AgentRequest::Diagnostics).await {
         AgentResponse::Diagnostics { diagnostics } => diagnostics,
         response => return Err(unexpected_response("diagnostics", &response)),
     };
@@ -175,66 +226,10 @@ async fn load_dashboard() -> Result<Dashboard, String> {
 fn unexpected_response(operation: &str, response: &AgentResponse) -> String {
     match response {
         AgentResponse::Error { code, message } => {
-            format!("后台服务 {operation} 失败（{code}）：{message}")
+            format!("传输引擎 {operation} 失败（{code}）：{message}")
         }
-        _ => format!("后台服务 {operation} 返回了不兼容的响应"),
+        _ => format!("传输引擎 {operation} 返回了不兼容的响应"),
     }
-}
-
-fn run_lifecycle(operation: Operation) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
-
-    let executable =
-        std::env::current_exe().map_err(|error| format!("无法确定应用目录：{error}"))?;
-    let directory = executable
-        .parent()
-        .ok_or_else(|| "应用路径没有父目录".to_owned())?;
-    let cli = find_sibling(directory, &WINDOWS_CLI_NAMES)
-        .ok_or_else(|| "应用目录中缺少 envoix.exe".to_owned())?;
-
-    let mut process = ProcessCommand::new(cli);
-    process.creation_flags(WINDOWS_NO_CONSOLE);
-    process.arg("--json").arg("agent");
-    match operation {
-        Operation::InstallAgent => {
-            let agent = find_sibling(directory, &WINDOWS_AGENT_NAMES)
-                .ok_or_else(|| "应用目录中缺少 envoix-agent.exe".to_owned())?;
-            process
-                .arg("install")
-                .arg("--agent-binary")
-                .arg(agent)
-                .arg("--device-name")
-                .arg(DEFAULT_WINDOWS_DEVICE_NAME);
-        }
-        Operation::StartAgent => {
-            process.arg("start");
-        }
-        Operation::RestartAgent => {
-            process.arg("restart");
-        }
-        _ => return Err("不支持的后台服务操作".to_owned()),
-    }
-    let output = process
-        .output()
-        .map_err(|error| format!("无法运行 Envoix CLI：{error}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    let detail = if stderr.is_empty() { stdout } else { stderr };
-    if detail.is_empty() {
-        Err(format!("后台服务命令失败：{}", output.status))
-    } else {
-        Err(format!("后台服务命令失败：{detail}"))
-    }
-}
-
-fn find_sibling(directory: &Path, names: &[&str]) -> Option<PathBuf> {
-    names
-        .iter()
-        .map(|name| directory.join(name))
-        .find(|path| path.is_file())
 }
 
 pub(crate) fn join_request(
@@ -256,4 +251,65 @@ pub(crate) fn offer_decision_request(
     decision: AgentOfferDecision,
 ) -> AgentRequest {
     AgentRequest::DecidePendingOffer { offer_id, decision }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use envoix_client::product::AgentControlTransport;
+    use std::time::Duration;
+
+    #[test]
+    fn window_owns_runtime_until_quit_and_can_retry_after_conflict() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let start = || {
+            let state = state.clone();
+            RuntimeController::start_with(egui::Context::default(), move || {
+                EnvoixRuntime::open_desktop(&state, &state.join("config/agent.json"), "test")
+                    .map_err(|error| format!("{:?}", error.code()))
+            })
+        };
+        let refresh = |controller: &RuntimeController| {
+            controller.send(ControllerCommand::Refresh).unwrap();
+            let ControllerEvent::Dashboard(result) = controller
+                .events
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap()
+            else {
+                panic!("expected dashboard");
+            };
+            *result
+        };
+        let first = start();
+        let dashboard = refresh(&first).unwrap();
+        assert_eq!(
+            dashboard.diagnostics.control_transport,
+            AgentControlTransport::InProcess
+        );
+        assert_eq!(dashboard.status.pid, std::process::id());
+        let second = start();
+        assert_eq!(refresh(&second).unwrap_err(), "StateAlreadyOwned");
+        let inbox = directory.path().join("alternate");
+        first
+            .send(ControllerCommand::Agent {
+                operation: Operation::SetInboxDirectory,
+                request: AgentRequest::SetInboxDirectory {
+                    path: inbox.clone(),
+                },
+            })
+            .unwrap();
+        assert!(matches!(
+            first.events.recv_timeout(Duration::from_secs(5)).unwrap(),
+            ControllerEvent::Operation {
+                result: Ok(AgentResponse::PreferencesUpdated { .. }),
+                ..
+            }
+        ));
+        drop(first);
+        assert_eq!(
+            refresh(&second).unwrap().status.inbox_directory,
+            inbox.canonicalize().unwrap().display().to_string()
+        );
+    }
 }

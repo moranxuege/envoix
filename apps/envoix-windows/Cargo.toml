@@ -12,12 +12,16 @@ path = "src/main.rs"
 envoix-client.workspace = true
 
 [target.'cfg(windows)'.dependencies]
+envoix-agent = { path = "../envoix-agent" }
 eframe = { version = "0.35", default-features = false, features = ["accesskit", "glow"] }
 egui = { version = "0.35", default-features = false }
 rfd = "0.17"
 tokio.workspace = true
 
 [dev-dependencies]
+envoix-agent = { path = "../envoix-agent" }
+tokio.workspace = true
+tempfile.workspace = true
 egui = { version = "0.35", default-features = false }
 
 [lints.rust]

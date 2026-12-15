@@ -10,7 +10,7 @@ use envoix_client::product::{
 };
 
 use crate::controller::{
-    AgentController, ControllerCommand, ControllerEvent, Dashboard, Operation, join_request,
+    ControllerCommand, ControllerEvent, Dashboard, Operation, RuntimeController, join_request,
     offer_decision_request,
 };
 use crate::presentation::{
@@ -43,7 +43,7 @@ enum Page {
 }
 
 pub(crate) struct EnvoixWindowsApp {
-    controller: AgentController,
+    controller: RuntimeController,
     page: Page,
     dashboard: Option<Dashboard>,
     refresh_pending: bool,
@@ -68,7 +68,7 @@ pub(crate) struct EnvoixWindowsApp {
 impl EnvoixWindowsApp {
     pub(crate) fn new(context: &egui::Context) -> Self {
         configure_style(context);
-        let controller = AgentController::start(context.clone());
+        let controller = RuntimeController::start(context.clone());
         let screenshot_target = std::env::var_os("ENVOIX_UI_SCREENSHOT").map(PathBuf::from);
         let page = if screenshot_target.is_some() {
             match std::env::var("ENVOIX_UI_PAGE").as_deref() {
@@ -139,19 +139,6 @@ impl EnvoixWindowsApp {
         }
     }
 
-    fn start_lifecycle(&mut self, operation: Operation) {
-        if self.active_operation.is_some() {
-            return;
-        }
-        match self
-            .controller
-            .send(ControllerCommand::Lifecycle(operation))
-        {
-            Ok(()) => self.active_operation = Some(operation),
-            Err(error) => self.error = Some(error),
-        }
-    }
-
     fn drain_events(&mut self) {
         while let Some(event) = self.controller.try_event() {
             match event {
@@ -190,27 +177,25 @@ impl EnvoixWindowsApp {
         }
     }
 
-    fn handle_operation_response(&mut self, operation: Operation, response: Option<AgentResponse>) {
+    fn handle_operation_response(&mut self, operation: Operation, response: AgentResponse) {
         match response {
-            Some(AgentResponse::Pairing { pairing }) if operation == Operation::Pair => {
+            AgentResponse::Pairing { pairing } if operation == Operation::Pair => {
                 self.pairing = Some(pairing);
                 self.show_toast("配对房间已建立，正在等待另一台设备");
             }
-            Some(AgentResponse::DevicePaired { device }) if operation == Operation::JoinPairing => {
+            AgentResponse::DevicePaired { device } if operation == Operation::JoinPairing => {
                 self.show_join = false;
                 self.selected_device = Some(device.id);
                 self.join_invitation.clear();
                 self.join_verification.clear();
                 self.show_toast("设备验证完成并已安全保存");
             }
-            Some(AgentResponse::TransferCreated { .. })
-                if operation == Operation::CreateTransfer =>
-            {
+            AgentResponse::TransferCreated { .. } if operation == Operation::CreateTransfer => {
                 self.selected_paths.clear();
                 self.page = Page::Activity;
                 self.show_toast("文件已加入发送队列");
             }
-            Some(AgentResponse::PendingOfferDecided { .. })
+            AgentResponse::PendingOfferDecided { .. }
                 if matches!(operation, Operation::ApproveOffer | Operation::RejectOffer) =>
             {
                 self.show_toast(if operation == Operation::ApproveOffer {
@@ -219,7 +204,7 @@ impl EnvoixWindowsApp {
                     "已拒绝本次接收"
                 });
             }
-            Some(AgentResponse::Transfer { .. })
+            AgentResponse::Transfer { .. }
                 if matches!(
                     operation,
                     Operation::PauseTransfer
@@ -236,39 +221,23 @@ impl EnvoixWindowsApp {
                     _ => unreachable!(),
                 });
             }
-            Some(AgentResponse::TransferRemoved { .. })
-                if operation == Operation::RemoveTransfer =>
-            {
+            AgentResponse::TransferRemoved { .. } if operation == Operation::RemoveTransfer => {
                 self.show_toast("传输记录已移除");
             }
-            Some(AgentResponse::DeviceRevoked { device })
-                if operation == Operation::RevokeDevice =>
-            {
+            AgentResponse::DeviceRevoked { device } if operation == Operation::RevokeDevice => {
                 self.selected_device = None;
                 self.revoke_device = None;
                 self.show_toast(&format!("已忘记设备 {}", device.label));
             }
-            Some(AgentResponse::PreferencesUpdated { .. })
+            AgentResponse::PreferencesUpdated { .. }
                 if operation == Operation::SetInboxDirectory =>
             {
                 self.show_toast("收件位置已更新");
             }
-            Some(AgentResponse::Error { code, message }) => {
+            AgentResponse::Error { code, message } => {
                 self.error = Some(format!("操作失败（{code}）：{message}"));
             }
-            None if matches!(
-                operation,
-                Operation::InstallAgent | Operation::StartAgent | Operation::RestartAgent
-            ) =>
-            {
-                self.show_toast(match operation {
-                    Operation::InstallAgent => "后台传输已安装并启动",
-                    Operation::StartAgent => "后台传输已启动",
-                    Operation::RestartAgent => "后台传输已重新启动",
-                    _ => unreachable!(),
-                });
-            }
-            _ => self.error = Some("后台服务返回了无法识别的结果".to_owned()),
+            _ => self.error = Some("传输引擎返回了无法识别的结果".to_owned()),
         }
     }
 
@@ -345,11 +314,11 @@ impl EnvoixWindowsApp {
                         match &self.dashboard {
                             Some(dashboard) => status_pill(
                                 ui,
-                                &format!("●  后台传输已就绪 · {}", dashboard.status.device_name),
+                                &format!("●  传输引擎已就绪 · {}", dashboard.status.device_name),
                                 SUCCESS,
                                 SUCCESS_SOFT,
                             ),
-                            None => status_pill(ui, "●  后台传输未就绪", DANGER, DANGER_SOFT),
+                            None => status_pill(ui, "●  传输引擎未就绪", DANGER, DANGER_SOFT),
                         }
                     });
                 });
@@ -391,44 +360,30 @@ impl EnvoixWindowsApp {
                         .inner_margin(12.0)
                         .show(ui, |ui| {
                             ui.label(
-                                RichText::new("后台传输已启用")
+                                RichText::new("应用内传输")
                                     .size(12.0)
                                     .strong()
                                     .color(ACCENT_DARK),
                             );
-                            ui.label(
-                                RichText::new("关闭窗口后仍会继续发送")
-                                    .size(10.5)
-                                    .color(MUTED),
-                            );
+                            ui.label(RichText::new("关闭窗口将停止传输").size(10.5).color(MUTED));
                         });
                 });
             });
     }
 
     fn render_unavailable(&mut self, ui: &mut egui::Ui) {
-        empty_state(ui, "!", "后台传输尚未就绪", |ui| {
-            ui.label(
-                RichText::new("启动后台传输后，已配对设备和传输记录会自动恢复。").color(MUTED),
-            );
+        empty_state(ui, "!", "传输引擎尚未就绪", |ui| {
+            ui.label(RichText::new("应用启动后会载入已配对设备和传输记录。").color(MUTED));
             if let Some(error) = &self.error {
                 ui.colored_label(DANGER, error);
             }
             ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(!self.busy(), primary_button("安装并启动"))
-                    .clicked()
-                {
-                    self.start_lifecycle(Operation::InstallAgent);
-                }
-                if ui
-                    .add_enabled(!self.busy(), quiet_button("重新连接"))
-                    .clicked()
-                {
-                    self.start_lifecycle(Operation::StartAgent);
-                }
-            });
+            if ui
+                .add_enabled(!self.refresh_pending, primary_button("重试"))
+                .clicked()
+            {
+                self.request_refresh();
+            }
         });
     }
 
@@ -637,11 +592,7 @@ impl EnvoixWindowsApp {
 
             ui.add_space(16.0);
             ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("关闭窗口后仍会继续发送")
-                        .size(11.5)
-                        .color(MUTED),
-                );
+                ui.label(RichText::new("关闭窗口将停止传输").size(11.5).color(MUTED));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let can_send =
                         !self.selected_paths.is_empty() && !self.busy() && !device.needs_repair;
@@ -1114,17 +1065,11 @@ impl EnvoixWindowsApp {
                 security_line(ui, "●", "界面不会读取或显示连接密钥");
             });
             card(&mut columns[1], |ui| {
-                ui.label(RichText::new("后台传输").size(16.0).strong().color(TEXT));
+                ui.label(RichText::new("传输引擎").size(16.0).strong().color(TEXT));
                 ui.add_space(8.0);
                 key_value(ui, "设备", &status.device_name);
                 key_value(ui, "状态", "运行中");
-                ui.add_space(8.0);
-                if ui
-                    .add_enabled(!self.busy(), quiet_button("重新启动后台传输"))
-                    .clicked()
-                {
-                    self.start_lifecycle(Operation::RestartAgent);
-                }
+                key_value(ui, "退出应用", "停止传输");
             });
         });
         ui.add_space(18.0);
@@ -1158,7 +1103,7 @@ impl EnvoixWindowsApp {
             );
             ui.add_space(8.0);
             ui.collapsing("技术信息", |ui| {
-                key_value(ui, "后台接口版本", &format!("v{}", status.protocol_version));
+                key_value(ui, "接口版本", &format!("v{}", status.protocol_version));
                 key_value(
                     ui,
                     "数据版本",
@@ -1349,7 +1294,7 @@ impl eframe::App for EnvoixWindowsApp {
         self.handle_screenshot_result(context);
         self.drain_events();
         self.maybe_request_screenshot(context);
-        if self.last_refresh.elapsed() >= REFRESH_INTERVAL {
+        if self.dashboard.is_some() && self.last_refresh.elapsed() >= REFRESH_INTERVAL {
             self.request_refresh();
         }
         context.request_repaint_after(Duration::from_millis(250));
@@ -1635,7 +1580,7 @@ fn page_heading(page: Page) -> (&'static str, &'static str) {
         Page::Devices => ("你的设备", "选择一个私人房间，发送文件或文件夹"),
         Page::Activity => ("传输活动", "清楚区分排队、传输和真正送达"),
         Page::Inbox => ("收件箱", "查看已经校验并保存到此电脑的内容"),
-        Page::Settings => ("设置", "偏好、后台传输与存储位置"),
+        Page::Settings => ("设置", "偏好、传输引擎与存储位置"),
     }
 }
 
