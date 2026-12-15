@@ -334,8 +334,17 @@ fn record_bridge_failure(failure: &Mutex<Option<String>>, error: impl fmt::Displ
     }
 }
 
+fn native_tls_provider() -> Arc<CryptoProvider> {
+    #[expect(
+        deprecated,
+        reason = "Keep the explicit ring provider for Android and Apple builds until a hybrid provider is validated on both"
+    )]
+    let provider = rustls::crypto::ring::default_provider();
+    Arc::new(provider)
+}
+
 async fn connect_tls_client(stream: DuplexStream) -> Result<TlsStream<DuplexStream>, CoreError> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = native_tls_provider();
     let verifier = Arc::new(PakeBoundServerVerifier {
         algorithms: provider.clone(),
     });
@@ -362,7 +371,7 @@ async fn accept_tls_server(stream: DuplexStream) -> Result<TlsStream<DuplexStrea
     let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
         certified.signing_key.serialize_der(),
     ));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = native_tls_provider();
     let config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_setup_error)?

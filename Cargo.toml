@@ -47,7 +47,7 @@ maxminddb = "0.29"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.49", default-features = false, features = ["ring", "std"] }
 rustix = { version = "1.1", features = ["fs"] }
 blake3 = "1"
 chacha20poly1305 = "0.10"
@@ -66,7 +66,8 @@ num_enum = "0.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-spake2 = "0.4"
+# 0.4 requires curve25519-dalek 4. Pin the wire-compatible release with dalek 5 support.
+spake2 = { version = "=0.5.0-pre.0", features = ["getrandom"] }
 tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "rt-multi-thread", "signal", "sync", "time"] }

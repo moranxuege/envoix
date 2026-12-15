@@ -194,6 +194,10 @@ async fn main() -> Result<()> {
     // Pin the process-level rustls provider before anything touches TLS; with
     // both iroh and axum-server in the tree the automatic choice is ambiguous.
     // (Err = already installed, which is fine.)
+    #[expect(
+        deprecated,
+        reason = "Keep the same explicit TLS provider as iroh until hybrid key exchange is validated"
+    )]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     // Shared per-room log store: fed by the capture layer below, served by the
