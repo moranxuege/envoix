@@ -124,6 +124,17 @@ Transfer. If the remembered Room is connected, the peer immediately receives
 the normal file offer; otherwise the Agent dispatches it after reconnect. A
 process restart preserves queued and in-flight state.
 
+Desktop sends use a single snapshot per task when the combined file size is
+at most 100 MiB and the shared outbox has room within its 1 GiB payload budget.
+Larger tasks, a full cache or a failed snapshot leave the entire task using
+original file references. Keep those originals available and unchanged.
+Delivery, rejection and cancellation release snapshots. Queued, paused and
+retryable sends expire seven days after enqueue, measured from the sealed job
+file's modification time. Envoix checks on startup, hourly while running and
+before dispatch. Active transfers are exempt. No cleanup process runs after
+quit. Expired pending sends appear as canceled. Expired retryable failures
+are removed.
+
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the
 [upgrade notes](apps/envoix-apple/README.md#macos-application-runtime).

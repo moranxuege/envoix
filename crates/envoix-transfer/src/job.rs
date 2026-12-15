@@ -955,6 +955,53 @@ impl CanonicalTransferJob {
             .and_then(|entry| entry.digest)
     }
 
+    /// Snapshot a freshly sealed job into an empty caller-owned directory.
+    /// Only switch the local bindings once every copy has been verified.
+    /// The caller owns cleanup, including partial output on failure.
+    pub async fn snapshot_files(&mut self, directory: &Path) -> Result<(), TransferJobError> {
+        if self.lifecycle != JobLifecycle::Sealed {
+            return Err(TransferJobError::PreparationIncomplete);
+        }
+        let directory = fs::canonicalize(directory).await?;
+        let mut replacements = Vec::new();
+        for entry in &self.inventory {
+            if entry.kind != ManifestEntryKindV2::RegularFile {
+                continue;
+            }
+            let binding = self
+                .source_bindings
+                .get(&entry.item_id)
+                .ok_or(TransferJobError::UnknownItem(entry.item_id))?;
+            verify_fingerprint(binding).await?;
+            let source = fs::File::open(&binding.path).await?;
+            let metadata = source.metadata().await?;
+            if !metadata.is_file() || fingerprint(&binding.path, &metadata) != binding.fingerprint {
+                return Err(TransferJobError::SourceChanged);
+            }
+            let path = directory.join(entry.item_id.0.to_string());
+            let mut target = fs::File::create_new(&path).await?;
+            let mut bounded = source.take(entry.plaintext_size);
+            let copied = tokio::io::copy(&mut bounded, &mut target).await?;
+            target.flush().await?;
+            if copied != entry.plaintext_size {
+                return Err(TransferJobError::SourceChanged);
+            }
+            verify_fingerprint(binding).await?;
+            drop(target);
+            let snapshot = fingerprint(&path, &fs::metadata(&path).await?);
+            replacements.push((entry.item_id, path, snapshot));
+        }
+        for (id, path, fingerprint) in replacements {
+            let binding = self
+                .source_bindings
+                .get_mut(&id)
+                .expect("validated source binding");
+            binding.path = path;
+            binding.fingerprint = fingerprint;
+        }
+        Ok(())
+    }
+
     pub fn source_for_sealed_entry(
         &self,
         entry_id: u32,
@@ -1987,7 +2034,7 @@ impl TransferJobStore {
         Ok(jobs)
     }
 
-    fn job_path(&self, job_id: JobIdV2) -> PathBuf {
+    pub fn job_path(&self, job_id: JobIdV2) -> PathBuf {
         self.directory
             .join(format!("job-{}.json", encode_job_id(job_id)))
     }

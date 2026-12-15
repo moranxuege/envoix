@@ -1,3 +1,6 @@
+#[path = "outbox.rs"]
+mod outbox;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
@@ -425,6 +428,7 @@ impl AgentHost {
             background_tasks: Mutex::new(Vec::new()),
         });
 
+        outbox::start(&runtime)?;
         let device_ids = lock(&runtime.store)?
             .device_records()
             .into_iter()
@@ -2059,6 +2063,15 @@ async fn handle_request_result(
                 cancel.cancel();
             }
             cancel_outgoing_for_relationship(&runtime, &forgotten.id)?;
+            let transfers = lock(&runtime.store)?.transfers();
+            for transfer in transfers {
+                if transfer.relationship_id.as_str() == forgotten.id
+                    && outbox::finished(&transfer)
+                    && !lock(&runtime.active_outgoing)?.contains_key(transfer.id.as_str())
+                {
+                    outbox::release(&runtime, &transfer);
+                }
+            }
             record_agent_event(
                 &runtime,
                 AgentEvent::RelationshipChanged {
@@ -2243,6 +2256,8 @@ fn cancel_agent_transfer(runtime: &AgentRuntime, transfer_id: &str) -> Result<Ag
     let transfer = lock(&runtime.store)?.cancel_transfer(&transfer_id)?;
     if let Some(active) = lock(&runtime.active_outgoing)?.get(transfer_id.as_str()) {
         active.cancel.cancel();
+    } else {
+        outbox::release(runtime, &transfer);
     }
     record_agent_event(
         runtime,
@@ -2259,7 +2274,15 @@ fn remove_agent_transfer(runtime: &AgentRuntime, transfer_id: &str) -> Result<Ag
     if lock(&runtime.active_outgoing)?.contains_key(transfer_id.as_str()) {
         bail!("Transfer is still stopping; retry removal after its active attempt closes");
     }
-    lock(&runtime.store)?.remove_transfer(&transfer_id)?;
+    let removed = {
+        let mut store = lock(&runtime.store)?;
+        let transfer = store.transfer(transfer_id.as_str())?;
+        store.remove_transfer(&transfer_id)?;
+        transfer
+    };
+    if let Some(transfer) = removed {
+        outbox::release(runtime, &transfer);
+    }
     record_agent_event(
         runtime,
         AgentEvent::TransferChanged {
@@ -2306,7 +2329,6 @@ async fn create_agent_transfer(
         let store = lock(&runtime.store)?;
         store.resolve_device(&device)?;
     }
-    let job_store = api::TransferJobStore::new(runtime.config.state_directory.join("outbox/jobs"));
     let mut job = api::CanonicalTransferJob::new(api::CompressionPolicyV2::Smart)?;
     for path in paths {
         if !path.is_absolute() {
@@ -2319,28 +2341,15 @@ async fn create_agent_transfer(
             .await
             .with_context(|| format!("resolve Transfer source {}", path.display()))?;
         job.add_local_path(path).await?;
-        job_store.save(&job).await?;
     }
     job.prepare_all().await?;
-    job_store.save(&job).await?;
     if job.lifecycle() != api::JobLifecycle::ReadyToSend {
         bail!("Transfer source preparation requires a user decision");
     }
     job.seal_for_send()?;
-    job_store.save(&job).await?;
 
-    let (content_id, transfer_id) = agent_transfer_ids(&job)?;
-    let total_bytes = job
-        .manifest()
-        .expect("sealed Agent job has a manifest")
-        .totals
-        .total_plaintext_bytes;
-    let transfer = lock(&runtime.store)?.create_transfer(
-        &device,
-        transfer_id.clone(),
-        content_id,
-        total_bytes,
-    )?;
+    let transfer = outbox::enqueue(&runtime, &device, job).await?;
+    let transfer_id = &transfer.id;
     record_agent_event(
         &runtime,
         AgentEvent::TransferChanged {
@@ -3564,9 +3573,10 @@ async fn run_room_session(
                 }
                 RoomSessionInput::Control(RoomControlEvent::OfferRejected { offer_id, reason }) => {
                     let outgoing = take_pending_outgoing(&mut pending_outgoing, &offer_id)?;
-                    let transfer_id = outgoing.transfer.id;
+                    let transfer_id = &outgoing.transfer.id;
                     lock(&runtime.store)?
-                        .reject_outgoing_transfer(&transfer_id, room_rejection(reason))?;
+                        .reject_outgoing_transfer(transfer_id, room_rejection(reason))?;
+                    outbox::release(runtime, &outgoing.transfer);
                     record_agent_event(
                         runtime,
                         AgentEvent::TransferChanged {
@@ -3971,6 +3981,9 @@ async fn offer_next_outgoing(
         if lock(&runtime.active_outgoing)?.contains_key(transfer.id.as_str()) {
             continue;
         }
+        if outbox::expire(runtime, &transfer, SystemTime::now())? {
+            continue;
+        }
         let outgoing = match prepare_outgoing_transfer(runtime, transfer).await {
             Ok(outgoing) => outgoing,
             Err(error) => {
@@ -4102,6 +4115,9 @@ fn start_outgoing_transfer(
     session: Arc<RoomControlSession>,
     outgoing: PreparedOutgoingTransfer,
 ) -> Result<()> {
+    if outbox::expire(runtime, &outgoing.transfer, SystemTime::now())? {
+        bail!("outgoing Transfer expired while awaiting acceptance");
+    }
     let transfer_id = outgoing.transfer.id.clone();
     lock(&runtime.store)?.start_outgoing_transfer(&transfer_id)?;
     record_agent_event(
@@ -4234,6 +4250,11 @@ async fn run_outgoing_transfer(
         tracing::error!(transfer_id = %transfer_id, %error, "outgoing Transfer projection failed");
     }
 
+    if let Ok(Some(transfer)) = &settlement
+        && outbox::finished(transfer)
+    {
+        outbox::release(&runtime, transfer);
+    }
     if let Ok(mut active) = runtime.active_outgoing.lock() {
         active.remove(transfer_id.as_str());
     } else {
@@ -4983,7 +5004,7 @@ mod tests {
         let response = runtime
             .call(AgentRequest::CreateTransfer {
                 device: "Offline".into(),
-                paths: vec![source],
+                paths: vec![source.clone()],
             })
             .await;
         let AgentResponse::TransferCreated { transfer } = response else {
@@ -4992,11 +5013,56 @@ mod tests {
         assert_eq!(transfer.state, TransferState::Queued);
         runtime.shutdown().await;
 
+        fs::remove_file(&source).unwrap();
+        let jobs = api::TransferJobStore::new(state.join("outbox/jobs"));
+        let orphan = jobs.job_path(api::JobIdV2([0; 16])).with_extension("cache");
+        fs::create_dir(&orphan).unwrap();
+        fs::write(orphan.join("1"), b"partial").unwrap();
+        let unrelated = state.join("outbox/jobs/other.cache");
+        fs::create_dir(&unrelated).unwrap();
         let reopened = open();
+        assert!(!orphan.exists());
+        assert!(unrelated.exists());
+        let id = agent_job_id(&transfer.content_id).unwrap();
+        let job = jobs.load(id).await.unwrap().unwrap();
+        let mut cached = job
+            .source_for_sealed_entry(0)
+            .unwrap()
+            .open()
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        tokio::io::AsyncReadExt::read_to_end(&mut cached, &mut bytes)
+            .await
+            .unwrap();
+        assert_eq!(bytes, b"offline");
+        drop(cached);
         assert!(matches!(reopened.call(AgentRequest::ListTransfers).await,
-            AgentResponse::Transfers { transfers } if transfers == [transfer]));
+            AgentResponse::Transfers { transfers } if transfers.as_slice() == std::slice::from_ref(&transfer)));
         assert!(matches!(reopened.call(AgentRequest::Status).await,
             AgentResponse::Status { status } if status.paired_devices == 1 && status.active_receivers == 1));
+        let path = jobs.job_path(id);
+        let created = fs::metadata(&path).unwrap().modified().unwrap();
+        let deadline = created + Duration::from_secs(7 * 24 * 3600);
+        outbox::sweep(&reopened.inner, deadline - Duration::from_secs(1), false).unwrap();
+        assert!(path.exists());
+        lock(&reopened.inner.active_outgoing).unwrap().insert(
+            transfer.id.to_string(),
+            ActiveOutgoingTransfer {
+                relationship_id: transfer.relationship_id.to_string(),
+                cancel: TransferCancelToken::new(),
+            },
+        );
+        outbox::sweep(&reopened.inner, deadline, false).unwrap();
+        assert!(path.with_extension("cache").exists());
+        lock(&reopened.inner.active_outgoing)
+            .unwrap()
+            .remove(transfer.id.as_str());
+        outbox::sweep(&reopened.inner, deadline, false).unwrap();
+        assert!(!path.exists());
+        assert!(!path.with_extension("cache").exists());
+        assert!(matches!(reopened.call(AgentRequest::ListTransfers).await,
+            AgentResponse::Transfers { transfers } if transfers[0].state == TransferState::Canceled));
         reopened.shutdown().await;
         ProductStore::open(&state).unwrap();
     }
@@ -6262,7 +6328,7 @@ mod tests {
             runtime.clone(),
             AgentRequest::CreateTransfer {
                 device: "MacBook".into(),
-                paths: vec![source],
+                paths: vec![source.clone()],
             },
         )
         .await
@@ -6275,6 +6341,7 @@ mod tests {
             store.progress_outgoing_transfer(&transfer.id, 8).unwrap();
         }
         drop(runtime);
+        fs::write(&source, b"edited after enqueue").unwrap();
         let runtime = Arc::new(AgentRuntime {
             config: AgentHostConfiguration {
                 state_directory: state_directory.clone(),
@@ -6458,6 +6525,12 @@ mod tests {
         })
         .await
         .expect("transfer should be delivered and its active attempt cleared");
+
+        let path = api::TransferJobStore::new(state_directory.join("outbox/jobs"))
+            .job_path(agent_job_id(&transfer.content_id).unwrap());
+        assert!(!path.exists());
+        assert!(!path.with_extension("cache").exists());
+        assert_eq!(fs::read(source).unwrap(), b"edited after enqueue");
 
         let invitation = api::create_invitation(
             broker_text.clone(),
