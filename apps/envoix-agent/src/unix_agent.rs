@@ -4948,6 +4948,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn in_process_quit_preserves_offline_queue_and_restarts_receiver() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let settings = state.join("config/agent.json");
+        let source = directory.path().join("queued.txt");
+        fs::write(&source, b"offline").unwrap();
+        // Keep the rendezvous address local and deliberately unresponsive.
+        let socket = std::net::UdpSocket::bind(("127.0.0.1", 0)).unwrap();
+        let broker = format!(
+            "{}@{}",
+            iroh::SecretKey::generate().public(),
+            socket.local_addr().unwrap()
+        );
+        let mut store = ProductStore::open(&state).unwrap();
+        let device = store.prepare_device("Offline", &broker, None).unwrap();
+        store
+            .commit_device(device, &opaque_credential(), 0)
+            .unwrap();
+        drop(store);
+
+        let open = || EnvoixRuntime::open_desktop(&state, &settings, "test").unwrap();
+        let runtime = open();
+        let response = runtime
+            .call(AgentRequest::CreateTransfer {
+                device: "Offline".into(),
+                paths: vec![source],
+            })
+            .await;
+        let AgentResponse::TransferCreated { transfer } = response else {
+            panic!("expected queued transfer, got {response:?}");
+        };
+        assert_eq!(transfer.state, TransferState::Queued);
+        runtime.shutdown().await;
+
+        let reopened = open();
+        assert!(matches!(reopened.call(AgentRequest::ListTransfers).await,
+            AgentResponse::Transfers { transfers } if transfers == [transfer]));
+        assert!(matches!(reopened.call(AgentRequest::Status).await,
+            AgentResponse::Status { status } if status.paired_devices == 1 && status.active_receivers == 1));
+        reopened.shutdown().await;
+        ProductStore::open(&state).unwrap();
+    }
+
+    #[tokio::test]
     async fn in_process_runtime_preserves_managed_settings_and_rejects_corruption() {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().join("state");
