@@ -6236,15 +6236,17 @@ mod tests {
                     .unwrap()
                     .unwrap()
                     .state;
-                if state == envoix_client::model::TransferState::Delivered {
+                // Settlement persists Delivered before removing the active attempt.
+                if state == envoix_client::model::TransferState::Delivered
+                    && lock(&runtime.active_outgoing).unwrap().is_empty()
+                {
                     break;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .unwrap();
-        assert!(lock(&runtime.active_outgoing).unwrap().is_empty());
+        .expect("transfer should be delivered and its active attempt cleared");
 
         let invitation = api::create_invitation(
             broker_text.clone(),
