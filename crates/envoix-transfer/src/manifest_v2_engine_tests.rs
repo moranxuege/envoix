@@ -638,6 +638,7 @@ async fn check_first_block_restart(in_directory: bool) {
         let mut sink = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
             .await
             .unwrap();
+        let mut journal = store.begin_journal(&ledger).await.unwrap();
         if in_directory {
             sink.stage_directory(&offer.manifest.entries[0])
                 .await
@@ -655,9 +656,10 @@ async fn check_first_block_restart(in_directory: bool) {
                 final_digest: empty_digest(),
                 completion_choice: EntryCompletionChoiceV2::PayloadComplete,
             });
+            journal.append(parent).await.unwrap();
         }
         ledger.entries[file_index].start = Some(start);
-        store.save(&ledger).await.unwrap();
+        journal.append(&ledger.entries[file_index]).await.unwrap();
         sink.begin_entry(entry, start, 0).await.unwrap();
         sink.write_block(entry, &block).await.unwrap();
         // Crash after sync_data but before the first block checkpoint.
@@ -701,5 +703,69 @@ fn identity_block_reuses_storage_and_validates_length() {
     assert!(matches!(
         decode_block(EntryEncodingV2::Identity, decoded),
         Err(ManifestV2DataError::InvalidCompressedBlock)
+    ));
+}
+
+#[tokio::test]
+async fn receiver_journal_replays_complete_entries_and_compacts_on_restart() {
+    let offer = offer();
+    let accept = accept(&offer);
+    let id = accept.identity;
+    let temporary = tempdir().unwrap();
+    let store = ReceiverDataPlaneStoreV2::new(temporary.path());
+    let path = store.ledger_path(id);
+    let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
+    // A pre-journal snapshot has no trailing newline.
+    fs::write(&path, serde_json::to_vec(&ledger).unwrap())
+        .await
+        .unwrap();
+    let original = store.load(id).await.unwrap().unwrap();
+    let mut journal = store.begin_journal(&original).await.unwrap();
+    ledger.entries[0].start = Some(EntryStartV2 {
+        identity: id,
+        entry_id: 0,
+        encoding: EntryEncodingV2::Identity,
+        plaintext_block_bytes: DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
+    });
+    journal.append(&ledger.entries[0]).await.unwrap();
+    ledger.entries[0].next_plaintext_block = 1;
+    ledger.entries[0].plaintext_bytes = offer.manifest.entries[0].plaintext_size;
+    journal.append(&ledger.entries[0]).await.unwrap();
+    drop(journal);
+    let mut bytes = fs::read(&path).await.unwrap();
+    bytes.extend_from_slice(br#"{"entry_id":0,"start":"#);
+    fs::write(&path, bytes).await.unwrap();
+    let restored = store.load(id).await.unwrap().unwrap();
+    restored.validate(&offer.manifest).unwrap();
+    assert_eq!(restored.entries, ledger.entries);
+    drop(store.begin_journal(&restored).await.unwrap());
+    let compacted = fs::read(&path).await.unwrap();
+    let snapshot: ReceiverDataPlaneLedgerV2 = serde_json::from_slice(&compacted).unwrap();
+    assert_eq!(snapshot.entries, ledger.entries);
+}
+
+#[tokio::test]
+async fn receiver_journal_rejects_invalid_committed_records() {
+    let offer = offer();
+    let accept = accept(&offer);
+    let id = accept.identity;
+    let temporary = tempdir().unwrap();
+    let store = ReceiverDataPlaneStoreV2::new(temporary.path());
+    let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
+    let mut journal = store.begin_journal(&ledger).await.unwrap();
+    ledger.entries[0].entry_id = 1;
+    journal.append(&ledger.entries[0]).await.unwrap();
+    drop(journal);
+    assert!(matches!(
+        store.load(id).await,
+        Err(ManifestV2DataError::InvalidLedger(_))
+    ));
+    let mut bytes = fs::read(store.ledger_path(id)).await.unwrap();
+    let first_delta = bytes.iter().position(|&byte| byte == b'\n').unwrap() + 1;
+    bytes[first_delta] = b'!';
+    fs::write(store.ledger_path(id), bytes).await.unwrap();
+    assert!(matches!(
+        store.load(id).await,
+        Err(ManifestV2DataError::Json(_))
     ));
 }

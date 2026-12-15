@@ -20,7 +20,7 @@ use envoix_protocol::manifest_v2_frames::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
 use crate::{
     CanonicalTransferJob, DeliveryAuthorityErrorV2, DestinationPlanErrorV2,
@@ -417,6 +417,27 @@ pub struct ReceiverDataPlaneStoreV2 {
     directory: PathBuf,
 }
 
+/// A receive attempt owns the only append handle. The first line is the
+/// complete V2 snapshot, followed by one changed checkpoint per line.
+/// Replacing the snapshot atomically also retires all previous deltas.
+struct ReceiverJournal {
+    file: fs::File,
+}
+
+impl ReceiverJournal {
+    async fn append(
+        &mut self,
+        checkpoint: &ReceiverEntryCheckpointV2,
+    ) -> Result<(), ManifestV2DataError> {
+        let mut bytes = serde_json::to_vec(checkpoint)?;
+        bytes.push(b'\n');
+        self.file.write_all(&bytes).await?;
+        self.file.flush().await?;
+        self.file.sync_data().await?;
+        Ok(())
+    }
+}
+
 impl ReceiverDataPlaneStoreV2 {
     pub fn new(directory: impl Into<PathBuf>) -> Self {
         Self {
@@ -431,7 +452,8 @@ impl ReceiverDataPlaneStoreV2 {
         fs::create_dir_all(&self.directory).await?;
         let final_path = self.ledger_path(ledger.identity);
         let temporary_path = final_path.with_extension("tmp");
-        let bytes = serde_json::to_vec(ledger)?;
+        let mut bytes = serde_json::to_vec(ledger)?;
+        bytes.push(b'\n');
         let mut file = fs::OpenOptions::new()
             .create(true)
             .truncate(true)
@@ -445,16 +467,53 @@ impl ReceiverDataPlaneStoreV2 {
         Ok(())
     }
 
+    async fn begin_journal(
+        &self,
+        ledger: &ReceiverDataPlaneLedgerV2,
+    ) -> Result<ReceiverJournal, ManifestV2DataError> {
+        // Compact on resume, removing any incomplete trailing write before appending.
+        self.save(ledger).await?;
+        let file = fs::OpenOptions::new()
+            .append(true)
+            .open(self.ledger_path(ledger.identity))
+            .await?;
+        Ok(ReceiverJournal { file })
+    }
+
     pub async fn load(
         &self,
         identity: JobGenerationV2,
     ) -> Result<Option<ReceiverDataPlaneLedgerV2>, ManifestV2DataError> {
-        let bytes = match fs::read(self.ledger_path(identity)).await {
-            Ok(bytes) => bytes,
+        let file = match fs::File::open(self.ledger_path(identity)).await {
+            Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let ledger = serde_json::from_slice(&bytes)?;
+        let mut reader = BufReader::new(file);
+        let mut line = Vec::new();
+        // Legacy snapshots consist of a single compact JSON value, including at EOF.
+        reader.read_until(b'\n', &mut line).await?;
+        let mut ledger: ReceiverDataPlaneLedgerV2 = serde_json::from_slice(&line)?;
+        if ledger.identity != identity {
+            return Err(ManifestV2DataError::IdentityMismatch);
+        }
+        loop {
+            line.clear();
+            reader.read_until(b'\n', &mut line).await?;
+            // Only the last, unterminated record may be discarded after a crash.
+            if !line.ends_with(b"\n") {
+                break;
+            }
+            let checkpoint: ReceiverEntryCheckpointV2 = serde_json::from_slice(&line)?;
+            let slot = ledger
+                .entries
+                .get_mut(checkpoint.entry_id as usize)
+                .filter(|slot| slot.entry_id == checkpoint.entry_id && slot.result.is_none())
+                .ok_or_else(|| {
+                    ManifestV2DataError::InvalidLedger("invalid receiver checkpoint target".into())
+                })?;
+            *slot = checkpoint;
+        }
         Ok(Some(ledger))
     }
 
@@ -797,6 +856,7 @@ impl ManifestV2DataPlane {
             resume_plaintext_bytes(&offer.manifest, &ledger.resume_status())?;
         progress.on_phase(ManifestV2ProgressPhase::Transferring);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
+        let mut journal = store.begin_journal(ledger).await?;
         let mut completion_hasher = blake3::Hasher::new();
         for entry in &offer.manifest.entries {
             let checkpoint_index = entry.entry_id as usize;
@@ -833,8 +893,10 @@ impl ManifestV2DataPlane {
                         ));
                     }
                 };
-                ledger.entries[checkpoint_index].completion = Some(completion);
-                store.save(ledger).await?;
+                if ledger.entries[checkpoint_index].completion.is_none() {
+                    ledger.entries[checkpoint_index].completion = Some(completion);
+                    journal.append(&ledger.entries[checkpoint_index]).await?;
+                }
                 update_completion_set(&mut completion_hasher, completion)?;
                 continue;
             }
@@ -851,14 +913,14 @@ impl ManifestV2DataPlane {
                 }
                 checkpoint.payload_retired = false;
             }
-            store.save(ledger).await?;
+            journal.append(&ledger.entries[checkpoint_index]).await?;
             if entry.kind == ManifestEntryKindV2::Directory {
                 receive_directory(
                     entry,
                     identity,
                     checkpoint_index,
                     ledger,
-                    store,
+                    &mut journal,
                     sink,
                     connection,
                 )
@@ -877,7 +939,7 @@ impl ManifestV2DataPlane {
                     plan,
                     checkpoint_index,
                     ledger,
-                    store,
+                    &mut journal,
                     sink,
                     connection,
                     &mut completed_plaintext_bytes,
@@ -891,6 +953,7 @@ impl ManifestV2DataPlane {
             })?;
             update_completion_set(&mut completion_hasher, completion)?;
         }
+        drop(journal);
         let sender_digest = match connection.recv_manifest_v2_frame().await? {
             ManifestV2Frame::JobComplete(complete) if complete.identity == identity => {
                 complete.sender_completion_set_digest
@@ -1321,7 +1384,7 @@ async fn receive_directory<C, S>(
     identity: JobGenerationV2,
     checkpoint_index: usize,
     ledger: &mut ReceiverDataPlaneLedgerV2,
-    store: &ReceiverDataPlaneStoreV2,
+    journal: &mut ReceiverJournal,
     sink: &mut S,
     connection: &mut C,
 ) -> Result<(), ManifestV2DataError>
@@ -1349,7 +1412,7 @@ where
     let checkpoint = &mut ledger.entries[checkpoint_index];
     checkpoint.arbiter = EntryArbiterV2::PayloadCompleteChosen;
     checkpoint.completion = Some(completion);
-    store.save(ledger).await?;
+    journal.append(&ledger.entries[checkpoint_index]).await?;
     Ok(())
 }
 
@@ -1359,7 +1422,7 @@ async fn receive_file<C, S>(
     plan: envoix_protocol::manifest_v2_frames::EntryPlanV2,
     checkpoint_index: usize,
     ledger: &mut ReceiverDataPlaneLedgerV2,
-    store: &ReceiverDataPlaneStoreV2,
+    journal: &mut ReceiverJournal,
     sink: &mut S,
     connection: &mut C,
     completed_plaintext_bytes: &mut u64,
@@ -1380,7 +1443,7 @@ where
             return Err(ManifestV2DataError::ReuseUnavailable);
         }
         ledger.entries[checkpoint_index].arbiter = EntryArbiterV2::ReuseChosen;
-        store.save(ledger).await?;
+        journal.append(&ledger.entries[checkpoint_index]).await?;
         if !resumed_as_reuse {
             *completed_plaintext_bytes = completed_plaintext_bytes
                 .checked_add(entry.plaintext_size)
@@ -1403,7 +1466,7 @@ where
                 if set_or_equal_digest(&mut ledger.entries[checkpoint_index], digest_frame.digest)
                     .is_err()
                 {
-                    retire_mismatch(entry, checkpoint_index, ledger, store, sink).await?;
+                    retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
                     return Err(ManifestV2DataError::DigestConflict);
                 }
                 if ledger.entries[checkpoint_index].arbiter == EntryArbiterV2::PayloadOpen
@@ -1418,7 +1481,7 @@ where
                         .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
                     progress.on_progress(*completed_plaintext_bytes, total_plaintext_bytes);
                 }
-                store.save(ledger).await?;
+                journal.append(&ledger.entries[checkpoint_index]).await?;
                 let decision =
                     if ledger.entries[checkpoint_index].arbiter == EntryArbiterV2::ReuseChosen {
                         EntryDigestDecisionV2::ReuseExisting
@@ -1455,7 +1518,7 @@ where
                     .plaintext_offset
                     .checked_add(block.plaintext_length as u64)
                     .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-                store.save(ledger).await?;
+                journal.append(&ledger.entries[checkpoint_index]).await?;
                 progress.on_stage(TransferStage::FirstPayload);
                 *completed_plaintext_bytes = completed_plaintext_bytes
                     .checked_add(block.plaintext_length as u64)
@@ -1472,11 +1535,11 @@ where
                 )
                 .is_err()
                 {
-                    retire_mismatch(entry, checkpoint_index, ledger, store, sink).await?;
+                    retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
                     return Err(ManifestV2DataError::DigestConflict);
                 }
                 if completion.final_size != entry.plaintext_size {
-                    retire_mismatch(entry, checkpoint_index, ledger, store, sink).await?;
+                    retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
                     return Err(ManifestV2DataError::FinalMismatch);
                 }
                 ledger.entries[checkpoint_index].completion = Some(completion);
@@ -1485,7 +1548,7 @@ where
                     entry,
                     checkpoint_index,
                     ledger,
-                    store,
+                    journal,
                     sink,
                     completion.final_digest,
                 )
@@ -1514,7 +1577,7 @@ async fn receive_file_completion<S>(
     entry: &ManifestEntryV2,
     checkpoint_index: usize,
     ledger: &mut ReceiverDataPlaneLedgerV2,
-    store: &ReceiverDataPlaneStoreV2,
+    journal: &mut ReceiverJournal,
     sink: &mut S,
     final_digest: ContentDigestV2,
 ) -> Result<(), ManifestV2DataError>
@@ -1534,24 +1597,24 @@ where
             if ledger.entries[checkpoint_index].arbiter != EntryArbiterV2::PayloadOpen
                 || ledger.entries[checkpoint_index].plaintext_bytes != entry.plaintext_size
             {
-                retire_mismatch(entry, checkpoint_index, ledger, store, sink).await?;
+                retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
                 return Err(ManifestV2DataError::FinalMismatch);
             }
             if let Err(error) = sink.verify_payload(entry, final_digest).await {
-                retire_mismatch(entry, checkpoint_index, ledger, store, sink).await?;
+                retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
                 return Err(error);
             }
             ledger.entries[checkpoint_index].arbiter = EntryArbiterV2::PayloadCompleteChosen;
         }
     }
-    store.save(ledger).await
+    journal.append(&ledger.entries[checkpoint_index]).await
 }
 
 async fn retire_mismatch<S>(
     entry: &ManifestEntryV2,
     checkpoint_index: usize,
     ledger: &mut ReceiverDataPlaneLedgerV2,
-    store: &ReceiverDataPlaneStoreV2,
+    journal: &mut ReceiverJournal,
     sink: &mut S,
 ) -> Result<(), ManifestV2DataError>
 where
@@ -1567,7 +1630,7 @@ where
         EntryContentDigestV2::Deferred => None,
     };
     checkpoint.completion = None;
-    store.save(ledger).await?;
+    journal.append(&ledger.entries[checkpoint_index]).await?;
     sink.retire_payload(entry).await?;
     Ok(())
 }
