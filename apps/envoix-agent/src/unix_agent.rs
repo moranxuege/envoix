@@ -389,13 +389,13 @@ impl AgentHost {
             return Ok(());
         }
         let lifecycle = self.lifecycle.clone();
-        let runtime = self.open_runtime()?;
+        let runtime = self.open_runtime(false)?;
         let result = serve(runtime.clone(), &lifecycle).await;
         shutdown_background_tasks(&runtime).await;
         result
     }
 
-    fn open_runtime(self) -> Result<Arc<AgentRuntime>> {
+    fn open_runtime(self, verify_references: bool) -> Result<Arc<AgentRuntime>> {
         create_private_directory(&self.config.state_directory)?;
         let preferences = load_agent_preferences(
             &self.config.state_directory,
@@ -403,6 +403,9 @@ impl AgentHost {
         )?;
         create_directory(&preferences.inbox_directory)?;
         let store = ProductStore::open_with_vault(&self.config.state_directory, self.vault)?;
+        if verify_references {
+            store.verify_device_references()?;
+        }
         let runtime = Arc::new(AgentRuntime {
             config: self.config,
             preferences: Mutex::new(preferences),
@@ -448,7 +451,6 @@ impl EnvoixRuntime {
         settings_path: &Path,
         default_name: &str,
     ) -> Result<Self, AgentHostError> {
-        tokio::runtime::Handle::try_current().map_err(AgentHostError::invalid_configuration)?;
         let settings = if settings_path
             .try_exists()
             .map_err(AgentHostError::invalid_configuration)?
@@ -471,10 +473,18 @@ impl EnvoixRuntime {
             broker: settings.broker,
             relay: settings.relay,
         };
-        config.validate_runtime()?;
         let client = agent_client(None).map_err(AgentHostError::invalid_configuration)?;
-        let inner = AgentHost::with_desktop_vault(config, client)
-            .open_runtime()
+        Self::open(AgentHost::with_desktop_vault(config, client))
+    }
+
+    /// Use the host's injected vault and configuration without starting IPC.
+    pub fn open(host: AgentHost) -> Result<Self, AgentHostError> {
+        tokio::runtime::Handle::try_current().map_err(AgentHostError::invalid_configuration)?;
+        host.config.validate_runtime()?;
+        let verify_references =
+            host.credential_protection == AgentCredentialProtection::AppleKeychain;
+        let inner = host
+            .open_runtime(verify_references)
             .map_err(AgentHostError::from_runtime)?;
         Ok(Self { inner })
     }

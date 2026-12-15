@@ -122,21 +122,7 @@ impl FfiAgentHost {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             let control_endpoint = configuration.control_endpoint.clone();
-            let credential_protection =
-                core_credential_protection(configuration.credential_protection);
-            let host = AgentHost::new(
-                AgentHostConfiguration {
-                    state_directory: PathBuf::from(configuration.state_directory),
-                    inbox_directory: PathBuf::from(configuration.inbox_directory),
-                    control_endpoint: PathBuf::from(&control_endpoint),
-                    device_name: configuration.device_name,
-                    broker: configuration.broker,
-                    relay: configuration.relay,
-                },
-                envoix_client::api::Client::default(),
-                Arc::new(ForeignApplicationVault::new(vault)),
-                credential_protection,
-            );
+            let host = configured_host(configuration, vault);
             let shutdown = host.shutdown_handle();
             let lifecycle = host.lifecycle_handle();
             let completion = crate::ffi_runtime().spawn(host.run());
@@ -667,6 +653,116 @@ pub enum FfiAgentResponse {
         code: String,
         message: String,
     },
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn configured_host(
+    configuration: FfiAgentHostConfiguration,
+    vault: Arc<dyn FfiApplicationVault>,
+) -> AgentHost {
+    let credential_protection = core_credential_protection(configuration.credential_protection);
+    AgentHost::new(
+        AgentHostConfiguration {
+            state_directory: PathBuf::from(configuration.state_directory),
+            inbox_directory: PathBuf::from(configuration.inbox_directory),
+            control_endpoint: PathBuf::from(configuration.control_endpoint),
+            device_name: configuration.device_name,
+            broker: configuration.broker,
+            relay: configuration.relay,
+        },
+        envoix_client::api::Client::default(),
+        Arc::new(ForeignApplicationVault::new(vault)),
+        credential_protection,
+    )
+}
+
+/// The application owns the store and calls the engine directly. No socket is bound.
+#[derive(uniffi::Object)]
+pub struct FfiEnvoixRuntime {
+    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+    engine: Arc<tokio::sync::RwLock<Option<envoix_agent::EnvoixRuntime>>>,
+    stop: envoix_client::TransferCancelToken,
+}
+
+#[uniffi::export]
+impl FfiEnvoixRuntime {
+    #[uniffi::constructor]
+    pub fn open(
+        configuration: FfiAgentHostConfiguration,
+        vault: Arc<dyn FfiApplicationVault>,
+    ) -> Result<Arc<Self>, FfiAgentHostError> {
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let _guard = crate::ffi_runtime().enter();
+            let engine = envoix_agent::EnvoixRuntime::open(configured_host(configuration, vault))
+                .map_err(ffi_host_error)?;
+            Ok(Arc::new(Self {
+                engine: Arc::new(tokio::sync::RwLock::new(Some(engine))),
+                stop: envoix_client::TransferCancelToken::new(),
+            }))
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = (configuration, vault);
+            Err(host_failure(
+                FfiAgentHostErrorCode::UnsupportedPlatform,
+                "desktop runtime unavailable",
+            ))
+        }
+    }
+
+    pub async fn call(
+        &self,
+        request: FfiAgentRequest,
+    ) -> Result<FfiAgentResponse, FfiAgentControlError> {
+        let request = core_agent_request(request)?;
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let engine = self.engine.clone();
+            let stop = self.stop.clone();
+            spawn_on_ffi_runtime(async move {
+                let stopped =
+                    || control_failure(FfiAgentControlErrorCode::Unavailable, "runtime stopped");
+                let guard = engine.read().await;
+                let runtime = guard.as_ref().ok_or_else(stopped)?;
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => Err(stopped()),
+                    response = runtime.call(request) => Ok(ffi_agent_response(response)),
+                }
+            })
+            .await
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+        {
+            let _ = request;
+            Err(control_failure(
+                FfiAgentControlErrorCode::UnsupportedPlatform,
+                "desktop runtime unavailable",
+            ))
+        }
+    }
+
+    pub async fn shutdown(&self) {
+        self.stop.cancel();
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let engine = self.engine.clone();
+            spawn_on_ffi_runtime(async move {
+                let mut guard = engine.write().await;
+                if let Some(runtime) = guard.take() {
+                    runtime.shutdown().await;
+                }
+            })
+            .await;
+        }
+    }
+}
+
+impl Drop for FfiEnvoixRuntime {
+    fn drop(&mut self) {
+        self.stop.cancel();
+    }
 }
 
 #[derive(uniffi::Object)]
@@ -1463,6 +1559,81 @@ mod tests {
         let output = format!("{pairing:?}");
         assert!(!output.contains("room-secret"));
         assert!(!output.contains("verify-secret"));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn application_runtime_reuses_helper_store_without_opening_a_socket() {
+        let directory = tempfile::tempdir().unwrap();
+        let state_directory = directory.path().join("state");
+        let inbox_directory = directory.path().join("inbox");
+        let control_endpoint = directory.path().join("agent.sock");
+        let configuration = FfiAgentHostConfiguration {
+            state_directory: state_directory.display().to_string(),
+            inbox_directory: inbox_directory.display().to_string(),
+            control_endpoint: control_endpoint.display().to_string(),
+            device_name: "ffi-host-test".into(),
+            broker: envoix_client::DEFAULT_RENDEZVOUS_BROKER.into(),
+            relay: None,
+            credential_protection: FfiAgentCredentialProtection::AppleKeychain,
+        };
+        let vault: Arc<dyn FfiApplicationVault> = Arc::new(MemoryVault::default());
+        let host = FfiAgentHost::start(configuration.clone(), vault.clone()).unwrap();
+        host.wait_until_ready().await.unwrap();
+        assert!(matches!(
+            FfiEnvoixRuntime::open(configuration.clone(), vault.clone()),
+            Err(FfiAgentHostError::Failed {
+                code: FfiAgentHostErrorCode::StateAlreadyOwned,
+                ..
+            })
+        ));
+        host.shutdown().await.unwrap();
+
+        let mut store = envoix_client::product::ProductStore::open_with_vault(
+            &state_directory,
+            Arc::new(ForeignApplicationVault::new(vault.clone())),
+        )
+        .unwrap();
+        let broker = format!(
+            "{}@127.0.0.1:8555",
+            configuration.broker.split('@').next().unwrap()
+        );
+        let pending = store.prepare_device("Phone", &broker, None).unwrap();
+        let mut credential = b"ENVR\x01".to_vec();
+        credential.extend_from_slice(&[0x42; 32]);
+        store.commit_device(pending, &credential, 0).unwrap();
+        drop(store);
+        assert!(matches!(
+            FfiEnvoixRuntime::open(configuration.clone(), Arc::new(MemoryVault::default())),
+            Err(FfiAgentHostError::Failed {
+                code: FfiAgentHostErrorCode::VaultUnavailable,
+                ..
+            })
+        ));
+        let app = FfiEnvoixRuntime::open(configuration.clone(), vault.clone()).unwrap();
+        assert!(matches!(app.call(FfiAgentRequest::Status).await.unwrap(),
+            FfiAgentResponse::Status { status } if status.paired_devices == 1));
+        assert!(!control_endpoint.exists());
+        let FfiAgentResponse::Diagnostics { diagnostics } =
+            app.call(FfiAgentRequest::Diagnostics).await.unwrap()
+        else {
+            panic!("missing diagnostics")
+        };
+        assert_eq!(
+            diagnostics.control_transport,
+            FfiAgentControlTransport::InProcess
+        );
+        assert_eq!(
+            diagnostics.credential_protection,
+            FfiAgentCredentialProtection::AppleKeychain
+        );
+        app.shutdown().await;
+        app.shutdown().await;
+        assert!(app.call(FfiAgentRequest::Status).await.is_err());
+        FfiEnvoixRuntime::open(configuration, vault)
+            .unwrap()
+            .shutdown()
+            .await;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]

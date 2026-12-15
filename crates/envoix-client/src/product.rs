@@ -1465,6 +1465,17 @@ impl ProductStore {
             .find(|device| device.id == id)
     }
 
+    /// Check a change of vault owner without exporting or replacing any secret.
+    pub fn verify_device_references(&self) -> Result<(), EngineStoreError> {
+        for record in self.device_records() {
+            let reference = VaultReference::parse(record.credential_reference)?;
+            if !self.vault.contains(&reference)? {
+                return Err(EngineStoreError::MissingVaultCredential);
+            }
+        }
+        Ok(())
+    }
+
     pub fn device_credential(&self, id: &str) -> Result<SecretBytes, EngineStoreError> {
         let device = self
             .device_record(id)
