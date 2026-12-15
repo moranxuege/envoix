@@ -456,6 +456,18 @@ Evidence sources:
 
 ## 9. T3 late digest, reuse, checkpoints, and crash ordering
 
+The sequential sender feeds BLAKE3 from the same plaintext buffers used for
+encoding. For a deferred digest it proposes the result before sending the last
+block, including when that block is the entire file. A successful reuse decision
+saves at most that block. Empty files still negotiate their digest. On resume
+the sender rehashes the committed prefix to reconstruct BLAKE3 state without
+sending it again. The next block number describes the entire contiguous prefix.
+
+Desktop outbox snapshots compute digests during the copy. These normally enter
+the offer as known digests so the receiver can select reuse before payload.
+If digest bytes would exceed the offer size limit, the sender defers them on
+the wire and retains the local values to check against the stream.
+
 Each file entry has one durable arbiter:
 
 ```text

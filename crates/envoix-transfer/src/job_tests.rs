@@ -270,3 +270,85 @@ fn canonical_sibling_name_collisions_become_a_source_issue() {
     assert_eq!(issues[0].relative_components, canonical);
     assert_eq!(issues[0].kind, SourceIssueKind::InvalidName);
 }
+
+#[test]
+fn long_nested_offer_defers_digests_only_when_needed_to_fit() {
+    let mut manifest = crate::test_support::offer().manifest;
+    let file = manifest.entries[0].clone();
+    let root = &mut manifest.entries[0];
+    root.kind = ManifestEntryKindV2::Directory;
+    root.plaintext_size = 0;
+    root.content_digest = EntryContentDigestV2::Deferred;
+    let directory = root.clone();
+    manifest.entries.push(ManifestEntryV2 {
+        entry_id: 1,
+        parent_entry_id: Some(0),
+        component: "d".repeat(200),
+        ..directory
+    });
+    for id in 2..MAX_MANIFEST_V2_ENTRIES as u32 {
+        manifest.entries.push(ManifestEntryV2 {
+            entry_id: id,
+            parent_entry_id: Some(1),
+            component: format!("{id:0174}"),
+            ..file.clone()
+        });
+    }
+    manifest.totals.directory_count = 2;
+    manifest.totals.file_count = MAX_MANIFEST_V2_ENTRIES as u32 - 2;
+    manifest.totals.total_plaintext_bytes =
+        u64::from(manifest.totals.file_count) * file.plaintext_size;
+    assert!(matches!(
+        encode_manifest_offer_v2(&manifest),
+        Err(ManifestV2CodecError::EncodedOfferTooLarge)
+    ));
+    let sealed = SealedTransferJob::encode(manifest).unwrap();
+    assert!(
+        sealed
+            .manifest
+            .entries
+            .iter()
+            .all(|entry| entry.content_digest == EntryContentDigestV2::Deferred)
+    );
+    assert_eq!(
+        encode_manifest_offer_v2(&sealed.manifest).unwrap(),
+        sealed.offer_bytes
+    );
+}
+
+#[tokio::test]
+async fn snapshot_hashes_across_buffers_without_changing_a_sealed_offer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("data");
+    let mut bytes = vec![1; HASH_READ_BUFFER_BYTES + 9];
+    bytes[HASH_READ_BUFFER_BYTES..].fill(2);
+    fs::write(&path, &bytes).await.unwrap();
+    let digest = ContentDigestV2(*blake3::hash(&bytes).as_bytes());
+    for already_sealed in [false, true] {
+        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+        job.add_local_path(path.clone()).await.unwrap();
+        job.prepare_all().await.unwrap();
+        if already_sealed {
+            job.seal_for_send().unwrap();
+        }
+        let original = job.structural_digest();
+        let cache = dir.path().join(already_sealed.to_string());
+        fs::create_dir(&cache).await.unwrap();
+        job.snapshot_files(&cache).await.unwrap();
+        if already_sealed {
+            assert_eq!(job.structural_digest(), original);
+            assert_eq!(
+                job.manifest().unwrap().entries[0].content_digest,
+                EntryContentDigestV2::Deferred
+            );
+        } else {
+            assert_eq!(
+                job.seal_for_send().unwrap().entries[0].content_digest,
+                EntryContentDigestV2::Known(digest)
+            );
+        }
+        let source = job.source_for_sealed_entry(0).unwrap();
+        assert_eq!(source.expected_digest, Some(digest));
+        assert_eq!(source.hash().await.unwrap(), digest);
+    }
+}

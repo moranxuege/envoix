@@ -2346,8 +2346,6 @@ async fn create_agent_transfer(
     if job.lifecycle() != api::JobLifecycle::ReadyToSend {
         bail!("Transfer source preparation requires a user decision");
     }
-    job.seal_for_send()?;
-
     let transfer = outbox::enqueue(&runtime, &device, job).await?;
     let transfer_id = &transfer.id;
     record_agent_event(
@@ -5025,6 +5023,10 @@ mod tests {
         assert!(unrelated.exists());
         let id = agent_job_id(&transfer.content_id).unwrap();
         let job = jobs.load(id).await.unwrap().unwrap();
+        assert!(matches!(
+            job.manifest().unwrap().entries[0].content_digest,
+            api::EntryContentDigestV2::Known(_)
+        ));
         let mut cached = job
             .source_for_sealed_entry(0)
             .unwrap()

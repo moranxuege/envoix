@@ -320,6 +320,7 @@ fn accept_all_entries(offer: &ManifestOfferV2) -> ManifestAcceptV2 {
 
 #[derive(Default)]
 struct CapturingConnection {
+    reuse: bool,
     sent: Vec<ManifestV2Frame>,
 }
 
@@ -334,7 +335,20 @@ impl ManifestV2FrameConnection for CapturingConnection {
     }
 
     async fn recv_manifest_v2_frame(&mut self) -> Result<ManifestV2Frame, ProtocolError> {
-        panic!("the test uses a known digest and does not receive control frames")
+        let Some(ManifestV2Frame::EntryContentDigest(proposal)) = self.sent.last() else {
+            panic!("expected a deferred digest proposal");
+        };
+        assert_eq!(proposal.decision, EntryDigestDecisionV2::Proposed);
+        Ok(ManifestV2Frame::EntryContentDigest(
+            EntryContentDigestFrameV2 {
+                decision: if self.reuse {
+                    EntryDigestDecisionV2::ReuseExisting
+                } else {
+                    EntryDigestDecisionV2::ContinuePayload
+                },
+                ..*proposal
+            },
+        ))
     }
 
     fn export_keying_material(
@@ -768,4 +782,86 @@ async fn receiver_journal_rejects_invalid_committed_records() {
         store.load(id).await,
         Err(ManifestV2DataError::Json(_))
     ));
+}
+
+#[tokio::test]
+async fn deferred_digest_reads_one_source_stream_and_preserves_resume_and_reuse() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("stream.txt");
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    for (size, next, reuse, sent_blocks) in [
+        (0, 0, false, 0),
+        (block, 0, true, 0),
+        (block + 7, 0, false, 2),
+        (block + 7, 1, false, 1),
+        (block + 7, 2, false, 0),
+        (block + 7, 0, true, 1),
+    ] {
+        let mut bytes = vec![b'a'; size];
+        if size > block {
+            bytes[block..].fill(b'b');
+        }
+        fs::write(&path, &bytes).await.unwrap();
+        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+        job.add_local_path(path.clone()).await.unwrap();
+        job.prepare_all().await.unwrap();
+        let offer = build_manifest_offer_v2(job.seal_for_send().unwrap().clone()).unwrap();
+        let record = SenderDeliveryRecordV2::new(&offer);
+        let entry = &offer.manifest.entries[0];
+        assert_eq!(entry.content_digest, EntryContentDigestV2::Deferred);
+        let source = job.source_for_sealed_entry(0).unwrap();
+        let opens = source.opens.clone();
+        let mut connection = CapturingConnection {
+            reuse,
+            ..Default::default()
+        };
+        let resumed = (next * block as u64).min(size as u64);
+        let mut completed = resumed;
+        let result = send_file(
+            &mut connection,
+            record.identity(),
+            entry,
+            EntryPlanV2 {
+                entry_id: 0,
+                disposition: EntryDispositionV2::ReceivePayload,
+                next_plaintext_block: next,
+            },
+            source,
+            EntryEncodingV2::Zstd,
+            FileTransferProgress {
+                completed_plaintext_bytes: &mut completed,
+                total_plaintext_bytes: size as u64,
+                sink: &RecordingProgress::default(),
+                resumed_entry_bytes: resumed,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(opens.load(std::sync::atomic::Ordering::Relaxed), 1);
+        assert_eq!(
+            result.final_digest,
+            ContentDigestV2(*blake3::hash(&bytes).as_bytes())
+        );
+        assert_eq!(
+            result.completion_choice == EntryCompletionChoiceV2::ReuseChosen,
+            reuse
+        );
+        assert_eq!(completed, size as u64);
+        assert_eq!(
+            connection
+                .sent
+                .iter()
+                .filter(|f| matches!(f, ManifestV2Frame::EntryBlock(_)))
+                .count(),
+            sent_blocks
+        );
+        assert_eq!(
+            connection
+                .sent
+                .iter()
+                .filter(|f| matches!(f, ManifestV2Frame::EntryContentDigest(_)))
+                .count(),
+            1
+        );
+    }
 }

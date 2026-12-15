@@ -79,17 +79,14 @@ pub(super) async fn enqueue(
     mut job: api::CanonicalTransferJob,
 ) -> Result<Transfer> {
     let (content_id, transfer_id) = agent_transfer_ids(&job)?;
-    let bytes = job
-        .manifest()
-        .context("missing sealed manifest")?
-        .totals
-        .total_plaintext_bytes;
+    let bytes = job.inventory_summary().total_plaintext_bytes;
     let store = api::TransferJobStore::new(jobs(runtime));
     let path = store.job_path(job.job_id());
     if let Err(error) = snapshot(&mut job, &path, bytes, CACHE_BYTES).await {
         tracing::warn!(%transfer_id, %error, "snapshot unavailable, retaining original source references");
     }
     let result = async {
+        job.seal_for_send()?;
         store.save(&job).await?;
         Ok(lock(&runtime.store)?.create_transfer(device, transfer_id, content_id, bytes)?)
     }
@@ -245,7 +242,7 @@ pub(super) fn start(runtime: &Arc<AgentRuntime>) -> Result<()> {
 mod tests {
     use super::*;
 
-    async fn sealed(paths: &[&Path]) -> api::CanonicalTransferJob {
+    async fn prepared(paths: &[&Path]) -> api::CanonicalTransferJob {
         let mut job = api::CanonicalTransferJob::new(api::CompressionPolicyV2::Smart).unwrap();
         for path in paths {
             job.add_local_path(path.canonicalize().unwrap())
@@ -253,7 +250,6 @@ mod tests {
                 .unwrap();
         }
         job.prepare_all().await.unwrap();
-        job.seal_for_send().unwrap();
         job
     }
 
@@ -266,8 +262,8 @@ mod tests {
         let b = dir.path().join("b");
         fs::write(&a, b"abc").unwrap();
         fs::write(&b, b"def").unwrap();
-        let mut first = sealed(&[&a, &b]).await;
-        let mut second = sealed(&[&a, &b]).await;
+        let mut first = prepared(&[&a, &b]).await;
+        let mut second = prepared(&[&a, &b]).await;
         let one = jobs.job_path(first.job_id());
         let two = jobs.job_path(second.job_id());
         let (x, y) = tokio::join!(
@@ -283,7 +279,13 @@ mod tests {
             one.with_extension("cache").exists(),
             two.with_extension("cache").exists()
         );
-        for (job, path) in [(first, one), (second, two)] {
+        for (mut job, path) in [(first, one), (second, two)] {
+            let cached = path.with_extension("cache").exists();
+            let manifest = job.seal_for_send().unwrap();
+            assert!(manifest.entries.iter().all(|entry| matches!(
+                entry.content_digest,
+                api::EntryContentDigestV2::Known(_)
+            ) == cached));
             for id in 0..2 {
                 assert_eq!(
                     job.source_for_sealed_entry(id)
@@ -307,8 +309,8 @@ mod tests {
             .set_len(MAX_TASK_BYTES)
             .unwrap();
         fs::write(&b, b"x").unwrap();
-        let mut job = sealed(&[&a, &b]).await;
-        let bytes = job.manifest().unwrap().totals.total_plaintext_bytes;
+        let mut job = prepared(&[&a, &b]).await;
+        let bytes = job.inventory_summary().total_plaintext_bytes;
         assert_eq!(bytes, MAX_TASK_BYTES + 1);
         let path = api::TransferJobStore::new(dir.path()).job_path(job.job_id());
         snapshot(&mut job, &path, bytes, CACHE_BYTES).await.unwrap();
@@ -325,11 +327,18 @@ mod tests {
         let b = dir.path().join("b");
         fs::write(&a, b"a").unwrap();
         fs::write(&b, b"b").unwrap();
-        let mut job = sealed(&[&a, &b]).await;
+        let mut job = prepared(&[&a, &b]).await;
         let path = api::TransferJobStore::new(dir.path()).job_path(job.job_id());
         fs::write(&b, b"changed").unwrap();
         assert!(snapshot(&mut job, &path, 2, CACHE_BYTES).await.is_err());
         assert!(!path.with_extension("cache").exists());
+        let manifest = job.seal_for_send().unwrap();
+        assert!(
+            manifest
+                .entries
+                .iter()
+                .all(|entry| entry.content_digest == api::EntryContentDigestV2::Deferred)
+        );
         job.source_for_sealed_entry(0)
             .unwrap()
             .open()

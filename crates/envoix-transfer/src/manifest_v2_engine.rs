@@ -1158,47 +1158,58 @@ where
 
     let mut file = source.open().await?;
     let mut payload_hasher = blake3::Hasher::new();
-    let mut hash_task = if known_digest.is_none() {
-        let hash_source = source.clone();
-        PendingHashTask::new(tokio::spawn(async move { hash_source.hash().await }))
-    } else {
-        PendingHashTask::empty()
-    };
-    let mut late_digest = None;
-    let mut reuse_chosen = false;
     let mut block_index = 0_u64;
     let mut plaintext_offset = 0_u64;
-    while plaintext_offset < entry.plaintext_size {
-        if late_digest.is_none() && hash_task.is_finished() {
-            let digest = await_hash_task(hash_task.take()).await?;
-            late_digest = Some(digest);
-            reuse_chosen =
-                send_late_digest_and_receive_status(connection, identity, entry.entry_id, digest)
-                    .await?;
-            if reuse_chosen {
-                break;
-            }
-        }
+    let mut reuse_chosen = false;
+    // Hash exactly the plaintext we feed to the encoder. Hold the last block
+    // until the receiver decides whether to reuse its existing object.
+    let final_digest = loop {
         let remaining = entry.plaintext_size - plaintext_offset;
         let length = remaining.min(block_bytes as u64) as usize;
         let mut bytes = vec![0_u8; length];
         file.read_exact(&mut bytes).await?;
         payload_hasher.update(&bytes);
-        if block_index >= plan.next_plaintext_block {
-            let response = connection
-                .send_entry_block_or_recv_frame(EntryBlockV2 {
-                    identity,
-                    entry_id: entry.entry_id,
-                    block_index,
-                    plaintext_offset,
-                    plaintext_length: length as u32,
-                    encoded_bytes: encode_block(encoding, bytes)?,
-                })
-                .await?;
-            if let Some(frame) = response {
-                handle_sender_control(frame, identity)?;
+        let last = remaining == length as u64;
+        let digest = if last {
+            let digest = ContentDigestV2(*payload_hasher.finalize().as_bytes());
+            if known_digest.is_some_and(|expected| expected != digest)
+                || source
+                    .expected_digest
+                    .is_some_and(|expected| expected != digest)
+            {
+                return Err(ManifestV2DataError::FinalMismatch);
             }
-            progress.sink.on_stage(TransferStage::FirstPayload);
+            if known_digest.is_none() {
+                source.verify_unchanged().await?;
+                reuse_chosen = send_late_digest_and_receive_status(
+                    connection,
+                    identity,
+                    entry.entry_id,
+                    digest,
+                )
+                .await?;
+            }
+            Some(digest)
+        } else {
+            None
+        };
+        if length > 0 && block_index >= plan.next_plaintext_block {
+            if !reuse_chosen {
+                let response = connection
+                    .send_entry_block_or_recv_frame(EntryBlockV2 {
+                        identity,
+                        entry_id: entry.entry_id,
+                        block_index,
+                        plaintext_offset,
+                        plaintext_length: length as u32,
+                        encoded_bytes: encode_block(encoding, bytes)?,
+                    })
+                    .await?;
+                if let Some(frame) = response {
+                    handle_sender_control(frame, identity)?;
+                }
+                progress.sink.on_stage(TransferStage::FirstPayload);
+            }
             *progress.completed_plaintext_bytes = progress
                 .completed_plaintext_bytes
                 .checked_add(length as u64)
@@ -1208,59 +1219,17 @@ where
                 progress.total_plaintext_bytes,
             );
         }
+        if let Some(digest) = digest {
+            break digest;
+        }
         block_index = block_index
             .checked_add(1)
             .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
         plaintext_offset = plaintext_offset
             .checked_add(length as u64)
             .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-    }
-
-    let final_digest = if reuse_chosen {
-        source.verify_unchanged().await?;
-        let entry_progress = progress.resumed_entry_bytes.max(plaintext_offset).max(
-            plan.next_plaintext_block
-                .saturating_mul(block_bytes as u64)
-                .min(entry.plaintext_size),
-        );
-        *progress.completed_plaintext_bytes = progress
-            .completed_plaintext_bytes
-            .checked_add(entry.plaintext_size.saturating_sub(entry_progress))
-            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-        progress.sink.on_progress(
-            *progress.completed_plaintext_bytes,
-            progress.total_plaintext_bytes,
-        );
-        late_digest.ok_or(ManifestV2DataError::DigestConflict)?
-    } else {
-        let payload_digest = ContentDigestV2(*payload_hasher.finalize().as_bytes());
-        source.verify_unchanged().await?;
-        match known_digest {
-            Some(expected) if expected != payload_digest => {
-                return Err(ManifestV2DataError::FinalMismatch);
-            }
-            Some(expected) => expected,
-            None => {
-                let digest = match late_digest {
-                    Some(digest) => digest,
-                    None => await_hash_task(hash_task.take()).await?,
-                };
-                if digest != payload_digest {
-                    return Err(ManifestV2DataError::FinalMismatch);
-                }
-                if late_digest.is_none() {
-                    reuse_chosen = send_late_digest_and_receive_status(
-                        connection,
-                        identity,
-                        entry.entry_id,
-                        digest,
-                    )
-                    .await?;
-                }
-                digest
-            }
-        }
     };
+    source.verify_unchanged().await?;
     let completion = EntryCompleteV2 {
         identity,
         entry_id: entry.entry_id,
@@ -1314,49 +1283,6 @@ where
         return Err(ManifestV2DataError::IdentityMismatch);
     }
     Ok(response.decision == EntryDigestDecisionV2::ReuseExisting)
-}
-
-async fn await_hash_task(
-    task: Option<tokio::task::JoinHandle<Result<ContentDigestV2, TransferJobError>>>,
-) -> Result<ContentDigestV2, ManifestV2DataError> {
-    task.ok_or(ManifestV2DataError::DigestConflict)?
-        .await
-        .map_err(|error| ManifestV2DataError::Internal(error.to_string()))?
-        .map_err(ManifestV2DataError::Job)
-}
-
-struct PendingHashTask {
-    task: Option<tokio::task::JoinHandle<Result<ContentDigestV2, TransferJobError>>>,
-}
-
-impl PendingHashTask {
-    fn new(task: tokio::task::JoinHandle<Result<ContentDigestV2, TransferJobError>>) -> Self {
-        Self { task: Some(task) }
-    }
-
-    fn empty() -> Self {
-        Self { task: None }
-    }
-
-    fn is_finished(&self) -> bool {
-        self.task
-            .as_ref()
-            .is_some_and(tokio::task::JoinHandle::is_finished)
-    }
-
-    fn take(
-        &mut self,
-    ) -> Option<tokio::task::JoinHandle<Result<ContentDigestV2, TransferJobError>>> {
-        self.task.take()
-    }
-}
-
-impl Drop for PendingHashTask {
-    fn drop(&mut self) {
-        if let Some(task) = self.task.take() {
-            task.abort();
-        }
-    }
 }
 
 async fn recv_entry_start<C>(

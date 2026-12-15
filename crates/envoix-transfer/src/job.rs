@@ -9,8 +9,8 @@ use envoix_protocol::manifest_v2::{
     CompressionPolicyV2, ContentDigestV2, EntryContentDigestV2, JobIdV2,
     MAX_MANIFEST_V2_COMPONENT_BYTES, MAX_MANIFEST_V2_ENTRIES, MAX_MANIFEST_V2_PATH_BYTES,
     MAX_MANIFEST_V2_PATH_DEPTH, MAX_MANIFEST_V2_ROOTS, ManifestEntryKindV2, ManifestEntryV2,
-    ManifestRootV2, ManifestTotalsV2, ManifestV2, SourceCompletenessV2, build_manifest_offer_v2,
-    encode_manifest_offer_v2,
+    ManifestRootV2, ManifestTotalsV2, ManifestV2, ManifestV2CodecError, SourceCompletenessV2,
+    build_manifest_offer_v2, encode_manifest_offer_v2,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -164,6 +164,9 @@ pub struct InventorySummary {
 
 #[derive(Clone)]
 pub struct PreparedFileSource {
+    pub(crate) expected_digest: Option<ContentDigestV2>,
+    #[cfg(test)]
+    pub(crate) opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     path: PathBuf,
     fingerprint: SourceFingerprint,
 }
@@ -180,6 +183,9 @@ impl fmt::Debug for PreparedFileSource {
 impl PreparedFileSource {
     pub async fn open(&self) -> Result<fs::File, TransferJobError> {
         verify_source_fingerprint(&self.path, &self.fingerprint).await?;
+        #[cfg(test)]
+        self.opens
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Ok(fs::File::open(&self.path).await?)
     }
 
@@ -309,6 +315,32 @@ struct SealedTransferJob {
     manifest: ManifestV2,
     structural_digest: ContentDigestV2,
     offer_bytes: Vec<u8>,
+}
+
+impl SealedTransferJob {
+    fn encode(mut manifest: ManifestV2) -> Result<Self, ManifestV2CodecError> {
+        // Long nested paths may leave no room for optional digests. Keep the
+        // local expectations in the inventory even when the wire defers them.
+        let offer_bytes = match encode_manifest_offer_v2(&manifest) {
+            Err(ManifestV2CodecError::EncodedOfferTooLarge)
+                if manifest.entries.iter().any(|entry| {
+                    matches!(entry.content_digest, EntryContentDigestV2::Known(_))
+                }) =>
+            {
+                for entry in &mut manifest.entries {
+                    entry.content_digest = EntryContentDigestV2::Deferred;
+                }
+                encode_manifest_offer_v2(&manifest)?
+            }
+            result => result?,
+        };
+        let offer = build_manifest_offer_v2(manifest)?;
+        Ok(Self {
+            manifest: offer.manifest,
+            structural_digest: offer.structural_digest,
+            offer_bytes,
+        })
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -955,16 +987,22 @@ impl CanonicalTransferJob {
             .and_then(|entry| entry.digest)
     }
 
-    /// Snapshot a freshly sealed job into an empty caller-owned directory.
+    /// Snapshot prepared files into an empty caller-owned directory. Before
+    /// sealing, the copy pass also supplies the manifest's BLAKE3 digests.
+    /// Already sealed jobs keep their original manifest and selection revision.
     /// Only switch the local bindings once every copy has been verified.
     /// The caller owns cleanup, including partial output on failure.
     pub async fn snapshot_files(&mut self, directory: &Path) -> Result<(), TransferJobError> {
-        if self.lifecycle != JobLifecycle::Sealed {
+        if !matches!(
+            self.lifecycle,
+            JobLifecycle::ReadyToSend | JobLifecycle::Sealed
+        ) {
             return Err(TransferJobError::PreparationIncomplete);
         }
+        let mut buffer = vec![0; HASH_READ_BUFFER_BYTES];
         let directory = fs::canonicalize(directory).await?;
         let mut replacements = Vec::new();
-        for entry in &self.inventory {
+        for (index, entry) in self.inventory.iter().enumerate() {
             if entry.kind != ManifestEntryKindV2::RegularFile {
                 continue;
             }
@@ -973,28 +1011,42 @@ impl CanonicalTransferJob {
                 .get(&entry.item_id)
                 .ok_or(TransferJobError::UnknownItem(entry.item_id))?;
             verify_fingerprint(binding).await?;
-            let source = fs::File::open(&binding.path).await?;
+            let mut source = fs::File::open(&binding.path).await?;
             let metadata = source.metadata().await?;
             if !metadata.is_file() || fingerprint(&binding.path, &metadata) != binding.fingerprint {
                 return Err(TransferJobError::SourceChanged);
             }
             let path = directory.join(entry.item_id.0.to_string());
             let mut target = fs::File::create_new(&path).await?;
-            let mut bounded = source.take(entry.plaintext_size);
-            let copied = tokio::io::copy(&mut bounded, &mut target).await?;
+            let mut remaining = entry.plaintext_size;
+            let mut hasher = blake3::Hasher::new();
+            while remaining != 0 {
+                let length = remaining.min(buffer.len() as u64) as usize;
+                let bytes = &mut buffer[..length];
+                source.read_exact(bytes).await?;
+                hasher.update(bytes);
+                target.write_all(bytes).await?;
+                remaining -= length as u64;
+            }
             target.flush().await?;
-            if copied != entry.plaintext_size {
+            let digest = ContentDigestV2(*hasher.finalize().as_bytes());
+            if entry.digest.is_some_and(|expected| expected != digest) {
                 return Err(TransferJobError::SourceChanged);
             }
             verify_fingerprint(binding).await?;
             drop(target);
             let snapshot = fingerprint(&path, &fs::metadata(&path).await?);
-            replacements.push((entry.item_id, path, snapshot));
+            replacements.push((index, path, snapshot, digest));
         }
-        for (id, path, fingerprint) in replacements {
+        if self.lifecycle == JobLifecycle::ReadyToSend && !replacements.is_empty() {
+            self.bump_revision()?;
+        }
+        for (index, path, fingerprint, digest) in replacements {
+            let entry = &mut self.inventory[index];
+            entry.digest = Some(digest);
             let binding = self
                 .source_bindings
-                .get_mut(&id)
+                .get_mut(&entry.item_id)
                 .expect("validated source binding");
             binding.path = path;
             binding.fingerprint = fingerprint;
@@ -1027,6 +1079,9 @@ impl CanonicalTransferJob {
             .get(&entry.item_id)
             .ok_or(TransferJobError::UnknownItem(entry.item_id))?;
         Ok(PreparedFileSource {
+            expected_digest: entry.digest,
+            #[cfg(test)]
+            opens: Default::default(),
             path: binding.path.clone(),
             fingerprint: binding.fingerprint.clone(),
         })
@@ -1100,15 +1155,10 @@ impl CanonicalTransferJob {
                 total_plaintext_bytes: summary.total_plaintext_bytes,
             },
         };
-        let offer = build_manifest_offer_v2(manifest)
-            .map_err(|error| TransferJobError::Protocol(error.to_string()))?;
-        let offer_bytes = encode_manifest_offer_v2(&offer.manifest)
-            .map_err(|error| TransferJobError::Protocol(error.to_string()))?;
-        self.sealed = Some(SealedTransferJob {
-            manifest: offer.manifest,
-            structural_digest: offer.structural_digest,
-            offer_bytes,
-        });
+        self.sealed = Some(
+            SealedTransferJob::encode(manifest)
+                .map_err(|error| TransferJobError::Protocol(error.to_string()))?,
+        );
         self.lifecycle = JobLifecycle::Sealed;
         self.updated_unix_ms = unix_time_ms().max(self.updated_unix_ms);
         self.sealed
