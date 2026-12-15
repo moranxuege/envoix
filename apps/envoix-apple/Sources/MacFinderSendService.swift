@@ -14,6 +14,23 @@ final class MacApplicationDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private var shuttingDown = false
+    private var shutdownComplete = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard !shutdownComplete else { return .terminateNow }
+        guard !shuttingDown else { return .terminateCancel }
+        shuttingDown = true
+        // Keep AppKit's ordinary event loop alive while Rust drains network tasks.
+        Task { @MainActor in
+            let client = AppleApplicationRuntime.shared.runtimeClient
+            await client.shutdown()
+            shutdownComplete = true
+            sender.terminate(nil)
+        }
+        return .terminateCancel
+    }
+
     func applicationShouldHandleReopen(
         _ sender: NSApplication,
         hasVisibleWindows flag: Bool

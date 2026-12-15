@@ -53,9 +53,7 @@ ios_sim_destination="${ENVOIX_IOS_SIM_DESTINATION:-}"
 macos_release_team_id="6638TTB2SF"
 macos_development_identity="Apple Development"
 macos_hosted_test_bundle_id="com.envoix.app.hosted-tests"
-macos_helper_bundle_id="com.envoix.app.engine-helper"
-macos_debug_helper_bundle_id="$macos_helper_bundle_id.debug"
-macos_helper_keychain_group="$macos_release_team_id.com.envoix.engine.credentials"
+macos_engine_keychain_group="$macos_release_team_id.com.envoix.engine.credentials"
 required_shared_schemes=(
   Envoix
   Envoix-iOS
@@ -79,6 +77,7 @@ Build commands:
   ios-device-build [...]         Build for ENVOIX_IOS_DEVICE_DESTINATION
   macos-build [...]              Incrementally build the macOS app
   macos-debug-signed             Build a locally usable, Keychain-enabled signed Debug app
+  macos-keychain-test            Probe the shared group with a random, metadata-only query
   macos-test-build [...]         Build the macOS App-hosted tests without running them
   macos-test [...]               Run the macOS App-hosted test target
   macos-test-rerun [...]         Rerun the built macOS App-hosted tests
@@ -109,7 +108,7 @@ Environment:
                                 Set to 1 to let Xcode register this Mac for Debug signing
   ENVOIX_MACOS_DEVELOPER_ID     Full Developer ID Application identity for Team 6638TTB2SF
   ENVOIX_MACOS_NOTARY_PROFILE   notarytool Keychain profile name
-  ENVOIX_MACOS_HELPER_PROFILE   Developer ID profile name for the engine helper
+  ENVOIX_MACOS_APP_PROFILE   Developer ID profile name for the main application
   ENVOIX_MACOS_RELEASE_DIR      New absolute output directory (default: dist/macos/<timestamp>)
   ENVOIX_BUILD_CACHE_MIN_FREE_GIB
                                 Hard free-space minimum (default: 32)
@@ -325,65 +324,42 @@ verify_macos_signed_bundle() {
   local helper="$application/Contents/Library/LoginItems/EnvoixEngineHelper.app"
   local evidence_directory="$2"
   local verification_mode="$3"
-  local expected_helper_identifier="$4"
-  local application_details helper_details application_requirement helper_requirement
-  local application_identifier helper_identifier helper_group
-  local application_entitlements helper_entitlements
+  local application_details application_requirement
+  local application_identifier application_group
+  local application_entitlements
 
   [[ -d "$application" ]] || {
     echo "error: archived application is missing: $application" >&2
     exit 4
   }
-  [[ -d "$helper" ]] || {
-    echo "error: embedded Engine helper is missing: $helper" >&2
+  [[ ! -e "$helper" ]] || {
+    echo "error: unexpected embedded legacy login item: $helper" >&2
     exit 4
   }
 
   codesign --verify --deep --strict --verbose=2 "$application"
   application_details="$(codesign -dv --verbose=4 "$application" 2>&1)"
-  helper_details="$(codesign -dv --verbose=4 "$helper" 2>&1)"
   [[ "$application_details" == *"TeamIdentifier=$macos_release_team_id"* ]] || {
     echo "error: main application Team ID does not match $macos_release_team_id" >&2
-    exit 4
-  }
-  [[ "$helper_details" == *"TeamIdentifier=$macos_release_team_id"* ]] || {
-    echo "error: helper Team ID does not match $macos_release_team_id" >&2
     exit 4
   }
   [[ "$application_details" == *"(runtime)"* ]] || {
     echo "error: main application is not signed with hardened runtime" >&2
     exit 4
   }
-  [[ "$helper_details" == *"(runtime)"* ]] || {
-    echo "error: helper is not signed with hardened runtime" >&2
-    exit 4
-  }
 
   application_identifier="$(plutil -extract CFBundleIdentifier raw -o - "$application/Contents/Info.plist")"
-  helper_identifier="$(plutil -extract CFBundleIdentifier raw -o - "$helper/Contents/Info.plist")"
   [[ "$application_identifier" == "com.envoix.app" ]] || {
     echo "error: unexpected main application bundle identifier: $application_identifier" >&2
     exit 4
   }
-  [[ "$helper_identifier" == "$expected_helper_identifier" ]] || {
-    echo "error: unexpected helper bundle identifier: $helper_identifier" >&2
-    exit 4
-  }
 
   application_entitlements="$(codesign -d --entitlements - "$application" 2>/dev/null)"
-  helper_entitlements="$(codesign -d --entitlements - "$helper" 2>/dev/null)"
   printf '%s\n' "$application_entitlements" \
     > "$evidence_directory/application-entitlements.txt"
-  printf '%s\n' "$helper_entitlements" \
-    > "$evidence_directory/helper-entitlements.txt"
-  if [[ "$application_entitlements" == *"[Key] keychain-access-groups"* ]]; then
-    echo "error: GUI application must not have a Keychain access group" >&2
-    exit 4
-  fi
-  helper_group="$(printf '%s\n' "$helper_entitlements" \
-    | extract_keychain_access_groups)"
-  [[ "$helper_group" == "$macos_helper_keychain_group" ]] || {
-    echo "error: helper Keychain access group does not match $macos_helper_keychain_group" >&2
+  application_group="$(printf '%s\n' "$application_entitlements" | extract_keychain_access_groups)"
+  [[ "$application_group" == "$macos_engine_keychain_group" ]] || {
+    echo "error: application must have exactly the original Engine Keychain group" >&2
     exit 4
   }
   if [[ "$verification_mode" == "release" ]]; then
@@ -392,24 +368,13 @@ verify_macos_signed_bundle() {
       echo "error: release application must not allow debugger attachment" >&2
       exit 4
     fi
-    if printf '%s\n' "$helper_entitlements" \
-        | entitlement_boolean_is_true com.apple.security.get-task-allow; then
-      echo "error: release helper must not allow debugger attachment" >&2
-      exit 4
-    fi
   fi
 
   application_requirement="$(codesign -dr - "$application" 2>&1)"
-  helper_requirement="$(codesign -dr - "$helper" 2>&1)"
   if [[ "$verification_mode" == "release" ]]; then
     [[ "$application_requirement" == *"identifier \"com.envoix.app\""* \
           && "$application_requirement" == *"$macos_release_team_id"* ]] || {
       echo "error: main application designated requirement is incomplete" >&2
-      exit 4
-    }
-    [[ "$helper_requirement" == *"identifier \"$expected_helper_identifier\""* \
-          && "$helper_requirement" == *"$macos_release_team_id"* ]] || {
-      echo "error: helper designated requirement is incomplete" >&2
       exit 4
     }
   else
@@ -419,21 +384,15 @@ verify_macos_signed_bundle() {
       echo "error: Debug application designated requirement is incomplete" >&2
       exit 4
     }
-    [[ "$helper_requirement" == *"identifier \"$expected_helper_identifier\""* \
-          && "$helper_requirement" == *"anchor apple generic"* \
-          && "$helper_requirement" == *"Apple Development:"* ]] || {
-      echo "error: Debug helper designated requirement is incomplete" >&2
-      exit 4
-    }
   fi
 }
 
 verify_macos_debug_bundle() {
-  verify_macos_signed_bundle "$1" "$2" debug "$macos_debug_helper_bundle_id"
+  verify_macos_signed_bundle "$1" "$2" debug
 }
 
 verify_macos_release_bundle() {
-  verify_macos_signed_bundle "$1" "$2" release "$macos_helper_bundle_id"
+  verify_macos_signed_bundle "$1" "$2" release
 }
 
 validate_macos_debug_signing_authorization() {
@@ -545,9 +504,7 @@ build_macos_signed_debug() {
     CODE_SIGNING_REQUIRED=YES \
     CODE_SIGN_IDENTITY="$macos_development_identity" \
     ENABLE_HARDENED_RUNTIME=YES \
-    ENVOIX_ENGINE_HELPER_BUNDLE_IDENTIFIER="$macos_debug_helper_bundle_id" \
     ENVOIX_BUILD_TIMESTAMP="$envoix_build_timestamp" \
-    SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ENVOIX_SIGNED_DEBUG' \
     COMPILER_INDEX_STORE_ENABLE=NO \
     build
 
@@ -568,7 +525,7 @@ build_macos_release() {
 
   local identity="${ENVOIX_MACOS_DEVELOPER_ID:-}"
   local notary_profile="${ENVOIX_MACOS_NOTARY_PROFILE:-}"
-  local helper_profile="${ENVOIX_MACOS_HELPER_PROFILE:-}"
+  local app_profile="${ENVOIX_MACOS_APP_PROFILE:-}"
   local release_stamp release_directory archive_path application submission_zip artifact_zip
   [[ -n "$identity" ]] || {
     echo "error: set ENVOIX_MACOS_DEVELOPER_ID to the full Developer ID Application identity" >&2
@@ -578,12 +535,12 @@ build_macos_release() {
     echo "error: set ENVOIX_MACOS_NOTARY_PROFILE to a notarytool Keychain profile" >&2
     exit 2
   }
-  [[ -n "$helper_profile" ]] || {
-    echo "error: set ENVOIX_MACOS_HELPER_PROFILE to the engine helper's Developer ID profile" >&2
+  [[ -n "$app_profile" ]] || {
+    echo "error: set ENVOIX_MACOS_APP_PROFILE to the main application's Developer ID profile" >&2
     echo "error: manual Developer ID signing names its reviewed profile explicitly" >&2
     exit 2
   }
-  require_installed_provisioning_profile "$helper_profile" "com.envoix.app.engine-helper"
+  require_installed_provisioning_profile "$app_profile" "com.envoix.app"
   case "$identity" in
     "Developer ID Application:"*"($macos_release_team_id)") ;;
     *)
@@ -629,7 +586,7 @@ build_macos_release() {
     CODE_SIGNING_ALLOWED=YES \
     CODE_SIGNING_REQUIRED=YES \
     CODE_SIGN_IDENTITY="$identity" \
-    ENVOIX_MACOS_HELPER_PROFILE="$helper_profile" \
+    ENVOIX_MACOS_APP_PROFILE="$app_profile" \
     CODE_SIGN_INJECT_BASE_ENTITLEMENTS=NO \
     ENABLE_HARDENED_RUNTIME=YES \
     OTHER_CODE_SIGN_FLAGS=--timestamp \
@@ -663,7 +620,7 @@ if [[ "$#" -gt 0 ]]; then
 fi
 
 case "$command_name" in
-  prepare|ios-build|ios-test-build|ios-test|ios-device-build|macos-build|macos-debug-signed|macos-test-build|macos-test|macos-clipboard-test|macos-helper-test|macos-archive|macos-release|core-force)
+  prepare|ios-build|ios-test-build|ios-test|ios-device-build|macos-build|macos-debug-signed|macos-keychain-test|macos-test-build|macos-test|macos-clipboard-test|macos-helper-test|macos-archive|macos-release|core-force)
     if [[ "${ENVOIX_BUILD_LEASE_HELD:-0}" == "1" \
           && "${ENVOIX_BUILD_LEASE_MODE:-writer}" == "reader" ]]; then
       echo "error: $command_name cannot mutate products under a reader lease" >&2
@@ -756,6 +713,27 @@ case "$command_name" in
     }
     prepare_project
     build_macos_signed_debug
+    ;;
+  macos-keychain-test)
+    [[ "$#" -eq 0 ]] || { echo "error: macos-keychain-test accepts no arguments" >&2; exit 2; }
+    prepare_project
+    validate_macos_debug_signing_authorization
+    xcodebuild \
+      -project "$project" \
+      -scheme Envoix-macOS-Hosted \
+      -configuration Debug \
+      -destination 'platform=macOS,arch=arm64' \
+      -derivedDataPath "$macos_test_cache" \
+      DEVELOPMENT_TEAM="$macos_release_team_id" \
+      CODE_SIGN_STYLE=Automatic \
+      CODE_SIGNING_ALLOWED=YES \
+      CODE_SIGNING_REQUIRED=YES \
+      CODE_SIGN_IDENTITY="$macos_development_identity" \
+      ENVOIX_APPLICATION_BUNDLE_IDENTIFIER="$macos_hosted_test_bundle_id" \
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ENVOIX_SIGNED_VAULT_TEST' \
+      COMPILER_INDEX_STORE_ENABLE=NO \
+      -only-testing:Envoix-macOSUITests/MacOSAgentControlTests/testSignedAppCanQueryLegacyGroupWithoutReadingAnySecret \
+      test
     ;;
   macos-test)
     prepare_project

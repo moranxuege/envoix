@@ -180,7 +180,7 @@ final class ApplicationEngineAdapterTests: XCTestCase {
         )
         #elseif os(macOS)
         XCTAssertTrue(
-            firstSceneLookup.helperControlClient === secondSceneLookup.helperControlClient
+            firstSceneLookup.runtimeClient === secondSceneLookup.runtimeClient
         )
         #endif
         XCTAssertTrue(firstSceneLookup.workflow === secondSceneLookup.workflow)
@@ -198,9 +198,9 @@ final class ApplicationEngineAdapterTests: XCTestCase {
         let runtime = AppleApplicationRuntime(applicationEngine: adapter)
         let engineOwner = runtime.applicationEngine
         #elseif os(macOS)
-        let helperControlClient = FakeMacOSHelperControlClient()
-        let runtime = AppleApplicationRuntime(helperControlClient: helperControlClient)
-        let helperOwner = runtime.helperControlClient
+        let runtimeClient = FakeMacOSRuntimeControlling()
+        let runtime = AppleApplicationRuntime(runtimeClient: runtimeClient)
+        let runtimeOwner = runtime.runtimeClient
         #endif
         let controlOwner = runtime.workflow
         let firstScene = UUID()
@@ -232,7 +232,7 @@ final class ApplicationEngineAdapterTests: XCTestCase {
         #if os(iOS)
         XCTAssertTrue(runtime.applicationEngine === engineOwner)
         #elseif os(macOS)
-        XCTAssertTrue(runtime.helperControlClient === helperOwner)
+        XCTAssertTrue(runtime.runtimeClient === runtimeOwner)
         #endif
         XCTAssertTrue(runtime.workflow === controlOwner)
 
@@ -242,7 +242,7 @@ final class ApplicationEngineAdapterTests: XCTestCase {
         #if os(iOS)
         XCTAssertTrue(runtime.applicationEngine === engineOwner)
         #elseif os(macOS)
-        XCTAssertTrue(runtime.helperControlClient === helperOwner)
+        XCTAssertTrue(runtime.runtimeClient === runtimeOwner)
         #endif
         XCTAssertTrue(runtime.workflow === controlOwner)
         #if os(iOS)
@@ -808,9 +808,11 @@ private final class MemoryApplicationVault: FfiApplicationVault, @unchecked Send
 }
 
 #if os(macOS)
-private final class FakeMacOSHelperControlClient:
-    MacOSHelperControlClient, @unchecked Sendable
+private final class FakeMacOSRuntimeControlling:
+    MacOSRuntimeControlling, @unchecked Sendable
 {
+    func shutdown() async {}
+
     func call(request: FfiAgentRequest) async throws -> FfiAgentResponse {
         throw MacOSAgentControlClientError.unavailable
     }

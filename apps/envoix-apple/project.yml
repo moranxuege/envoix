@@ -22,13 +22,6 @@ targets:
       - Resources/PrivacyInfo.xcprivacy
     dependencies:
       - package: EnvoixCore
-      - target: EnvoixEngineHelper
-        embed: true
-        link: false
-        codeSign: true
-        copy:
-          destination: wrapper
-          subpath: Contents/Library/LoginItems
     settings:
       base:
         ENVOIX_APPLICATION_BUNDLE_IDENTIFIER: com.envoix.app
@@ -39,6 +32,8 @@ targets:
         SWIFT_VERSION: "5.0"
         GENERATE_INFOPLIST_FILE: NO
         INFOPLIST_FILE: Resources/Info-macOS.plist
+        CODE_SIGN_ENTITLEMENTS: Resources/Envoix-macOS.entitlements
+        PROVISIONING_PROFILE_SPECIFIER: "$(ENVOIX_MACOS_APP_PROFILE)"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         ENABLE_HARDENED_RUNTIME: YES
         CODE_SIGN_IDENTITY: "-"
@@ -57,57 +52,6 @@ targets:
           - "CoreWLAN"
           - "-framework"
           - "CoreBluetooth"
-
-  EnvoixEngineHelper:
-    type: application
-    platform: macOS
-    deploymentTarget: "13.0"
-    sources:
-      - path: Helper
-        excludes:
-          - Info.plist
-          - EnvoixEngineHelper.entitlements
-      - Sources/AppleApplicationVault.swift
-      - Sources/AppleKeychainAccess.swift
-      - Sources/EnvoixCoreContract.swift
-      - Sources/EnvoixDefaults.swift
-      - Sources/MacOSAgentBoundary.swift
-    dependencies:
-      - package: EnvoixCore
-    settings:
-      base:
-        ENVOIX_ENGINE_HELPER_BUNDLE_IDENTIFIER: com.envoix.app.engine-helper
-        PRODUCT_BUNDLE_IDENTIFIER: "$(ENVOIX_ENGINE_HELPER_BUNDLE_IDENTIFIER)"
-        PRODUCT_NAME: EnvoixEngineHelper
-        MARKETING_VERSION: "0.3.0"
-        CURRENT_PROJECT_VERSION: "8"
-        SWIFT_VERSION: "5.0"
-        GENERATE_INFOPLIST_FILE: NO
-        INFOPLIST_FILE: Helper/Info.plist
-        ENABLE_HARDENED_RUNTIME: YES
-        CODE_SIGN_IDENTITY: "-"
-        CODE_SIGNING_REQUIRED: NO
-        SKIP_INSTALL: YES
-        OTHER_LDFLAGS:
-          - "-framework"
-          - "SystemConfiguration"
-          - "-framework"
-          - "Security"
-          - "-framework"
-          - "SecurityFoundation"
-          - "-framework"
-          - "CoreWLAN"
-          - "-framework"
-          - "CoreBluetooth"
-      configs:
-        Debug:
-          CODE_SIGN_ENTITLEMENTS: Helper/EnvoixEngineHelper.entitlements
-        Release:
-          CODE_SIGN_ENTITLEMENTS: Helper/EnvoixEngineHelper.entitlements
-          # Only this target carries a restricted entitlement, so only it needs a
-          # named profile. macos-release supplies the value; every other build
-          # leaves it empty and keeps signing locally.
-          PROVISIONING_PROFILE_SPECIFIER: "$(ENVOIX_MACOS_HELPER_PROFILE)"
 
   Envoix-iOS:
     type: application
@@ -393,7 +337,6 @@ schemes:
   Envoix-EngineHelper:
     build:
       targets:
-        EnvoixEngineHelper: all
         EnvoixEngineHelperTests: [test]
     test:
       config: Debug

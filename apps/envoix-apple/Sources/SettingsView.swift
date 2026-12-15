@@ -195,19 +195,9 @@ struct SettingsStageView: View {
             Text(AppText.localized("settings.background.title", language: language))
                 .font(.title3.weight(.semibold))
                 .foregroundStyle(Theme.muted)
-            settingToggle(
-                AppText.localized("settings.background.enable", language: language),
-                subtitle: AppText.localized("settings.background.enable_detail", language: language),
-                isOn: Binding(
-                    get: { agentService.isRequestedEnabled },
-                    set: { enabled in
-                        Task {
-                            await agentService.setEnabled(enabled)
-                            await helperTransfers.refresh()
-                        }
-                    }
-                )
-            )
+            Text(AppText.localized("settings.background.enable_detail", language: language))
+                .font(.footnote)
+                .foregroundStyle(Theme.muted)
             Divider().overlay(Theme.line.opacity(0.5))
             HStack(spacing: 10) {
                 if agentService.connectionState == .checking {
@@ -235,7 +225,7 @@ struct SettingsStageView: View {
                 .font(.subheadline.weight(.semibold))
                 Text(helperTransfers.inboxDirectory ?? AppText.localized(
                     "settings.inbox.unavailable",
-                    defaultValue: "Start the background service to choose a folder.",
+                    defaultValue: "The transfer engine must be ready to choose a folder.",
                     language: language
                 ))
                 .font(.caption)
@@ -259,7 +249,7 @@ struct SettingsStageView: View {
                         chooseInboxDirectory()
                     }
                     .disabled(
-                        !agentService.isRequestedEnabled
+                        !agentService.isReady
                             || isChangingInboxDirectory
                     )
                 }
@@ -275,52 +265,30 @@ struct SettingsStageView: View {
     }
 
     private var agentServiceStatusText: String {
-        switch agentService.registrationState {
-        case .unknown:
-            return AppText.localized("settings.background.status.checking", language: language)
-        case .notRegistered:
-            return AppText.localized("settings.background.status.off", language: language)
-        case .requiresApproval:
-            return AppText.localized("settings.background.status.approval_required", language: language)
-        case .helperNotFound:
-            return AppText.localized("settings.background.status.helper_missing", language: language)
-        case .failed:
-            return AppText.localized("settings.background.status.registration_failed", language: language)
-        case .enabled:
-            switch agentService.connectionState {
-            case .idle, .checking:
-                return AppText.localized("settings.background.status.starting", language: language)
-            case let .ready(pairedDevices):
-                return AppText.localized(
-                    "settings.background.status.ready",
-                    defaultValue: "Ready · \(Int64(max(pairedDevices, 0))) paired devices",
-                    language: language
-                )
-            case .unavailable:
-                return AppText.localized("settings.background.status.unavailable", language: language)
-            case .incompatible:
-                return AppText.localized("settings.background.status.incompatible", language: language)
-            }
+        let key: String
+        switch agentService.connectionState {
+        case .idle, .checking: key = "settings.background.status.starting"
+        case let .ready(pairedDevices):
+            return AppText.localized(
+                "settings.background.status.ready",
+                defaultValue: "Ready · \(Int64(max(pairedDevices, 0))) paired devices",
+                language: language
+            )
+        case .unavailable: key = "settings.background.status.unavailable"
+        case .incompatible: key = "settings.background.status.incompatible"
+        case .stateOwned: key = "settings.runtime.owned"
+        case .keychainPermission: key = "settings.runtime.permission"
+        case .keychainLocked: key = "settings.runtime.locked"
+        case .credentialUnavailable: key = "settings.runtime.credential"
         }
+        return AppText.localized(key, language: language)
     }
 
     private var agentServiceStatusColor: Color {
-        switch agentService.registrationState {
-        case .failed, .helperNotFound:
-            return Theme.danger
-        case .requiresApproval:
-            return Theme.warning
-        case .enabled:
-            switch agentService.connectionState {
-            case .ready:
-                return Theme.success
-            case .unavailable, .incompatible:
-                return Theme.danger
-            case .idle, .checking:
-                return Theme.muted
-            }
-        case .unknown, .notRegistered:
-            return Theme.muted
+        switch agentService.connectionState {
+        case .ready: return Theme.success
+        case .idle, .checking: return Theme.muted
+        default: return Theme.danger
         }
     }
 

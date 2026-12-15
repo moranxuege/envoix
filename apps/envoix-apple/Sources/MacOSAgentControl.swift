@@ -2,15 +2,16 @@
 import Combine
 import EnvoixCore
 import Foundation
-import ServiceManagement
+import Security
 
-protocol MacOSHelperControlClient: AnyObject, Sendable {
+protocol MacOSRuntimeControlling: AnyObject, Sendable {
     func call(request: FfiAgentRequest) async throws -> FfiAgentResponse
+    func shutdown() async
 }
 
 enum MacOSAgentControlClientError: Error, Equatable {
     case unavailable
-    case invalidEndpoint
+    case missingKeychainGroup
 }
 
 enum MacOSAgentPairingError: LocalizedError, Equatable {
@@ -20,62 +21,60 @@ enum MacOSAgentPairingError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case .unexpectedResponse:
-            return "The helper returned an incompatible pairing response."
+            return "The transfer engine returned an incompatible pairing response."
         case let .rejected(code, reason):
             return "Agent \(code): \(reason)"
         }
     }
 }
 
-typealias MacOSAgentControlClientFactory =
-    @Sendable (String) throws -> FfiAgentControlClientProtocol
+/// One owner for all windows. Opening the store and accessing Keychain stay off
+/// the main actor. A failed open never falls back to another credential store.
+actor MacOSRuntimeClient: MacOSRuntimeControlling {
+    private var runtime: FfiEnvoixRuntime?
+    private var stopped = false
+    private let open: @Sendable () throws -> FfiEnvoixRuntime
 
-final class MacOSAgentControlClient: MacOSHelperControlClient, @unchecked Sendable {
-    private let controlEndpoint: String
-    private let clientFactory: MacOSAgentControlClientFactory
-
-    init(
-        controlEndpoint: URL,
-        clientFactory: @escaping MacOSAgentControlClientFactory = {
-            try FfiAgentControlClient(controlEndpoint: $0)
+    init(open: @escaping @Sendable () throws -> FfiEnvoixRuntime = {
+        guard coreMatchesExpectedRoomControlContract(envoixCoreInfo()) else {
+            throw MacOSAgentBoundaryError.incompatibleCore
         }
-    ) throws {
-        guard controlEndpoint.isFileURL,
-              controlEndpoint.path.hasPrefix("/") else {
-            throw MacOSAgentControlClientError.invalidEndpoint
+        // A signed test host must never open the user's production state.
+        guard Bundle.main.bundleIdentifier == "com.envoix.app",
+              let task = SecTaskCreateFromSelf(nil),
+              let groups = SecTaskCopyValueForEntitlement(
+                task, "keychain-access-groups" as CFString, nil
+              ) as? [String],
+              groups.contains(AppleApplicationVault.engineAccessGroup) else {
+            throw MacOSAgentControlClientError.missingKeychainGroup
         }
-        self.controlEndpoint = controlEndpoint.path
-        self.clientFactory = clientFactory
-    }
-
-    init(client: FfiAgentControlClientProtocol) {
-        controlEndpoint = ""
-        clientFactory = { _ in client }
+        return try FfiEnvoixRuntime.open(
+            configuration: MacOSAgentBoundary.hostConfiguration(),
+            vault: AppleApplicationVault(configuration: .macOSApplication())
+        )
+    }) {
+        self.open = open
     }
 
     func call(request: FfiAgentRequest) async throws -> FfiAgentResponse {
-        // Opening the Unix socket is deliberately deferred until each call.
-        // The GUI commonly starts before an explicitly enabled helper has
-        // created its socket; caching that initial failure would otherwise
-        // leave the process disconnected until the whole app restarts.
-        let client = try clientFactory(controlEndpoint)
-        return try await client.call(request: request)
+        guard !stopped else { throw MacOSAgentControlClientError.unavailable }
+        if runtime == nil { runtime = try open() }
+        guard let engine = runtime else { throw MacOSAgentControlClientError.unavailable }
+        return try await engine.call(request: request)
     }
-}
 
-final class UnavailableMacOSAgentControlClient:
-    MacOSHelperControlClient, @unchecked Sendable
-{
-    func call(request: FfiAgentRequest) async throws -> FfiAgentResponse {
-        throw MacOSAgentControlClientError.unavailable
+    func shutdown() async {
+        stopped = true
+        await runtime?.shutdown()
+        runtime = nil
     }
 }
 
 @MainActor
 final class MacOSAgentPairingCoordinator: DurablePairingCoordinating {
-    private let controlClient: MacOSHelperControlClient
+    private let controlClient: MacOSRuntimeControlling
 
-    init(controlClient: MacOSHelperControlClient) {
+    init(controlClient: MacOSRuntimeControlling) {
         self.controlClient = controlClient
     }
 
@@ -134,7 +133,7 @@ enum MacOSAgentTransferError: LocalizedError, Equatable {
         case .alreadyPreparing:
             return "A transfer for this device is already being prepared."
         case .unexpectedResponse:
-            return "The helper returned an incompatible transfer response."
+            return "The transfer engine returned an incompatible transfer response."
         case let .rejected(code, reason):
             return "Agent \(code): \(reason)"
         }
@@ -154,12 +153,12 @@ final class MacOSAgentTransferController: ObservableObject {
 
     private static let snapshotInboxLimit: UInt64 = 20
 
-    private let controlClient: MacOSHelperControlClient
+    private let controlClient: MacOSRuntimeControlling
     private var isRefreshingSnapshot = false
     private var nextTransferObservationOrder: UInt64 = 0
     private var transferObservationOrder: [String: UInt64] = [:]
 
-    init(controlClient: MacOSHelperControlClient) {
+    init(controlClient: MacOSRuntimeControlling) {
         self.controlClient = controlClient
     }
 
@@ -213,7 +212,7 @@ final class MacOSAgentTransferController: ObservableObject {
                 }
             loadError = nil
         } catch {
-            // Preserve the last good list while the helper is temporarily unavailable.
+            // Preserve the last good list while the runtime is unavailable.
             loadError = error.localizedDescription
         }
     }
@@ -237,7 +236,7 @@ final class MacOSAgentTransferController: ObservableObject {
             hasLoadedSnapshot = true
             loadError = nil
         } catch {
-            // Keep the last coherent snapshot visible during a transient helper restart.
+            // Keep the last coherent snapshot visible during a transient refresh failure.
             loadError = error.localizedDescription
         }
     }
@@ -371,160 +370,62 @@ final class MacOSAgentTransferController: ObservableObject {
     }
 }
 
-enum MacOSAgentRegistrationState: Equatable {
-    case unknown
-    case notRegistered
-    case enabled
-    case requiresApproval
-    case helperNotFound
-    case failed
-}
-
 enum MacOSAgentConnectionState: Equatable {
     case idle
     case checking
     case ready(pairedDevices: UInt64)
-    case unavailable(FfiAgentControlErrorCode?)
+    case unavailable
     case incompatible
-}
-
-private enum MacOSAgentStartupPolicy {
-    static let retryDelaysNanoseconds: [UInt64] = [
-        150_000_000,
-        350_000_000,
-        750_000_000,
-        1_500_000_000,
-        3_000_000_000,
-    ]
-}
-
-@MainActor
-protocol MacOSAgentServiceRegistering: AnyObject {
-    var registrationState: MacOSAgentRegistrationState { get }
-    func register() throws
-    func unregister() throws
-}
-
-@MainActor
-final class SystemMacOSAgentService: MacOSAgentServiceRegistering {
-    private let service: SMAppService
-
-    init(identifier: String = MacOSAgentBoundary.helperBundleIdentifier) {
-        service = .loginItem(identifier: identifier)
-    }
-
-    var registrationState: MacOSAgentRegistrationState {
-        switch service.status {
-        case .notRegistered:
-            return .notRegistered
-        case .enabled:
-            return .enabled
-        case .requiresApproval:
-            return .requiresApproval
-        case .notFound:
-            return .helperNotFound
-        @unknown default:
-            return .failed
-        }
-    }
-
-    func register() throws {
-        try service.register()
-    }
-
-    func unregister() throws {
-        try service.unregister()
-    }
+    case stateOwned
+    case keychainPermission
+    case keychainLocked
+    case credentialUnavailable
 }
 
 @MainActor
 final class MacOSAgentServiceController: ObservableObject {
-    @Published private(set) var registrationState: MacOSAgentRegistrationState = .unknown
     @Published private(set) var connectionState: MacOSAgentConnectionState = .idle
-
-    private let service: MacOSAgentServiceRegistering
-    private let controlClient: MacOSHelperControlClient
-    private let startupRetryDelaysNanoseconds: [UInt64]
+    private let controlClient: MacOSRuntimeControlling
     private var generation = 0
 
-    init(
-        service: MacOSAgentServiceRegistering? = nil,
-        controlClient: MacOSHelperControlClient,
-        startupRetryDelaysNanoseconds: [UInt64] =
-            MacOSAgentStartupPolicy.retryDelaysNanoseconds
-    ) {
-        self.service = service ?? SystemMacOSAgentService()
+    init(controlClient: MacOSRuntimeControlling) {
         self.controlClient = controlClient
-        self.startupRetryDelaysNanoseconds = startupRetryDelaysNanoseconds
     }
 
-    var isRequestedEnabled: Bool {
-        registrationState == .enabled || registrationState == .requiresApproval
-    }
-
-    func setEnabled(_ enabled: Bool) async {
-        generation += 1
-        do {
-            if enabled {
-                try service.register()
-            } else {
-                try service.unregister()
-            }
-        } catch {
-            registrationState = .failed
-            connectionState = .unavailable(nil)
-            return
-        }
-        await refresh()
-        if enabled {
-            await retryHelperStartupIfNeeded()
-        }
-    }
-
-    private func retryHelperStartupIfNeeded() async {
-        for delay in startupRetryDelaysNanoseconds {
-            guard registrationState == .enabled,
-                  case .unavailable = connectionState else { return }
-            do {
-                try await Task.sleep(nanoseconds: delay)
-            } catch {
-                return
-            }
-            guard registrationState == .enabled else { return }
-            await refresh()
-        }
+    var isReady: Bool {
+        if case .ready = connectionState { return true }
+        return false
     }
 
     func refresh() async {
         generation += 1
-        let refreshGeneration = generation
-        let registration = service.registrationState
-        registrationState = registration
-        guard registration == .enabled else {
-            connectionState = .idle
-            return
-        }
-
+        let current = generation
         connectionState = .checking
+        let result: MacOSAgentConnectionState
         do {
             let response = try await controlClient.call(request: .status)
-            guard refreshGeneration == generation,
-                  registrationState == .enabled else { return }
-            guard case let .status(status) = response,
-                  status.protocolVersion == expectedAgentProtocolVersion else {
-                connectionState = .incompatible
-                return
+            if case let .status(status) = response,
+               status.protocolVersion == expectedAgentProtocolVersion {
+                result = .ready(pairedDevices: status.pairedDevices)
+            } else {
+                result = .incompatible
             }
-            connectionState = .ready(pairedDevices: status.pairedDevices)
-        } catch let FfiAgentControlError.Failed(code, _) {
-            guard refreshGeneration == generation else { return }
-            connectionState = code == .incompatibleProtocol
-                ? .incompatible
-                : .unavailable(code)
+        } catch MacOSAgentControlClientError.missingKeychainGroup {
+            result = .keychainPermission
+        } catch MacOSAgentBoundaryError.incompatibleCore {
+            result = .incompatible
+        } catch let FfiAgentHostError.Failed(code, _) {
+            switch code {
+            case .stateAlreadyOwned: result = .stateOwned
+            case .vaultPermissionDenied: result = .keychainPermission
+            case .vaultInteractionRequired: result = .keychainLocked
+            case .vaultUnavailable, .vaultCorrupt, .vaultCanceled: result = .credentialUnavailable
+            default: result = .unavailable
+            }
         } catch {
-            guard refreshGeneration == generation else { return }
-            connectionState = .unavailable(nil)
+            result = .unavailable
         }
+        if generation == current { connectionState = result }
     }
 }
 #endif

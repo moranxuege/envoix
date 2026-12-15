@@ -64,7 +64,7 @@ private enum AppleApplicationProcessOwner {
     #if os(iOS)
     case applicationEngine(ApplicationEngineAdapter)
     #elseif os(macOS)
-    case helperControlClient(MacOSHelperControlClient)
+    case runtimeClient(MacOSRuntimeControlling)
     #endif
 }
 
@@ -101,20 +101,20 @@ final class AppleApplicationRuntime: ObservableObject {
         applicationEngine.relationshipStore
     }
     #elseif os(macOS)
-    /// The GUI-side helper boundary. It deliberately exposes no Engine or vault.
-    var helperControlClient: MacOSHelperControlClient {
-        guard case let .helperControlClient(client) = processOwner else {
+    /// Shared typed client for the process-owned transfer runtime.
+    var runtimeClient: MacOSRuntimeControlling {
+        guard case let .runtimeClient(client) = processOwner else {
             preconditionFailure("The macOS runtime has no helper control client")
         }
         return client
     }
 
     lazy var helperService = MacOSAgentServiceController(
-        controlClient: helperControlClient
+        controlClient: runtimeClient
     )
 
     lazy var helperTransfers = MacOSAgentTransferController(
-        controlClient: helperControlClient
+        controlClient: runtimeClient
     )
     #endif
 
@@ -126,15 +126,7 @@ final class AppleApplicationRuntime: ObservableObject {
             preconditionFailure("The persistent application Engine could not open: \(error)")
         }
         #elseif os(macOS)
-        let controlClient: MacOSHelperControlClient
-        do {
-            controlClient = try MacOSAgentControlClient(
-                controlEndpoint: MacOSAgentBoundary.controlEndpoint()
-            )
-        } catch {
-            controlClient = UnavailableMacOSAgentControlClient()
-        }
-        self.init(helperControlClient: controlClient)
+        self.init(runtimeClient: MacOSRuntimeClient())
         #endif
     }
 
@@ -154,15 +146,15 @@ final class AppleApplicationRuntime: ObservableObject {
         )
     }
     #elseif os(macOS)
-    convenience init(helperControlClient: MacOSHelperControlClient) {
+    convenience init(runtimeClient: MacOSRuntimeControlling) {
         self.init(
-            processOwner: .helperControlClient(helperControlClient),
+            processOwner: .runtimeClient(runtimeClient),
             nearbyCoordinator: NearbyDiscoveryCoordinator(),
             presence: NearbyPresencePreferences(),
             workflow: ConnectionWorkflowState(
                 gateway: RoomControlGatewayFactory.make(),
                 durablePairingCoordinator: MacOSAgentPairingCoordinator(
-                    controlClient: helperControlClient
+                    controlClient: runtimeClient
                 )
             ),
             rememberedOutbox: RememberedRoomOutboxController(),

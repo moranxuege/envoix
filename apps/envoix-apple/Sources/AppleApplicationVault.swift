@@ -4,7 +4,7 @@ import LocalAuthentication
 import Security
 
 final class AppleApplicationVault: FfiApplicationVault, @unchecked Sendable {
-    static let helperAccessGroup = "6638TTB2SF.com.envoix.engine.credentials"
+    static let engineAccessGroup = "6638TTB2SF.com.envoix.engine.credentials"
 
     private static let keychainService = "com.envoix.application-vault.v1"
     private static let maximumReferenceByteCount = 128
@@ -133,13 +133,13 @@ final class AppleApplicationVault: FfiApplicationVault, @unchecked Sendable {
 
 enum AppleApplicationVaultConfiguration: Equatable, Sendable {
     case iOSApplication
-    case macOSHelper(accessGroup: String = AppleApplicationVault.helperAccessGroup)
+    case macOSApplication(accessGroup: String = AppleApplicationVault.engineAccessGroup)
 
     fileprivate var accessGroup: String? {
         switch self {
         case .iOSApplication:
             return nil
-        case let .macOSHelper(accessGroup):
+        case let .macOSApplication(accessGroup):
             return accessGroup
         }
     }

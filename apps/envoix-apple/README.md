@@ -30,64 +30,32 @@ The iOS app and Share Extension require App Group
 `group.com.envoix.app.shared`. A physical iPhone also needs the normal local
 network, camera, signing, and Share Extension entitlements.
 
-### macOS Agent helper
+### macOS application runtime
 
-The macOS application embeds `EnvoixEngineHelper.app` in
-`Contents/Library/LoginItems`. Users explicitly enable it from Settings; the
-GUI then talks to the shared API 25 `FfiAgentControlClient` over the helper's
-owner-only Unix socket. Only the helper starts `FfiAgentHost`, owns the durable
-Engine, and receives the Engine Keychain access group.
+The signed macOS application opens one in-process Rust runtime shared by all
+windows. It does not register a login item or listen on a local control socket.
+Quit stops network work. Queued sends remain in the existing store under
+Application Support/com.envoix.app/agent-v1.
 
-Use `scripts/apple-dev.sh macos-build` for certificate-independent compile-only
-builds and `scripts/apple-dev.sh macos-helper-test` for isolated host/control
-tests. These Debug artifacts intentionally omit the production helper Keychain
-entitlement and cannot persist verified pairing credentials. For a locally
-usable Debug app, install an Apple Development identity for Team `6638TTB2SF`
-and run `scripts/apple-dev.sh macos-debug-signed`. Set
-`ENVOIX_MACOS_ALLOW_PROVISIONING_UPDATES=1` only when Xcode is allowed to create
-or download the required development signing assets. If the Mac is not already
-registered with the team, separately set
-`ENVOIX_MACOS_ALLOW_DEVICE_REGISTRATION=1` to permit that external account
-change. The signed Debug command fails closed unless the GUI has no Engine
-Keychain group and the embedded helper has exactly
-`6638TTB2SF.com.envoix.engine.credentials`. Signed Debug uses the isolated
-helper bundle identifier `com.envoix.app.engine-helper.debug`; this prevents
-macOS Background Task Management from reusing an incompatible ad-hoc helper
-registration while the production helper keeps `com.envoix.app.engine-helper`.
+For an upgrade, quit the previous build and disable its login item if enabled.
+A running legacy owner keeps its lock. Stop it before refreshing Settings.
+The signed app reuses the original data-protection Keychain group
+`6638TTB2SF.com.envoix.engine.credentials` and service
+`com.envoix.application-vault.v1`. No credential export or rewriting is needed.
+If access fails, check the signing profile and unlock the Mac before retrying.
+Do not delete the old state directory or Keychain items.
 
-This command validates the signed helper host, its Agent control surface, and
-helper-owned Keychain persistence. Agent protocol v14 keeps first-contact
-`join_pairing` behind that helper: when a foreground macOS Room receives a
-verification request, the GUI closes its unverified session and sends only the
-bounded invitation, label, and one-time code over the owner-only socket. The
-helper reconnects, verifies, commits the Relationship, and keeps the credential
-inside its Keychain-backed vault. The macOS paired-device list and its Send/drop
-entry points use the helper's typed `ListDevices` and `CreateTransfer` requests;
-the GUI receives only non-secret device summaries and transfer identifiers. The
-helper-owned paired-device room and Activity views consume its snapshot, live
-rate/ETA telemetry, path projection, and Inbox preference through that same
-typed boundary; they do not reopen or copy the helper credential.
-
-API 25 also exposes the Rust-owned deployment defaults to both Apple targets.
-Agent protocol v12 can update the broker and relay stored on an existing
-Relationship without exporting or rotating its credential. API 26 and Agent
-protocol v13 add helper-owned Transfer pause, resume, retry, cancel, and
-history removal. API 27 and Agent protocol v14 add a helper-owned receive
-location plus bounded ephemeral phase, rate, ETA, and file-summary telemetry;
-the SwiftUI process receives only these secret-free projections. API 28 and
-Agent protocol v15 move durable pairing to a four-phase Relationship upgrade,
-carry the creator's complete Room route across different deployments, and mark
-an interrupted post-commit Relationship as needing repair instead of presenting
-it as ready. API 29 and Agent protocol v16 replace the old unilateral route
-edit with an authenticated, revisioned migration. Both peers commit the same
-broker/relay route, retain the previous route for a seven-day repair window,
-and pause sending while route confirmation is incomplete.
-
-A distributable build must use `scripts/apple-dev.sh
-macos-release` with `ENVOIX_MACOS_DEVELOPER_ID` and
-`ENVOIX_MACOS_NOTARY_PROFILE`; the command fails closed unless Developer ID
-signing, nested entitlement checks, notarization, staple validation, and
-Gatekeeper assessment all succeed.
+Use `scripts/apple-dev.sh macos-debug-signed` for a Keychain-enabled build.
+Ad-hoc builds omit the group. The test host never opens the production store.
+Run `scripts/apple-dev.sh macos-keychain-test` to query the same access group
+from a signed test host using a fresh random account and no return data.
+This checks permissions without reading, writing or removing any pairing.
+Use `scripts/apple-dev.sh macos-helper-test` for isolated legacy host tests.
+For distribution, set `ENVOIX_MACOS_APP_PROFILE` to the Developer ID profile
+for `com.envoix.app`, plus `ENVOIX_MACOS_DEVELOPER_ID` and
+`ENVOIX_MACOS_NOTARY_PROFILE`, then run `scripts/apple-dev.sh macos-release`.
+The signing check verifies the main app's access group and rejects a bundled
+legacy login item.
 
 ## Transfer model
 
@@ -127,12 +95,12 @@ macOS supports mixed multi-file/folder selection and drag/drop through the same
 job preparation API. Security-scoped source and destination access is retained
 for the lifetime of the active job.
 
-Helper-owned paired peers are presented as devices on macOS. A device's
+Paired peers are presented as devices on macOS. A device's
 **Send** button opens the native multi-item picker, while dropping files or
-folders onto that device submits those roots directly to the helper. The helper
+folders onto that device submits those roots to the runtime. The runtime
 validates and seals the sources before `CreateTransfer` succeeds. The app also
 advertises a Finder service named **Send with Envoix**. It imports all selected
-Finder URLs and brings the main window forward; choosing a paired helper device
+Finder URLs and brings the main window forward; choosing a paired device
 then queues that selection. Invoking the Finder service by itself never starts
 network transfer.
 

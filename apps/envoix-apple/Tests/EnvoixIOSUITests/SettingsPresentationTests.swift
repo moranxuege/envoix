@@ -11,10 +11,8 @@ final class SettingsPresentationTests: XCTestCase {
             ("settings.appearance.system", "System", "跟随系统"),
             ("settings.appearance.title", "Appearance", "外观"),
             ("settings.background.refresh", "Refresh", "刷新"),
-            ("settings.background.status.checking", "Checking…", "正在检查…"),
-            ("settings.background.status.off", "Off", "已关闭"),
             ("settings.background.status.starting", "Starting…", "正在启动…"),
-            ("settings.background.title", "Background service", "后台服务"),
+            ("settings.background.title", "Paired device transfers", "已配对设备传输"),
             ("settings.cache.clean_up", "Clean Up", "清理缓存"),
             ("settings.cache.title", "Transfer cache", "传输缓存"),
             ("settings.inbox.choose", "Choose…", "选择…"),
@@ -45,13 +43,13 @@ final class SettingsPresentationTests: XCTestCase {
 
     func testSettingsCatalogProvidesExplanatoryCopy() {
         let keys = [
-            "settings.background.enable",
             "settings.background.enable_detail",
-            "settings.background.status.approval_required",
-            "settings.background.status.helper_missing",
             "settings.background.status.incompatible",
-            "settings.background.status.registration_failed",
             "settings.background.status.unavailable",
+            "settings.runtime.owned",
+            "settings.runtime.locked",
+            "settings.runtime.permission",
+            "settings.runtime.credential",
             "settings.cache.detail",
             "settings.inbox.detail",
             "settings.inbox.unavailable",
@@ -84,7 +82,6 @@ final class SettingsPresentationTests: XCTestCase {
     func testOrdinarySettingsCopyDoesNotExposeImplementationTerms() {
         let keys = [
             "settings.background.enable_detail",
-            "settings.background.status.helper_missing",
             "settings.background.status.incompatible",
             "settings.background.status.unavailable",
             "settings.compression.detail",

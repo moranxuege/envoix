@@ -53,8 +53,8 @@ target/debug/envoix agent install --inbox "$PWD/inbox" --device-name WSL
 ~/.local/bin/envoix agent pair --name MacBook
 
 # On the Mac, enter the printed Room code, then enter the six-digit code when
-# Envoix asks to verify WSL. On macOS the signed helper reconnects and owns the
-# credential commit. No transfer is required to finish pairing.
+# Envoix asks to verify WSL. The signed macOS app reconnects and saves the
+# credential in the original Keychain group. No transfer is required to finish pairing.
 ~/.local/bin/envoix devices list
 ~/.local/bin/envoix devices forget MacBook --yes
 ~/.local/bin/envoix transfers create --device MacBook ./photo.jpg ./folder
@@ -87,15 +87,15 @@ the configured Inbox and unknown files.
 
 #### Windows 10/11
 
-Keep the three Windows release binaries together. Start the graphical client;
-if no Agent is installed, its recovery screen can install and start the
-current-user Agent without administrator privileges:
+Start the graphical client on its own. It opens the existing store and
+stops transfers on quit. If a previously installed Agent owns the store,
+stop it before opening the GUI.
 
 ```powershell
 .\Envoix-Windows-x86_64.exe
 ```
 
-The same lifecycle remains available from PowerShell:
+To run the optional standalone Agent instead, use PowerShell:
 
 ```powershell
 .\envoix-cli-windows-x86_64.exe agent install `
@@ -107,9 +107,8 @@ The same lifecycle remains available from PowerShell:
 
 The GUI provides paired-device Room cards, file/folder selection, transfer
 activity with delivery-state distinctions, pending-offer approval, Inbox
-reveal, pairing, revocation, and Agent diagnostics. It controls the Agent over
-the owner-only Named Pipe; it never loads the Engine store or raw credentials.
-Closing the GUI does not stop queued or active transfers.
+reveal, pairing, revocation, and in-process diagnostics. The GUI and the
+optional standalone Agent cannot own the same store concurrently.
 
 The installer copies the CLI/Agent pair under `%LOCALAPPDATA%\Envoix\bin`, keeps settings
 under `%LOCALAPPDATA%\Envoix\config`, and registers `Envoix Agent <user-SID>` as
@@ -125,7 +124,11 @@ Transfer. If the remembered Room is connected, the peer immediately receives
 the normal file offer; otherwise the Agent dispatches it after reconnect. A
 process restart preserves queued and in-flight state.
 
-On macOS, remembered peers appear as devices. Choose **Send**, or drag files
+On macOS, the signed application owns the runtime and reuses the original
+Keychain group. Quitting stops transfers and keeps queued sends. See the
+[upgrade notes](apps/envoix-apple/README.md#macos-application-runtime).
+
+Remembered peers appear as devices. Choose **Send**, or drag files
 and folders directly onto a device; Envoix opens the normal review screen and
 still requires the explicit final **Send** action. An installed app also adds
 **Finder > Services > Send with Envoix** for selected files and folders.

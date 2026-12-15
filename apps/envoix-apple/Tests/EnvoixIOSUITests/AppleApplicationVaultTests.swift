@@ -258,10 +258,10 @@ final class AppleApplicationVaultTests: XCTestCase {
         }
     }
 
-    func testMacOSHelperConfigurationUsesOnlyExplicitAccessGroup() throws {
+    func testMacOSApplicationUsesTheOriginalHelperKeychainNamespace() throws {
         let keychain = RecordingApplicationVaultKeychainAccess()
         let vault = AppleApplicationVault(
-            configuration: .macOSHelper(),
+            configuration: .macOSApplication(),
             keychain: keychain
         )
 
@@ -270,8 +270,13 @@ final class AppleApplicationVaultTests: XCTestCase {
         let query = try XCTUnwrap(keychain.copyQueries.first)
         XCTAssertEqual(
             query[kSecAttrAccessGroup] as? String,
-            AppleApplicationVault.helperAccessGroup
+            "6638TTB2SF.com.envoix.engine.credentials"
         )
+        XCTAssertEqual(query[kSecAttrService] as? String, "com.envoix.application-vault.v1")
+        XCTAssertEqual(query[kSecAttrAccount] as? String, "credential_1")
+        XCTAssertEqual(query[kSecUseDataProtectionKeychain] as? Bool, true)
+        XCTAssertTrue(try XCTUnwrap(query[kSecUseAuthenticationContext] as? LAContext).interactionNotAllowed)
+        XCTAssertNil(query[kSecReturnData])
     }
 
     private func assertVaultError<T>(

@@ -17,8 +17,8 @@ final class AgentHostBoundaryTests: XCTestCase {
         XCTAssertEqual(configuration.broker, envoixDeploymentEndpoints().broker)
         XCTAssertEqual(configuration.relay, envoixDeploymentEndpoints().relay)
         XCTAssertEqual(
-            MacOSAgentBoundary.helperKeychainAccessGroup,
-            AppleApplicationVault.helperAccessGroup
+            "6638TTB2SF.com.envoix.engine.credentials",
+            AppleApplicationVault.engineAccessGroup
         )
     }
 

@@ -3,185 +3,96 @@ import XCTest
 @testable import Envoix
 
 final class MacOSAgentControlTests: XCTestCase {
-    func testControlEndpointOpeningIsDeferredAndRetried() async throws {
-        let responseClient = FakeMacOSAgentControlClient(
-            response: .status(status: status())
-        )
-        let factory = SequencedAgentControlFactory(client: responseClient)
-        let client = try MacOSAgentControlClient(
-            controlEndpoint: URL(fileURLWithPath: "/private/tmp/envoix-agent.sock"),
-            clientFactory: { endpoint in
-                try factory.make(controlEndpoint: endpoint)
-            }
-        )
-
-        XCTAssertEqual(factory.attemptCount, 0)
-        do {
-            _ = try await client.call(request: .status)
-            XCTFail("the first deferred connection should fail")
-        } catch MacOSAgentControlClientError.unavailable {
-            // The next refresh must construct a fresh control client.
-        }
-
-        let response = try await client.call(request: .status)
-        guard case let .status(actual) = response else {
-            return XCTFail("expected typed Agent status")
-        }
-        XCTAssertEqual(actual.pairedDevices, 3)
-        XCTAssertEqual(factory.attemptCount, 2)
+    #if ENVOIX_SIGNED_VAULT_TEST
+    func testSignedAppCanQueryLegacyGroupWithoutReadingAnySecret() throws {
+        XCTAssertEqual(Bundle.main.bundleIdentifier, "com.envoix.app.hosted-tests")
+        let vault = AppleApplicationVault(configuration: .macOSApplication())
+        XCTAssertFalse(try vault.contains(reference: "probe_" + UUID().uuidString))
     }
+    #endif
 
-    @MainActor
-    func testDisabledServiceDoesNotContactControlEndpoint() async {
-        let service = FakeAgentService(registrationState: .notRegistered)
-        let client = FakeMacOSAgentControlClient(response: .status(status: status()))
-        let controller = MacOSAgentServiceController(
-            service: service,
-            controlClient: client
+    func testRuntimeReleasesIsolatedStoreOnQuitWithoutCreatingASocket() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let config = FfiAgentHostConfiguration(
+            stateDirectory: root.path,
+            inboxDirectory: root.appendingPathComponent("inbox").path,
+            controlEndpoint: root.appendingPathComponent("agent.sock").path,
+            deviceName: "Test Mac",
+            broker: defaultRendezvousBroker,
+            relay: nil,
+            credentialProtection: .appleKeychain
         )
-
-        await controller.refresh()
-
-        let callCount = await client.callCount
-        XCTAssertEqual(controller.registrationState, .notRegistered)
-        XCTAssertEqual(controller.connectionState, .idle)
-        XCTAssertEqual(callCount, 0)
-    }
-
-    @MainActor
-    func testExplicitEnablementRegistersAndUsesTypedStatus() async {
-        let service = FakeAgentService(registrationState: .notRegistered)
-        let client = FakeMacOSAgentControlClient(response: .status(status: status()))
-        let controller = MacOSAgentServiceController(
-            service: service,
-            controlClient: client
-        )
-
-        await controller.setEnabled(true)
-
-        let requestsAfterEnable = await client.requests
-        XCTAssertEqual(service.registerCallCount, 1)
-        XCTAssertEqual(controller.registrationState, .enabled)
-        XCTAssertEqual(controller.connectionState, .ready(pairedDevices: 3))
-        XCTAssertEqual(requestsAfterEnable, [.status])
-
-        await controller.setEnabled(false)
-
-        let requestsAfterDisable = await client.requests
-        XCTAssertEqual(service.unregisterCallCount, 1)
-        XCTAssertEqual(controller.registrationState, .notRegistered)
-        XCTAssertEqual(controller.connectionState, .idle)
-        XCTAssertEqual(requestsAfterDisable, [.status])
-    }
-
-    @MainActor
-    func testRegistrationFailureDoesNotContactHelper() async {
-        let service = FakeAgentService(
-            registrationState: .notRegistered,
-            registerError: FakeAgentServiceError.registration
-        )
-        let client = FakeMacOSAgentControlClient(response: .status(status: status()))
-        let controller = MacOSAgentServiceController(
-            service: service,
-            controlClient: client
-        )
-
-        await controller.setEnabled(true)
-
-        let callCount = await client.callCount
-        XCTAssertEqual(service.registerCallCount, 1)
-        XCTAssertEqual(controller.registrationState, .failed)
-        XCTAssertEqual(controller.connectionState, .unavailable(nil))
-        XCTAssertEqual(callCount, 0)
-    }
-
-    @MainActor
-    func testUnregistrationFailureDoesNotContactHelper() async {
-        let service = FakeAgentService(
-            registrationState: .enabled,
-            unregisterError: FakeAgentServiceError.unregistration
-        )
-        let client = FakeMacOSAgentControlClient(response: .status(status: status()))
-        let controller = MacOSAgentServiceController(
-            service: service,
-            controlClient: client
-        )
-
-        await controller.setEnabled(false)
-
-        let callCount = await client.callCount
-        XCTAssertEqual(service.unregisterCallCount, 1)
-        XCTAssertEqual(controller.registrationState, .failed)
-        XCTAssertEqual(controller.connectionState, .unavailable(nil))
-        XCTAssertEqual(callCount, 0)
-    }
-
-    @MainActor
-    func testExplicitEnablementRetriesWhileHelperStarts() async {
-        let service = FakeAgentService(registrationState: .notRegistered)
-        let client = StartingMacOSAgentControlClient(
-            response: .status(status: status())
-        )
-        let controller = MacOSAgentServiceController(
-            service: service,
-            controlClient: client,
-            startupRetryDelaysNanoseconds: [0]
-        )
-
-        await controller.setEnabled(true)
-
-        let callCount = await client.callCount
-        XCTAssertEqual(controller.registrationState, .enabled)
-        XCTAssertEqual(controller.connectionState, .ready(pairedDevices: 3))
-        XCTAssertEqual(callCount, 2)
-    }
-
-    @MainActor
-    func testApprovalAndCompatibilityFailuresRemainFailClosed() async {
-        let approvalService = FakeAgentService(registrationState: .requiresApproval)
-        let approvalClient = FakeMacOSAgentControlClient(response: .status(status: status()))
-        let approvalController = MacOSAgentServiceController(
-            service: approvalService,
-            controlClient: approvalClient
-        )
-
-        await approvalController.refresh()
-
-        let approvalCallCount = await approvalClient.callCount
-        XCTAssertEqual(approvalController.registrationState, .requiresApproval)
-        XCTAssertEqual(approvalController.connectionState, .idle)
-        XCTAssertEqual(approvalCallCount, 0)
-
-        let enabledService = FakeAgentService(registrationState: .enabled)
-        let incompatibleClient = FakeMacOSAgentControlClient(
-            error: FfiAgentControlError.Failed(
-                code: .incompatibleProtocol,
-                reason: "fixture"
+        let open: @Sendable () throws -> FfiEnvoixRuntime = {
+            try FfiEnvoixRuntime.open(
+                configuration: config,
+                vault: AppleApplicationVault(configuration: .macOSApplication())
             )
-        )
-        let incompatibleController = MacOSAgentServiceController(
-            service: enabledService,
-            controlClient: incompatibleClient
-        )
-
-        await incompatibleController.refresh()
-
-        let incompatibleCallCount = await incompatibleClient.callCount
-        XCTAssertEqual(incompatibleController.connectionState, .incompatible)
-        XCTAssertEqual(incompatibleCallCount, 1)
+        }
+        let first = MacOSRuntimeClient(open: open)
+        let second = MacOSRuntimeClient(open: open)
+        let response = try await first.call(request: .diagnostics)
+        guard case let .diagnostics(diagnostics) = response else {
+            return XCTFail("Expected runtime diagnostics")
+        }
+        XCTAssertEqual(diagnostics.controlTransport, .inProcess)
+        XCTAssertEqual(diagnostics.credentialProtection, .appleKeychain)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: config.controlEndpoint))
+        do {
+            _ = try await second.call(request: .status)
+            XCTFail("A second runtime acquired the same store")
+        } catch let FfiAgentHostError.Failed(code, _) {
+            XCTAssertEqual(code, .stateAlreadyOwned)
+        }
+        await first.shutdown()
+        _ = try await second.call(request: .status)
+        await second.shutdown()
     }
 
     @MainActor
-    func testUnexpectedTypedResponseIsRejected() async {
-        let service = FakeAgentService(registrationState: .enabled)
-        let client = FakeMacOSAgentControlClient(response: .devices(devices: []))
-        let controller = MacOSAgentServiceController(
-            service: service,
-            controlClient: client
-        )
-
+    func testStatusIsAvailableWithoutRegisteringALoginItem() async {
+        let client = FakeMacOSAgentControlClient(response: .status(status: status()))
+        let controller = MacOSAgentServiceController(controlClient: client)
         await controller.refresh()
+        XCTAssertEqual(controller.connectionState, .ready(pairedDevices: 3))
+        XCTAssertTrue(controller.isReady)
+    }
 
+    @MainActor
+    func testStartupFailuresPreserveTheReasonForRecovery() async {
+        let cases: [(FfiAgentHostErrorCode, MacOSAgentConnectionState)] = [
+            (.stateAlreadyOwned, .stateOwned),
+            (.vaultPermissionDenied, .keychainPermission),
+            (.vaultInteractionRequired, .keychainLocked),
+            (.vaultUnavailable, .credentialUnavailable),
+            (.vaultCorrupt, .credentialUnavailable),
+        ]
+        for (code, expected) in cases {
+            let client = FakeMacOSAgentControlClient(error: FfiAgentHostError.Failed(code: code, reason: "fixture"))
+            let controller = MacOSAgentServiceController(controlClient: client)
+            await controller.refresh()
+            XCTAssertEqual(controller.connectionState, expected)
+            XCTAssertFalse(controller.isReady)
+        }
+    }
+
+    @MainActor
+    func testMissingEntitlementCannotOpenOrRestartAnEngineAfterQuit() async {
+        let client = MacOSRuntimeClient(open: { throw MacOSAgentControlClientError.missingKeychainGroup })
+        let controller = MacOSAgentServiceController(controlClient: client)
+        await controller.refresh()
+        XCTAssertEqual(controller.connectionState, .keychainPermission)
+        await client.shutdown()
+        await controller.refresh()
+        XCTAssertEqual(controller.connectionState, .unavailable)
+    }
+
+    @MainActor
+    func testUnexpectedResponseIsIncompatible() async {
+        let client = FakeMacOSAgentControlClient(response: .devices(devices: []))
+        let controller = MacOSAgentServiceController(controlClient: client)
+        await controller.refresh()
         XCTAssertEqual(controller.connectionState, .incompatible)
     }
 
@@ -446,7 +357,7 @@ final class MacOSAgentControlTests: XCTestCase {
         )
         XCTAssertTrue(
             MacOSAgentTransferPresentationPolicy.detail(queued, language: "en")?
-                .contains("retry in the background") == true
+                .contains("retries while the app is open") == true
         )
         XCTAssertTrue(MacOSAgentTransferPresentationPolicy.showsProgress(awaitingProof.state))
         XCTAssertFalse(
@@ -538,44 +449,8 @@ final class MacOSAgentControlTests: XCTestCase {
     }
 }
 
-@MainActor
-private final class FakeAgentService: MacOSAgentServiceRegistering {
-    var registrationState: MacOSAgentRegistrationState
-    private(set) var registerCallCount = 0
-    private(set) var unregisterCallCount = 0
-    private let registerError: Error?
-    private let unregisterError: Error?
-
-    init(
-        registrationState: MacOSAgentRegistrationState,
-        registerError: Error? = nil,
-        unregisterError: Error? = nil
-    ) {
-        self.registrationState = registrationState
-        self.registerError = registerError
-        self.unregisterError = unregisterError
-    }
-
-    func register() throws {
-        registerCallCount += 1
-        if let registerError { throw registerError }
-        registrationState = .enabled
-    }
-
-    func unregister() throws {
-        unregisterCallCount += 1
-        if let unregisterError { throw unregisterError }
-        registrationState = .notRegistered
-    }
-}
-
-private enum FakeAgentServiceError: Error {
-    case registration
-    case unregistration
-}
-
 private actor FakeMacOSAgentControlClient:
-    MacOSHelperControlClient, FfiAgentControlClientProtocol
+    MacOSRuntimeControlling, FfiAgentControlClientProtocol
 {
     private let response: FfiAgentResponse?
     private let error: Error?
@@ -595,54 +470,13 @@ private actor FakeMacOSAgentControlClient:
         requests.count
     }
 
+    func shutdown() async {}
+
     func call(request: FfiAgentRequest) async throws -> FfiAgentResponse {
         requests.append(request)
         if let error {
             throw error
         }
         return try XCTUnwrap(response)
-    }
-}
-
-private actor StartingMacOSAgentControlClient: MacOSHelperControlClient {
-    private let response: FfiAgentResponse
-    private(set) var callCount = 0
-
-    init(response: FfiAgentResponse) {
-        self.response = response
-    }
-
-    func call(request: FfiAgentRequest) async throws -> FfiAgentResponse {
-        callCount += 1
-        if callCount == 1 {
-            throw MacOSAgentControlClientError.unavailable
-        }
-        return response
-    }
-}
-
-private final class SequencedAgentControlFactory: @unchecked Sendable {
-    private let lock = NSLock()
-    private let client: FfiAgentControlClientProtocol
-    private var attempts = 0
-
-    init(client: FfiAgentControlClientProtocol) {
-        self.client = client
-    }
-
-    var attemptCount: Int {
-        lock.lock()
-        defer { lock.unlock() }
-        return attempts
-    }
-
-    func make(controlEndpoint: String) throws -> FfiAgentControlClientProtocol {
-        lock.lock()
-        defer { lock.unlock() }
-        attempts += 1
-        if attempts == 1 {
-            throw MacOSAgentControlClientError.unavailable
-        }
-        return client
     }
 }

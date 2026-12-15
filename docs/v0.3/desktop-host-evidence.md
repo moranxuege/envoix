@@ -7,6 +7,16 @@ stable device identifiers, invitation material, private absolute paths, or raw
 logs. A row is `pass` only when the named command ran on the stated host. CI
 coverage and real-host coverage are separate.
 
+## 2026-12-15 macOS runtime migration
+
+The signed Debug app passed the bundle check with the original Engine
+Keychain group on the main app and no embedded login item.
+`scripts/apple-dev.sh macos-keychain-test` passed a metadata-only query for
+a random account using a signed test host. The Rust handover test covers
+store ownership, missing references, reopening and the absence of a control
+socket. No production pairing was inspected. Earlier notarization evidence
+applies only to the archived helper build.
+
 ## 2026-09-03 to 2026-09-04 reference run
 
 | Surface | Result | Evidence |
@@ -58,8 +68,7 @@ Authenticode/SmartScreen reputation instead of implying platform signing.
 `macos-release` signs manually, so it never invents signing assets. It requires
 a `Developer ID Application` identity for Team `6638TTB2SF`, a `notarytool`
 Keychain profile, and one installed `Developer ID` provisioning profile for
-`com.envoix.app.engine-helper` named by `ENVOIX_MACOS_HELPER_PROFILE`. Only the
-helper needs a profile, because only the helper carries a restricted
-entitlement; the GUI ships none. The script rejects a profile whose name it
+`com.envoix.app` named by `ENVOIX_MACOS_APP_PROFILE`. The main application
+requires the original Engine Keychain access group. The script rejects a profile whose name it
 cannot resolve to that bundle identifier and Developer ID audience, so a
 mismatched or renamed profile fails before any signing occurs.

@@ -1,6 +1,7 @@
 # ADR 0002: Host the macOS Engine in a signed per-user helper
 
-Status: accepted
+Superseded on 2026-12-15 by the [application-owned macOS runtime](../../../apps/envoix-apple/README.md#macos-application-runtime).
+The login item and helper-only signing instructions below describe older builds.
 
 Date: 2026-08-20
 
