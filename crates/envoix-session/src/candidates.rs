@@ -55,6 +55,17 @@ impl CandidateFilter {
         })
     }
 
+    /// A single explicit loopback host can be bound even when interface
+    /// enumeration omits loopback. Broad CIDRs must not opt in implicitly.
+    pub(crate) fn loopback_host(&self) -> Option<std::net::IpAddr> {
+        let [host] = self.allow.as_slice() else {
+            return None;
+        };
+        let ip = host.addr();
+        (ip.is_loopback() && host.prefix_len() == host.max_prefix_len() && self.permits_ip(ip))
+            .then_some(ip)
+    }
+
     /// Whether this filter would change any address set (nothing configured).
     pub fn is_empty(&self) -> bool {
         self.allow.is_empty() && self.deny.is_empty()

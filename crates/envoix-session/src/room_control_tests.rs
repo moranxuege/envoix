@@ -1303,7 +1303,7 @@ fn test_config() -> SessionConfig {
         relay: None,
         relay_only: false,
         direct_only: false,
-        candidates: CandidateFilter::default(),
+        candidates: CandidateFilter::from_lists(&["127.0.0.1".into()], &[]).unwrap(),
         data_stream_window: DEFAULT_DATA_STREAM_WINDOW,
         rendezvous_retry: crate::RendezvousRetryPolicy::default(),
     }

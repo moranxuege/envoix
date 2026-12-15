@@ -314,6 +314,13 @@ impl BindAddrs {
         if filter.is_empty() {
             return self;
         }
+        if let Some(ip) = filter.loopback_host()
+            && let Some(bind) = self
+                .iter()
+                .find(|bind| bind.addr.ip().is_unspecified() && bind.addr.is_ipv4() == ip.is_ipv4())
+        {
+            return Self::single(SocketAddr::new(ip, bind.addr.port()));
+        }
         let mut addrs = Vec::new();
         for bind in &self.addrs {
             if bind.addr.ip().is_unspecified() {
@@ -975,6 +982,37 @@ mod tests {
     use iroh_base::CustomAddr;
 
     use super::*;
+
+    #[test]
+    fn explicit_loopback_filter_scopes_dual_stack_binds() {
+        let filter = CandidateFilter::from_lists(&["127.0.0.1".into()], &[]).unwrap();
+        let binds = BindAddrs::dual_stack(4242);
+        assert_eq!(
+            binds.clone().resolve_with(&filter, &[]),
+            BindAddrs::single("127.0.0.1:4242".parse().unwrap())
+        );
+        assert_eq!(
+            binds.clone().resolve_with(&CandidateFilter::default(), &[]),
+            binds
+        );
+    }
+
+    #[test]
+    fn loopback_requires_one_explicit_permitted_host() {
+        for (allow, deny) in [
+            ("127.0.0.0/8", vec![]),
+            ("127.0.0.1", vec!["127.0.0.0/8".into()]),
+            ("192.0.2.1", vec![]),
+        ] {
+            let filter = CandidateFilter::from_lists(&[allow.into()], &deny).unwrap();
+            assert_eq!(filter.loopback_host(), None);
+        }
+        let filter = CandidateFilter::from_lists(&["::1".into()], &[]).unwrap();
+        assert_eq!(
+            BindAddrs::dual_stack(0).resolve_with(&filter, &[]),
+            BindAddrs::single("[::1]:0".parse().unwrap())
+        );
+    }
 
     #[test]
     fn candidate_filter_keeps_wifi_aware_custom_address() {

@@ -6278,7 +6278,10 @@ mod tests {
                 version: AGENT_PREFERENCES_VERSION,
                 inbox_directory: state_directory.join("inbox"),
             }),
-            client: api::Client::default(),
+            client: api::Client {
+                candidates: api::CandidateFilter::from_lists(&["127.0.0.1".into()], &[]).unwrap(),
+                ..api::Client::default()
+            },
             store: Mutex::new(ProductStore::open(&state_directory).unwrap()),
             credential_protection: desktop_credential_protection(),
             active_receivers: Mutex::new(HashMap::new()),
