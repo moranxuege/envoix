@@ -4193,10 +4193,7 @@ async fn run_outgoing_transfer(
             broker,
             outgoing.bootstrap,
             &outgoing.job,
-            runtime
-                .config
-                .state_directory
-                .join("outbox/transfer-state-v2"),
+            runtime.config.state_directory.join(outbox::TRANSFER_STATE),
             runtime.session_config(outgoing.relay.as_deref()),
             event_sink,
             &cancel,
@@ -5018,7 +5015,23 @@ mod tests {
         fs::write(orphan.join("1"), b"partial").unwrap();
         let unrelated = state.join("outbox/jobs/other.cache");
         fs::create_dir(&unrelated).unwrap();
+        let prefixes = state.join(outbox::TRANSFER_STATE).join("sender-delivery");
+        fs::create_dir_all(&prefixes).unwrap();
+        let stale = prefixes
+            .join(orphan.file_name().unwrap())
+            .with_extension("b3");
+        let live = prefixes
+            .join(
+                jobs.job_path(agent_job_id(&transfer.content_id).unwrap())
+                    .file_name()
+                    .unwrap(),
+            )
+            .with_extension("b3");
+        fs::write(&stale, b"stale").unwrap();
+        fs::write(&live, b"live").unwrap();
         let reopened = open();
+        assert!(!stale.exists());
+        assert!(live.exists());
         assert!(!orphan.exists());
         assert!(unrelated.exists());
         let id = agent_job_id(&transfer.content_id).unwrap();
@@ -5062,6 +5075,7 @@ mod tests {
             .remove(transfer.id.as_str());
         outbox::sweep(&reopened.inner, deadline, false).unwrap();
         assert!(!path.exists());
+        assert!(!live.exists());
         assert!(!path.with_extension("cache").exists());
         assert!(matches!(reopened.call(AgentRequest::ListTransfers).await,
             AgentResponse::Transfers { transfers } if transfers[0].state == TransferState::Canceled));

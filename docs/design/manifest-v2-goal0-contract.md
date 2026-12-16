@@ -459,9 +459,19 @@ Evidence sources:
 The sequential sender feeds BLAKE3 from the same plaintext buffers used for
 encoding. For a deferred digest it proposes the result before sending the last
 block, including when that block is the entire file. A successful reuse decision
-saves at most that block. Empty files still negotiate their digest. On resume
-the sender rehashes the committed prefix to reconstruct BLAKE3 state without
-sending it again. The next block number describes the entire contiguous prefix.
+saves at most that block. Empty files still negotiate their digest. The authenticated
+next block number describes the entire contiguous prefix.
+
+The sender keeps a disposable `sender-delivery/job-<hex>.b3` journal for
+the current multi-block file. Each non-final 4 MiB plaintext block contributes
+its BLAKE3 subtree chaining value and a checksum (64 bytes total). The checksum
+binds the accepted manifest, entry, source metadata, block size and index.
+It detects stale or torn records and does not authenticate the peer. On resume,
+the sender rebuilds the tree from consecutive valid records up to the receiver's
+confirmed boundary and seeks to the first uncached block. Missing or invalid
+records require local rehashing, never retransmission of confirmed blocks.
+The final block always participates in the root operation, even for exact
+multiples. The receiver rehashes its own staging file independently.
 
 Desktop outbox snapshots compute digests during the copy. These normally enter
 the offer as known digests so the receiver can select reuse before payload.

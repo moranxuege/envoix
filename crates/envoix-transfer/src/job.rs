@@ -166,6 +166,8 @@ pub struct InventorySummary {
 pub struct PreparedFileSource {
     pub(crate) expected_digest: Option<ContentDigestV2>,
     #[cfg(test)]
+    pub(crate) bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    #[cfg(test)]
     pub(crate) opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     path: PathBuf,
     fingerprint: SourceFingerprint,
@@ -1080,6 +1082,8 @@ impl CanonicalTransferJob {
             .ok_or(TransferJobError::UnknownItem(entry.item_id))?;
         Ok(PreparedFileSource {
             expected_digest: entry.digest,
+            #[cfg(test)]
+            bytes_read: Default::default(),
             #[cfg(test)]
             opens: Default::default(),
             path: binding.path.clone(),

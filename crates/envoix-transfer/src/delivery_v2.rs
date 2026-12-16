@@ -484,6 +484,13 @@ pub struct ReceiverDeliveryStoreV2 {
     directory: PathBuf,
 }
 
+impl SenderDeliveryStoreV2 {
+    pub(crate) fn prefix_cache_path(&self, job_id: JobIdV2) -> PathBuf {
+        self.directory
+            .join(format!("job-{}.b3", encode_job_id(job_id)))
+    }
+}
+
 macro_rules! delivery_store {
     ($store:ty, $record:ty, $prefix:literal) => {
         impl $store {

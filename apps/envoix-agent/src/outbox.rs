@@ -1,5 +1,6 @@
 use super::*;
 
+pub(super) const TRANSFER_STATE: &str = "outbox/transfer-state-v2";
 const MAX_TASK_BYTES: u64 = 100 * 1024 * 1024;
 const CACHE_BYTES: u64 = 1024 * 1024 * 1024;
 const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
@@ -110,8 +111,27 @@ fn discard(path: &Path) {
     }
 }
 
+fn prefix_directory(runtime: &AgentRuntime) -> PathBuf {
+    runtime
+        .config
+        .state_directory
+        .join(TRANSFER_STATE)
+        .join("sender-delivery")
+}
+
+fn remove_prefix(path: &Path) {
+    if let Err(error) = fs::remove_file(path)
+        && error.kind() != io::ErrorKind::NotFound
+    {
+        tracing::warn!(%error, "sender prefix cleanup failed");
+    }
+}
+
 pub(super) fn release(runtime: &AgentRuntime, transfer: &Transfer) {
     if let Some(path) = job_path(runtime, transfer) {
+        if let Some(name) = path.file_name() {
+            remove_prefix(&prefix_directory(runtime).join(name).with_extension("b3"));
+        }
         discard(&path);
     }
 }
@@ -164,7 +184,7 @@ pub(super) fn expire(runtime: &AgentRuntime, transfer: &Transfer, now: SystemTim
             return Ok(false);
         }
     }
-    discard(&path);
+    release(runtime, transfer);
     record_agent_event(
         runtime,
         AgentEvent::TransferChanged {
@@ -190,6 +210,17 @@ pub(super) fn sweep(runtime: &AgentRuntime, now: SystemTime, startup: bool) -> R
         }
     }
     // Only before accepting requests: an unregistered job may otherwise be mid-copy.
+    if startup && let Ok(entries) = fs::read_dir(prefix_directory(runtime)) {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if managed(&path)
+                && path.extension().is_some_and(|ext| ext == "b3")
+                && !keep.contains(&jobs(runtime).join(entry.file_name()).with_extension("json"))
+            {
+                remove_prefix(&path);
+            }
+        }
+    }
     if startup && jobs(runtime).try_exists()? {
         for entry in fs::read_dir(jobs(runtime))? {
             let path = entry?.path();

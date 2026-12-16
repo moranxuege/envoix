@@ -228,6 +228,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
     let frozen = record.frozen_entry_encoding(entry.entry_id).unwrap();
     assert_eq!(frozen, EntryEncodingV2::Zstd);
 
+    let checkpoint = temporary.path().join("prefix.b3");
     let mut first_connection = CapturingConnection::default();
     let mut first_completed = 0;
     send_file(
@@ -242,6 +243,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
         job.source_for_sealed_entry(entry.entry_id).unwrap(),
         frozen,
         FileTransferProgress {
+            prefix_cache: Some((&checkpoint, offer.structural_digest)),
             completed_plaintext_bytes: &mut first_completed,
             total_plaintext_bytes: entry.plaintext_size,
             sink: &RecordingProgress::default(),
@@ -251,6 +253,11 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
     .await
     .unwrap();
 
+    let store = crate::TransferJobStore::new(temporary.path().join("jobs"));
+    store.save(&job).await.unwrap();
+    let reopened = store.load(job.job_id()).await.unwrap().unwrap();
+    let source = reopened.source_for_sealed_entry(entry.entry_id).unwrap();
+    let bytes_read = source.bytes_read.clone();
     let mut resumed_connection = CapturingConnection::default();
     let mut resumed_completed = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as u64;
     send_file(
@@ -262,9 +269,10 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
             disposition: EntryDispositionV2::ReceivePayload,
             next_plaintext_block: 1,
         },
-        job.source_for_sealed_entry(entry.entry_id).unwrap(),
+        source,
         frozen,
         FileTransferProgress {
+            prefix_cache: Some((&checkpoint, offer.structural_digest)),
             completed_plaintext_bytes: &mut resumed_completed,
             total_plaintext_bytes: entry.plaintext_size,
             sink: &RecordingProgress::default(),
@@ -274,6 +282,11 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
     .await
     .unwrap();
 
+    assert_eq!(
+        bytes_read.load(std::sync::atomic::Ordering::Relaxed),
+        entry.plaintext_size - u64::from(DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES)
+    );
+    assert_eq!(resumed_completed, entry.plaintext_size);
     assert_eq!(entry_start_encoding(&first_connection.sent), Some(frozen));
     assert_eq!(entry_start_encoding(&resumed_connection.sent), Some(frozen));
     assert!(resumed_connection.sent.iter().any(|frame| matches!(
@@ -829,6 +842,7 @@ async fn deferred_digest_reads_one_source_stream_and_preserves_resume_and_reuse(
             source,
             EntryEncodingV2::Zstd,
             FileTransferProgress {
+                prefix_cache: None,
                 completed_plaintext_bytes: &mut completed,
                 total_plaintext_bytes: size as u64,
                 sink: &RecordingProgress::default(),

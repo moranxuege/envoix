@@ -1,6 +1,10 @@
 //! Sequential Manifest v2 identity data plane.
 
-use std::path::PathBuf;
+#[path = "sender_prefix.rs"]
+mod sender_prefix;
+
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncSeekExt;
 
 use async_trait::async_trait;
 use envoix_error::CoreError;
@@ -745,6 +749,7 @@ impl ManifestV2DataPlane {
             .unwrap_or(0);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
         let mut completion_hasher = blake3::Hasher::new();
+        let prefix_path = delivery_store.prefix_cache_path(identity.job_id);
         let mut completions = Vec::with_capacity(manifest.entries.len());
         for entry in &manifest.entries {
             if let Some(result) = resume_status.as_ref().and_then(|status| {
@@ -797,6 +802,7 @@ impl ManifestV2DataPlane {
                         total_plaintext_bytes,
                         sink: progress,
                         resumed_entry_bytes,
+                        prefix_cache: Some((&prefix_path, accept_body_digest)),
                     },
                 )
                 .await?
@@ -832,6 +838,11 @@ impl ManifestV2DataPlane {
             .save(delivery_record)
             .await
             .map_err(ManifestV2DataError::Delivery)?;
+        if let Err(error) = fs::remove_file(prefix_path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::debug!(%error, "sender prefix cache cleanup failed");
+        }
         progress.on_phase(ManifestV2ProgressPhase::WaitingForReceiverSave);
         Ok(summary)
     }
@@ -1101,6 +1112,7 @@ struct FileTransferProgress<'a> {
     total_plaintext_bytes: u64,
     sink: &'a dyn ManifestV2ProgressSink,
     resumed_entry_bytes: u64,
+    prefix_cache: Option<(&'a Path, ContentDigestV2)>,
 }
 
 async fn send_file<C>(
@@ -1157,21 +1169,39 @@ where
     }
 
     let mut file = source.open().await?;
-    let mut payload_hasher = blake3::Hasher::new();
-    let mut block_index = 0_u64;
-    let mut plaintext_offset = 0_u64;
+    // Always retain the final block for the BLAKE3 root operation, even
+    // when the receiver committed every block before losing the connection.
+    let non_final = entry.plaintext_size.saturating_sub(1) / u64::from(block_bytes);
+    let mut prefix = sender_prefix::Prefix::empty();
+    if non_final > 0
+        && let Some((path, accept)) = progress.prefix_cache
+        && let Some(key) =
+            sender_prefix::source_key(accept, entry.entry_id, &file.metadata().await?)
+    {
+        prefix =
+            sender_prefix::Prefix::restore(path, key, plan.next_plaintext_block.min(non_final))
+                .await;
+    }
+    if prefix.offset() != 0 {
+        file.seek(std::io::SeekFrom::Start(prefix.offset())).await?;
+    }
     let mut reuse_chosen = false;
     // Hash exactly the plaintext we feed to the encoder. Hold the last block
     // until the receiver decides whether to reuse its existing object.
     let final_digest = loop {
+        let plaintext_offset = prefix.offset();
+        let block_index = plaintext_offset / u64::from(block_bytes);
         let remaining = entry.plaintext_size - plaintext_offset;
         let length = remaining.min(block_bytes as u64) as usize;
         let mut bytes = vec![0_u8; length];
         file.read_exact(&mut bytes).await?;
-        payload_hasher.update(&bytes);
+        #[cfg(test)]
+        source
+            .bytes_read
+            .fetch_add(length as u64, std::sync::atomic::Ordering::Relaxed);
         let last = remaining == length as u64;
         let digest = if last {
-            let digest = ContentDigestV2(*payload_hasher.finalize().as_bytes());
+            let digest = ContentDigestV2(*prefix.finish(&bytes).as_bytes());
             if known_digest.is_some_and(|expected| expected != digest)
                 || source
                     .expected_digest
@@ -1191,6 +1221,7 @@ where
             }
             Some(digest)
         } else {
+            prefix.push(&bytes).await;
             None
         };
         if length > 0 && block_index >= plan.next_plaintext_block {
@@ -1222,12 +1253,6 @@ where
         if let Some(digest) = digest {
             break digest;
         }
-        block_index = block_index
-            .checked_add(1)
-            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-        plaintext_offset = plaintext_offset
-            .checked_add(length as u64)
-            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
     };
     source.verify_unchanged().await?;
     let completion = EntryCompleteV2 {
