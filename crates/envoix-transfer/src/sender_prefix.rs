@@ -92,25 +92,7 @@ impl Prefix {
         confirmed: u64,
         repair_end: u64,
     ) -> io::Result<fs::File> {
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        options
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
-        #[cfg(windows)]
-        if fs::symlink_metadata(path).await.is_ok_and(|m| !m.is_file()) {
-            return Err(io::Error::other("invalid sender cache path"));
-        }
-        let file = options.open(path).await?;
-        let metadata = file.metadata().await?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if !metadata.is_file() || metadata.nlink() != 1 {
-                return Err(io::Error::other("invalid sender cache file"));
-            }
-        }
+        let (file, metadata) = crate::local_file::open_private(path, true).await?;
         let file = self.read_run(file, confirmed, None).await?;
         // Retain only records that can be used on this connection. They are
         // independently checked at their original offsets before each skip.
@@ -268,6 +250,27 @@ mod tests {
         assert_eq!(tree.skip_verified(&map).await, Some(2 * BLOCK));
         assert_eq!(tree.skip_verified(&map).await, None);
         assert_eq!(fs::metadata(&path).await.unwrap().len(), 2 * RECORD as u64);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[tokio::test]
+    async fn linked_cache_is_discarded_without_touching_the_other_file() {
+        let directory = tempfile::tempdir().unwrap();
+        let other = directory.path().join("preserve-me");
+        let path = directory.path().join("job.b3");
+        fs::write(&other, b"unchanged").await.unwrap();
+        fs::hard_link(&other, &path).await.unwrap();
+        let state = Prefix::restore(&path, [4; 32], 0, 0).await;
+        assert!(state.journal.is_none());
+        assert_eq!(fs::read(&other).await.unwrap(), b"unchanged");
+        #[cfg(unix)]
+        {
+            fs::remove_file(&path).await.unwrap();
+            std::os::unix::fs::symlink(&other, &path).unwrap();
+            let state = Prefix::restore(&path, [4; 32], 0, 0).await;
+            assert!(state.journal.is_none());
+            assert_eq!(fs::read(&other).await.unwrap(), b"unchanged");
+        }
     }
 
     #[tokio::test]

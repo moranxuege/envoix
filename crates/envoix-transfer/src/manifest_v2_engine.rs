@@ -627,19 +627,9 @@ impl ReceiverDataPlaneStoreV2 {
     ) -> Result<(), ManifestV2DataError> {
         fs::create_dir_all(&self.directory).await?;
         let final_path = self.ledger_path(ledger.identity);
-        let temporary_path = final_path.with_extension("tmp");
         let mut bytes = serde_json::to_vec(ledger)?;
         bytes.push(b'\n');
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary_path)
-            .await?;
-        file.write_all(&bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        crate::persistence_v2::replace_file(temporary_path, final_path).await?;
+        crate::persistence_v2::save_snapshot(final_path, &bytes).await?;
         Ok(())
     }
 
@@ -649,10 +639,8 @@ impl ReceiverDataPlaneStoreV2 {
     ) -> Result<ReceiverJournal, ManifestV2DataError> {
         // Compact on resume, removing any incomplete trailing write before appending.
         self.save(ledger).await?;
-        let file = fs::OpenOptions::new()
-            .append(true)
-            .open(self.ledger_path(ledger.identity))
-            .await?;
+        let file =
+            crate::local_file::open_private_append(&self.ledger_path(ledger.identity)).await?;
         Ok(ReceiverJournal { file })
     }
 

@@ -3,6 +3,7 @@
 #[path = "receiver_blocks.rs"]
 mod receiver_blocks;
 
+use crate::local_file::{open_private, open_read_only};
 use receiver_blocks::{Revision, VerifiedBlocks};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -554,19 +555,9 @@ impl DestinationPlanStoreV2 {
         fs::create_dir_all(&self.directory).await?;
         restrict_private_directory(&self.directory).await?;
         let final_path = self.path(plan.job_id, plan.generation);
-        let temporary_path = final_path.with_extension("tmp");
         let bytes = serde_json::to_vec(plan)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary_path)
-            .await?;
-        file.write_all(&bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        crate::persistence_v2::replace_file(temporary_path, final_path).await?;
+        crate::persistence_v2::save_snapshot(final_path, &bytes).await?;
         Ok(())
     }
 
@@ -909,7 +900,7 @@ impl LocalDestinationProviderV2 {
                 && hashes.len() as u64 >= committed
                 && hashes.len() as u64 <= entry.plaintext_size.div_ceil(block);
             let has_suffix = hashes.len() as u64 > committed;
-            let Some(mut file) = self.open_staged(path, false).await? else {
+            let Some((mut file, metadata)) = self.open_staged(path, false).await? else {
                 if pending.bytes > 0 || pending.complete_digest.is_some() || has_suffix {
                     ledger.rewind_payload(entry_id, 0, None)?;
                     changed = true;
@@ -923,7 +914,7 @@ impl LocalDestinationProviderV2 {
             } else {
                 pending.bytes
             };
-            let len = file.metadata().await?.len();
+            let len = metadata.len();
             let mut keep = if len < extent {
                 len / block * block
             } else {
@@ -1019,7 +1010,7 @@ impl LocalDestinationProviderV2 {
         &self,
         path: &Path,
         create: bool,
-    ) -> Result<Option<fs::File>, ManifestV2DataError> {
+    ) -> Result<Option<(fs::File, std::fs::Metadata)>, ManifestV2DataError> {
         let parent = path
             .parent()
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
@@ -1034,36 +1025,14 @@ impl LocalDestinationProviderV2 {
             }
             Err(error) => return Err(error.into()),
         }
-        let mut options = fs::OpenOptions::new();
-        options
-            .read(true)
-            .write(true)
-            .create(create)
-            .truncate(false);
-        #[cfg(unix)]
-        options.mode(0o600);
-        set_nofollow(&mut options);
-        let file = match options.open(path).await {
-            Ok(file) => file,
-            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(None);
+        match open_private(path, create).await {
+            Ok(opened) => Ok(Some(opened)),
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                Err(DestinationPlanErrorV2::InvalidEntryState.into())
             }
-            Err(error) => return Err(error.into()),
-        };
-        let metadata = file.metadata().await?;
-        if !metadata.is_file() {
-            return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+            Err(error) => Err(error.into()),
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if metadata.nlink() != 1 {
-                return Err(DestinationPlanErrorV2::InvalidEntryState.into());
-            }
-        }
-        #[cfg(windows)]
-        check_windows_file(&file, true)?;
-        Ok(Some(file))
     }
 
     async fn retire_staged_file(&mut self, entry_id: u32) -> Result<(), ManifestV2DataError> {
@@ -1100,9 +1069,9 @@ impl LocalDestinationProviderV2 {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let mut file = open_regular_file(&candidate, false).await?;
+        let (mut file, opened) = open_read_only(&candidate, false).await?;
         let revision = Revision::of(&metadata);
-        if revision != Revision::of(&file.metadata().await?)
+        if revision != Revision::of(&opened)
             || hash_open_file(&mut file).await? != digest
             || revision != Revision::of(&fs::symlink_metadata(&candidate).await?)
         {
@@ -1158,9 +1127,9 @@ impl LocalDestinationProviderV2 {
                         #[cfg(test)]
                         self.finalization_rehash_bytes
                             .fetch_add(metadata.len(), Ordering::Relaxed);
-                        let mut file =
-                            open_regular_file(&path, check != RootCheck::Adoption).await?;
-                        if revision != Revision::of(&file.metadata().await?)
+                        let (mut file, opened) =
+                            open_read_only(&path, check != RootCheck::Adoption).await?;
+                        if revision != Revision::of(&opened)
                             || hash_open_file(&mut file).await? != digest
                             || revision != Revision::of(&fs::symlink_metadata(&path).await?)
                         {
@@ -1518,19 +1487,9 @@ impl LocalDestinationProviderV2 {
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
         fs::create_dir_all(parent).await?;
         restrict_private_directory(parent).await?;
-        let temporary = self.save_ledger_path.with_extension("tmp");
         let bytes = serde_json::to_vec(&next)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary)
-            .await?;
-        file.write_all(&bytes).await?;
-        file.sync_all().await?;
-        drop(file);
-        crate::persistence_v2::replace_file(temporary, self.save_ledger_path.clone()).await?;
+        crate::persistence_v2::save_snapshot(self.save_ledger_path.clone(), &bytes).await?;
         // Never let a failed disk write authorize a later in-process retry.
         self.save_ledger = next;
         #[cfg(test)]
@@ -1567,11 +1526,10 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             .checked_mul(start.plaintext_block_bytes as u64)
             .ok_or(ManifestV2DataError::ArithmeticOverflow)?
             .min(entry.plaintext_size);
-        let mut file = self
+        let (mut file, metadata) = self
             .open_staged(&path, true)
             .await?
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
-        let metadata = file.metadata().await?;
         let resumed = self.resumed_blocks.remove(&entry.entry_id);
         if metadata.len() != expected_bytes
             && !resumed.as_ref().is_some_and(VerifiedBlocks::has_suffix)
@@ -1940,8 +1898,8 @@ async fn discover_known_reuse_entries(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        let mut file = open_regular_file(&path, false).await?;
-        if file.metadata().await?.len() == metadata.len()
+        let (mut file, opened) = open_read_only(&path, false).await?;
+        if Revision::of(&opened) == Revision::of(&metadata)
             && hash_open_file(&mut file).await? == expected_digest
         {
             reusable.push(entry.entry_id);
@@ -2127,56 +2085,6 @@ fn name_equivalence_key(component: &str) -> String {
     {
         component.to_owned()
     }
-}
-
-#[cfg(windows)]
-fn check_windows_file(file: &fs::File, private: bool) -> std::io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-    use windows_sys::Win32::Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
-    };
-    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-    // SAFETY: stable std does not expose link count on Windows. The
-    // file owns this handle and the API initializes info on success.
-    let info = unsafe {
-        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
-            return Err(std::io::Error::last_os_error());
-        }
-        info.assume_init()
-    };
-    if (private && info.nNumberOfLinks != 1)
-        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid link in receiver file",
-        ));
-    }
-    Ok(())
-}
-
-async fn open_regular_file(path: &Path, _private: bool) -> Result<fs::File, std::io::Error> {
-    let mut options = fs::OpenOptions::new();
-    options.read(true);
-    set_nofollow(&mut options);
-    let file = options.open(path).await?;
-    #[cfg(windows)]
-    check_windows_file(&file, _private)?;
-    if !file.metadata().await?.is_file() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "expected regular file",
-        ));
-    }
-    Ok(file)
-}
-
-fn set_nofollow(_options: &mut fs::OpenOptions) {
-    #[cfg(unix)]
-    _options
-        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
-    #[cfg(windows)]
-    _options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
 }
 
 async fn hash_open_file(file: &mut fs::File) -> Result<ContentDigestV2, std::io::Error> {

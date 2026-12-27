@@ -14,7 +14,6 @@ use envoix_protocol::manifest_v2_frames::{
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::fs;
-use tokio::io::AsyncWriteExt;
 
 use crate::{ReceiverDataPlaneSummaryV2, SenderDataPlaneSummaryV2};
 
@@ -504,18 +503,8 @@ macro_rules! delivery_store {
                 record.validate()?;
                 fs::create_dir_all(&self.directory).await?;
                 let final_path = self.path(record.identity);
-                let temporary_path = final_path.with_extension("tmp");
                 let bytes = serde_json::to_vec(record)?;
-                let mut file = fs::OpenOptions::new()
-                    .create(true)
-                    .truncate(true)
-                    .write(true)
-                    .open(&temporary_path)
-                    .await?;
-                file.write_all(&bytes).await?;
-                file.sync_all().await?;
-                drop(file);
-                crate::persistence_v2::replace_file(temporary_path, final_path).await?;
+                crate::persistence_v2::save_snapshot(final_path, &bytes).await?;
                 Ok(())
             }
 

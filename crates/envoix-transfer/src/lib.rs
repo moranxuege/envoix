@@ -4,6 +4,7 @@ mod block_tree;
 mod delivery_v2;
 mod destination_v2;
 mod job;
+mod local_file;
 mod manifest_v2_engine;
 mod persistence_v2;
 

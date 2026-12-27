@@ -1990,15 +1990,7 @@ impl TransferJobStore {
         let final_path = self.job_path(job.job_id);
         let temporary_path = self.temporary_job_path(job.job_id);
         let bytes = serde_json::to_vec(job)?;
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .open(&temporary_path)
-            .await?;
-        file.write_all(&bytes).await?;
-        file.sync_all().await?;
-        drop(file);
+        crate::persistence_v2::write_temporary(&temporary_path, &bytes).await?;
         fs::rename(&temporary_path, final_path).await?;
         Ok(())
     }
@@ -2028,7 +2020,7 @@ impl TransferJobStore {
             .join(".envoix-staging")
             .join(encode_job_id(job.job_id()));
         fs::create_dir_all(&staging_directory).await?;
-        let mut source = fs::File::open(source_path).await?;
+        let (mut source, _) = crate::local_file::open_read_only(source_path, false).await?;
         let staged_path = loop {
             let mut random_name = [0_u8; 16];
             getrandom::fill(&mut random_name).map_err(|_| TransferJobError::Entropy)?;

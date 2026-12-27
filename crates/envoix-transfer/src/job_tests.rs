@@ -128,6 +128,32 @@ async fn overlapping_user_selections_collapse_to_one_canonical_root() {
     assert_eq!(folded.root_item_id, parent.root_item_id);
 }
 
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn rejected_linked_state_write_keeps_the_saved_draft_and_other_files_intact() {
+    let dir = tempdir().unwrap();
+    let store = TransferJobStore::new(dir.path().join("jobs"));
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    store.save(&job).await.unwrap();
+    let path = store.temporary_job_path(job.job_id());
+    let other = dir.path().join("other");
+    fs::write(&other, b"original bytes").await.unwrap();
+    job.add_local_path(other.clone()).await.unwrap();
+    job.prepare_all().await.unwrap();
+    fs::hard_link(&other, &path).await.unwrap();
+    let saved = store.save(&job).await;
+    assert!(saved.is_err());
+    assert_eq!(fs::read(&other).await.unwrap(), b"original bytes");
+    let prior = store.load(job.job_id()).await.unwrap().unwrap();
+    assert!(prior.list_roots().is_empty());
+    fs::remove_file(&path).await.unwrap();
+    // A regular interrupted write is recoverable on the next attempt.
+    fs::write(&path, vec![0; 4096]).await.unwrap();
+    store.save(&job).await.unwrap();
+    let current = store.load(job.job_id()).await.unwrap().unwrap();
+    assert_eq!(current.list_roots().len(), 1);
+}
+
 #[tokio::test]
 async fn store_owned_staging_is_deleted_only_after_remove_is_persisted() {
     let temporary = tempdir().unwrap();

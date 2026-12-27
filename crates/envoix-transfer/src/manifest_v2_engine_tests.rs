@@ -1119,16 +1119,19 @@ async fn resume_rechecks_completed_staging_and_keeps_the_committed_digest() {
     assert!(!staged.plan.target_path_for_root(0).unwrap().exists());
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn resume_does_not_truncate_linked_files() {
     let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
     let mut staged = StagedFile::new(&vec![9; block + 1], block, false).await;
     let external = staged._directory.path().join("external");
     fs::rename(&staged.path, &external).await.unwrap();
-    std::os::unix::fs::symlink(&external, &staged.path).unwrap();
-    assert!(staged.reopen().await.is_err());
-    fs::remove_file(&staged.path).await.unwrap();
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&external, &staged.path).unwrap();
+        assert!(staged.reopen().await.is_err());
+        fs::remove_file(&staged.path).await.unwrap();
+    }
     fs::hard_link(&external, &staged.path).await.unwrap();
     assert!(staged.reopen().await.is_err());
     assert_eq!(
