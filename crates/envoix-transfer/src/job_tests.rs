@@ -542,3 +542,76 @@ async fn sealed_sources_restore_1024_files_across_roots_with_repeated_names() {
     assert_eq!(files, ROOTS * CHILDREN);
     assert_eq!(serde_json::to_vec(&restored).unwrap(), encoded);
 }
+
+#[tokio::test]
+async fn prepare_all_recovers_an_interrupted_selection_without_rebuilding_ready_roots() {
+    let dir = tempdir().unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    for name in ["one", "two", "three"] {
+        let path = dir.path().join(name);
+        fs::write(&path, name).await.unwrap();
+        job.add_local_path(path).await.unwrap();
+    }
+    let ready = job.selections[1].root_item_id;
+    job.prepare_selection(ready).await.unwrap();
+    let ready_id = job.list_roots()[0].item_id;
+    let digest = job.hash_entry(ready_id).await.unwrap();
+    let revision = job.selection_revision();
+    job.selections[0].state = SourceSelectionState::Enumerating;
+    let mut restored: CanonicalTransferJob =
+        serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+    restored.prepare_all().await.unwrap();
+    assert_eq!(restored.lifecycle(), JobLifecycle::ReadyToSend);
+    assert_eq!(restored.selection_revision(), revision + 2);
+    assert_eq!(restored.content_digest_for_item(ready_id), Some(digest));
+    let roots = restored.list_roots();
+    assert_eq!(
+        roots
+            .iter()
+            .map(|root| root.name.as_str())
+            .collect::<Vec<_>>(),
+        ["one", "two", "three"]
+    );
+    for root in roots {
+        restored.prepare_selection(root.root_item_id).await.unwrap();
+        assert_eq!(restored.get_item(root.item_id).unwrap().name, root.name);
+    }
+    restored.seal_for_send().unwrap();
+    restored.validate_durable().unwrap();
+}
+
+#[tokio::test]
+async fn oversized_directory_stops_at_its_boundary_before_sorting_a_partial_listing() {
+    let dir = tempdir().unwrap();
+    for name in ["one", "two", "three"] {
+        fs::write(dir.path().join(name), name).await.unwrap();
+    }
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    job.add_local_path(dir.path().to_owned()).await.unwrap();
+    let selection = &job.selections[0];
+    let exact = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 4).await;
+    assert_eq!(exact.entries.len(), 4);
+    assert!(exact.issues.is_empty());
+    let short = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 3).await;
+    assert_eq!(
+        short.entries.len(),
+        1,
+        "only the parent was fully enumerated"
+    );
+    assert_eq!(short.issues.len(), 1);
+    assert_eq!(short.issues[0].kind, SourceIssueKind::EntryLimit);
+    assert!(short.issues[0].relative_components.is_empty());
+
+    // A child directory must also reserve room for its unsent siblings.
+    let first = dir.path().join("a");
+    fs::create_dir(&first).await.unwrap();
+    fs::write(first.join("nested"), b"bytes").await.unwrap();
+    let queued = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 5).await;
+    assert_eq!(queued.entries.len(), 2);
+    assert_eq!(queued.issues.len(), 1);
+    assert_eq!(queued.issues[0].relative_components, ["a"]);
+    assert_eq!(queued.issues[0].kind, SourceIssueKind::EntryLimit);
+    let none = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 0).await;
+    assert!(none.entries.is_empty());
+    assert_eq!(none.issues[0].kind, SourceIssueKind::EntryLimit);
+}

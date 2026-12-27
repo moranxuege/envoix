@@ -690,14 +690,16 @@ impl CanonicalTransferJob {
         let pending = self
             .selections
             .iter()
-            .filter(|selection| selection.state == SourceSelectionState::Pending)
-            .map(|selection| selection.root_item_id)
+            .enumerate()
+            .filter_map(|(index, selection)| {
+                matches!(
+                    selection.state,
+                    SourceSelectionState::Pending | SourceSelectionState::Enumerating
+                )
+                .then_some(index)
+            })
             .collect::<Vec<_>>();
-        for root_item_id in pending {
-            self.prepare_selection(root_item_id).await?;
-        }
-        self.refresh_lifecycle();
-        Ok(())
+        self.prepare_indices(&pending).await
     }
 
     pub async fn prepare_selection(
@@ -705,19 +707,32 @@ impl CanonicalTransferJob {
         root_item_id: SourceItemId,
     ) -> Result<(), TransferJobError> {
         self.ensure_mutable()?;
-        let selection_index = self.selection_index(root_item_id)?;
-        if self.selections[selection_index].state == SourceSelectionState::NeedsDecision {
+        let index = self.selection_index(root_item_id)?;
+        if self.selections[index].state == SourceSelectionState::NeedsDecision {
             return Err(TransferJobError::UnresolvedSourceDecision);
         }
-        self.selections[selection_index].state = SourceSelectionState::Enumerating;
+        self.prepare_indices(&[index]).await
+    }
+
+    async fn prepare_indices(&mut self, indices: &[usize]) -> Result<(), TransferJobError> {
+        if indices.is_empty() {
+            self.refresh_lifecycle();
+            return Ok(());
+        }
+        // Discard stale bindings once for the batch. A canceled enumeration
+        // can be retried without rehashing or duplicating ready selections.
+        let mut replacing = HashSet::with_capacity(indices.len());
+        for &index in indices {
+            let selection = &mut self.selections[index];
+            selection.state = SourceSelectionState::Enumerating;
+            selection.root_inventory_item_id = None;
+            replacing.insert(selection.root_item_id);
+        }
         self.refresh_lifecycle();
-
         self.inventory
-            .retain(|entry| entry.root_item_id != root_item_id);
+            .retain(|entry| !replacing.contains(&entry.root_item_id));
         self.retain_current_bindings();
-
-        let selection = self.selections[selection_index].clone();
-        let occupied_ids = self
+        let mut occupied_ids = self
             .inventory
             .iter()
             .map(|entry| entry.item_id)
@@ -727,40 +742,36 @@ impl CanonicalTransferJob {
                     .map(|selection| selection.root_item_id),
             )
             .collect();
-        let remaining_entries = MAX_MANIFEST_V2_ENTRIES.saturating_sub(self.inventory.len());
-        let outcome =
-            enumerate_local_selection(&selection, self.job_id, occupied_ids, remaining_entries)
-                .await;
-        match outcome {
-            Ok(mut outcome) => {
-                for pending_issue in outcome.issues.drain(..) {
-                    outcome.resolved_issues.push(self.issue(
-                        root_item_id,
-                        pending_issue.relative_components,
-                        pending_issue.kind,
-                    )?);
-                }
-                self.inventory.extend(outcome.entries);
-                self.source_bindings.extend(outcome.bindings);
-                let selection = &mut self.selections[selection_index];
-                selection.root_inventory_item_id = outcome.root_inventory_item_id;
-                selection.issues = outcome.resolved_issues;
-                selection.completeness = SourceCompletenessV2::Complete;
-                selection.state = if selection.issues.is_empty() {
-                    SourceSelectionState::Ready
-                } else {
-                    SourceSelectionState::NeedsDecision
-                };
+        for &index in indices {
+            let selection = &self.selections[index];
+            let root_item_id = selection.root_item_id;
+            let remaining_entries = MAX_MANIFEST_V2_ENTRIES.saturating_sub(self.inventory.len());
+            let outcome = enumerate_local_selection(
+                selection,
+                self.job_id,
+                &mut occupied_ids,
+                remaining_entries,
+            )
+            .await;
+            let mut issues = Vec::with_capacity(outcome.issues.len());
+            for issue in outcome.issues {
+                issues.push(self.issue(root_item_id, issue.relative_components, issue.kind)?);
             }
-            Err(kind) => {
-                let issue = self.issue(root_item_id, Vec::new(), kind)?;
-                let selection = &mut self.selections[selection_index];
-                selection.issues = vec![issue];
-                selection.root_inventory_item_id = None;
-                selection.state = SourceSelectionState::NeedsDecision;
-            }
+            self.inventory.extend(outcome.entries);
+            self.source_bindings.extend(outcome.bindings);
+            let selection = &mut self.selections[index];
+            selection.root_inventory_item_id = outcome.root_inventory_item_id;
+            selection.issues = issues;
+            selection.completeness = SourceCompletenessV2::Complete;
+            selection.state = if selection.issues.is_empty() {
+                SourceSelectionState::Ready
+            } else {
+                // A later root can be interrupted at an await point.
+                self.lifecycle = JobLifecycle::NeedsSourceDecision;
+                SourceSelectionState::NeedsDecision
+            };
+            self.bump_revision()?;
         }
-        self.bump_revision()?;
         self.refresh_lifecycle();
         Ok(())
     }
@@ -1649,15 +1660,14 @@ struct EnumerationOutcome {
     entries: Vec<PreparedInventoryEntry>,
     bindings: BTreeMap<SourceItemId, LocalSourceBinding>,
     issues: Vec<PendingIssue>,
-    resolved_issues: Vec<SourceIssue>,
 }
 
 async fn enumerate_local_selection(
     selection: &SourceSelection,
     job_id: JobIdV2,
-    mut occupied_ids: HashSet<SourceItemId>,
+    occupied_ids: &mut HashSet<SourceItemId>,
     entry_budget: usize,
-) -> Result<EnumerationOutcome, SourceIssueKind> {
+) -> EnumerationOutcome {
     let mut entries = Vec::new();
     let mut bindings = BTreeMap::new();
     let mut issues = Vec::new();
@@ -1668,7 +1678,10 @@ async fn enumerate_local_selection(
     )];
     let mut root_inventory_item_id = None;
 
-    while let Some((path, relative_components, parent_item_id)) = pending.pop() {
+    // Reserve the root and count discovered children before allocating
+    // names or sorting. Include queued siblings and inaccessible entries.
+    let mut remaining_children = entry_budget.saturating_sub(1);
+    'walk: while let Some((path, relative_components, parent_item_id)) = pending.pop() {
         if entries.len() >= entry_budget {
             issues.push(PendingIssue {
                 relative_components,
@@ -1725,7 +1738,7 @@ async fn enumerate_local_selection(
             job_id,
             selection.root_item_id,
             &relative_components,
-            &mut occupied_ids,
+            occupied_ids,
         );
         if root_inventory_item_id.is_none() {
             root_inventory_item_id = Some(item_id);
@@ -1779,6 +1792,14 @@ async fn enumerate_local_selection(
             loop {
                 match directory.next_entry().await {
                     Ok(Some(child)) => {
+                        if remaining_children == 0 {
+                            issues.push(PendingIssue {
+                                relative_components,
+                                kind: SourceIssueKind::EntryLimit,
+                            });
+                            break 'walk;
+                        }
+                        remaining_children -= 1;
                         let Some(child_name) = child.file_name().to_str().map(canonical_component)
                         else {
                             issues.push(PendingIssue {
@@ -1816,13 +1837,12 @@ async fn enumerate_local_selection(
         }
     }
 
-    Ok(EnumerationOutcome {
+    EnumerationOutcome {
         root_inventory_item_id,
         entries,
         bindings,
         issues,
-        resolved_issues: Vec::new(),
-    })
+    }
 }
 
 fn remove_component_collisions(

@@ -636,6 +636,12 @@ get_item(job_id, item_id)
 inventory_summary(job_id)
 ```
 
+Native filesystem preparation shares one set of occupied inventory IDs across
+pending roots. It reserves one slot per child as the directory is read,
+including queued siblings and inaccessible children. An over-budget listing
+stops at that directory with an explicit entry-limit issue. Interrupted
+enumerations can restart without disturbing ready roots or their digests.
+
 Each native add call saves one complete batch after enumeration. A rejected root
 or a failed save leaves the previous draft available. Inaccessible entries that
 need a user decision remain part of the draft. Android stages distinct file URIs
