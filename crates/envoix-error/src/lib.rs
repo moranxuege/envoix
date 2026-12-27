@@ -106,6 +106,10 @@ pub enum CoreError {
         cause: RendezvousCause,
         retry_after: Option<u64>,
     },
+    /// Typed rejection received on an authenticated transfer connection.
+    /// Never forward peer-supplied paths or diagnostic strings.
+    #[error("peer reported {code}", code = .0.code())]
+    PeerCause(TransferCause),
     #[error("one-time invitation was consumed after authentication: {0}")]
     InvitationConsumed(#[source] Box<CoreError>),
     #[error("operation cancelled")]

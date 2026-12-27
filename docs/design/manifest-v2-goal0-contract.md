@@ -306,6 +306,13 @@ at the first gap. The same fallback applies beyond the bitmap budget.
 Progress credits each verified block once, including a short last block.
 The final whole-file digest and save-before-delivery rules are unchanged.
 
+A receiver declining an Offer or ResumeRequest for capacity or missing
+destination consent can send the existing job-scoped `Error` frame with
+phase `Destination` and no entry ID. Code `0x1001` denotes insufficient
+space and `0x1002` denotes a required destination decision. No path, disk
+capacity, or diagnostic string is sent. A sender can retry after the peer
+resolves the cause. It must not switch routes for a destination rejection.
+
 The receiver persists DeliveryProof before sending it and replays the same proof
 when a connection is lost. The sender enters Delivered only after validating and
 persisting that proof; no additional proof-Ack frame is required. The sender and

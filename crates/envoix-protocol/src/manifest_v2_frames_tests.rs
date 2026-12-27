@@ -392,3 +392,50 @@ fn repair_bitmaps_reject_noncanonical_boundaries_order_and_excessive_sizes() {
             .is_err()
     );
 }
+
+#[test]
+fn destination_errors_are_bound_to_the_job_and_do_not_carry_diagnostics() {
+    for (code, cause) in [
+        (0x1001, TransferCause::ReceiverSpaceInsufficient),
+        (0x1002, TransferCause::ReceiverDestinationDecisionRequired),
+    ] {
+        let error = ManifestErrorV2::destination_rejection(identity(), cause).unwrap();
+        assert_eq!(error.failure_code, code);
+        let encoded = encode_manifest_v2_frame(&ManifestV2Frame::Error(error)).unwrap();
+        assert_eq!(
+            encoded.len(),
+            HEADER_BYTES + COMMON_PREFIX_BYTES + 4 + 1 + 1
+        );
+        assert_eq!(error.destination_cause(identity()), Some(cause));
+        assert_eq!(
+            error.destination_cause(JobGenerationV2 {
+                generation: 99,
+                ..identity()
+            }),
+            None
+        );
+        for invalid in [
+            ManifestErrorV2 {
+                entry_id: Some(0),
+                ..error
+            },
+            ManifestErrorV2 {
+                failure_code: u32::MAX,
+                ..error
+            },
+            ManifestErrorV2 {
+                phase: ManifestFailurePhaseV2::Payload,
+                ..error
+            },
+        ] {
+            assert!(invalid.destination_cause(identity()).is_none());
+        }
+    }
+    assert!(
+        ManifestErrorV2::destination_rejection(
+            identity(),
+            TransferCause::ProtocolOrIntegrityFailure
+        )
+        .is_none()
+    );
+}

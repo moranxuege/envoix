@@ -23,6 +23,14 @@ pub fn project_session_failure(
     };
     let mut projection = match error {
         CoreError::Cause { cause, .. } => project_transfer_cause(*cause),
+        CoreError::PeerCause(cause) => {
+            let mut peer = project_transfer_cause(*cause);
+            peer.origin = FailureOrigin::Peer;
+            if peer.failure.recovery_action == RecoveryAction::ChooseFolder {
+                peer.failure.recovery_action = RecoveryAction::Retry;
+            }
+            peer
+        }
         CoreError::Rendezvous { cause, .. } => project_rendezvous_cause(*cause),
         CoreError::Cancelled => projection(
             FailureCode::UserCanceled,

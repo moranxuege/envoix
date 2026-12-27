@@ -307,6 +307,56 @@ fn typed_transfer_causes_keep_their_product_policy() {
 }
 
 #[test]
+fn receiver_admission_guidance_is_specific_to_the_device_that_can_fix_it() {
+    for (cause, code) in [
+        (
+            TransferCause::ReceiverSpaceInsufficient,
+            FailureCode::ReceiverSpaceInsufficient,
+        ),
+        (
+            TransferCause::ReceiverDestinationDecisionRequired,
+            FailureCode::ReceiverDestinationDecisionRequired,
+        ),
+    ] {
+        for (direction, error, origin, recovery_action) in [
+            (
+                TransferDirection::Receive,
+                CoreError::Cause {
+                    cause,
+                    detail: "local detail".into(),
+                },
+                FailureOrigin::Local,
+                RecoveryAction::ChooseFolder,
+            ),
+            (
+                TransferDirection::Send,
+                CoreError::PeerCause(cause),
+                FailureOrigin::Peer,
+                RecoveryAction::Retry,
+            ),
+            (
+                TransferDirection::Send,
+                CoreError::InvitationConsumed(Box::new(CoreError::PeerCause(cause))),
+                FailureOrigin::Peer,
+                RecoveryAction::RePair,
+            ),
+        ] {
+            assert_case(Case {
+                error,
+                direction,
+                fallback_phase: FailurePhase::Connecting,
+                code,
+                category: FailureCategory::Storage,
+                phase: FailurePhase::Negotiating,
+                origin,
+                retryable: true,
+                recovery_action,
+            });
+        }
+    }
+}
+
+#[test]
 fn rendezvous_causes_keep_their_product_policy() {
     use FailureCategory::{Network, Unsupported};
     use FailureCode::{

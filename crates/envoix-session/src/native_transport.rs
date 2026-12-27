@@ -813,20 +813,20 @@ mod tests {
             preplanned_root_names: None,
         };
         let pairing = PairingConfig::spake2_shared_token("repair-transport-secret").unwrap();
-        for first in [true, false] {
+        let initial = POST_SAVE_RESERVE_BYTES + bytes.len() as u64;
+        let resumed = POST_SAVE_RESERVE_BYTES + 2 * block as u64 + 43;
+        // Decline both an initial offer and a resume one byte below budget.
+        for capacity in [initial - 1, initial, resumed - 1, resumed] {
             let mut destination = destination.clone();
-            if !first {
-                // Exactly enough for the damaged block and the missing tail.
-                destination.target_allocatable_bytes =
-                    Some(POST_SAVE_RESERVE_BYTES + 2 * block as u64 + 43);
-            }
+            destination.target_allocatable_bytes = Some(capacity);
+            let pause = capacity == initial;
             let (dial, accept) =
                 MemoryPlatformTransport::pair(NATIVE_TRANSPORT_IO_CHUNK_BYTES as usize);
             let sender_cancel = TransferCancelToken::new();
             let receiver_cancel = TransferCancelToken::new();
             let sent = Arc::new(RecordingEvents::default());
             let received = Arc::new(RecordingEvents::default());
-            let receiver_events: Arc<dyn EventSink> = if first {
+            let receiver_events: Arc<dyn EventSink> = if pause {
                 Arc::new(PauseAt {
                     bytes: 3 * block as u64,
                     token: receiver_cancel.clone(),
@@ -859,7 +859,23 @@ mod tests {
                 .await
             };
             let (sender, receiver) = tokio::join!(sender, receiver);
-            if first {
+            if capacity == initial - 1 || capacity == resumed - 1 {
+                use envoix_error::TransferCause::ReceiverSpaceInsufficient;
+                assert!(matches!(
+                    receiver,
+                    Err(CoreError::Cause {
+                        cause: ReceiverSpaceInsufficient,
+                        ..
+                    })
+                ));
+                assert!(
+                    matches!(sender, Err(CoreError::PeerCause(ReceiverSpaceInsufficient))),
+                    "{sender:?}"
+                );
+                assert!(dial.sent.load(Ordering::Relaxed) < block);
+                continue;
+            }
+            if pause {
                 assert!(receiver_cancel.is_pause());
                 assert!(receiver.is_err() && sender.is_err());
                 let job_id = job

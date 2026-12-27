@@ -3,7 +3,7 @@
 use std::fmt;
 
 use async_trait::async_trait;
-use envoix_error::CoreError;
+use envoix_error::{CoreError, TransferCause};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -348,6 +348,39 @@ pub struct ManifestErrorV2 {
     pub failure_code: u32,
     pub phase: ManifestFailurePhaseV2,
     pub entry_id: Option<u32>,
+}
+
+// Frozen wire codes, independent of language enum ordering. These failures
+// occur only during destination admission, before any payload is accepted.
+const DESTINATION_REJECTIONS: [(u32, TransferCause); 2] = [
+    (0x1001, TransferCause::ReceiverSpaceInsufficient),
+    (0x1002, TransferCause::ReceiverDestinationDecisionRequired),
+];
+
+impl ManifestErrorV2 {
+    pub fn destination_rejection(identity: JobGenerationV2, cause: TransferCause) -> Option<Self> {
+        let &(failure_code, _) = DESTINATION_REJECTIONS
+            .iter()
+            .find(|(_, value)| *value == cause)?;
+        Some(Self {
+            identity,
+            failure_code,
+            phase: ManifestFailurePhaseV2::Destination,
+            entry_id: None,
+        })
+    }
+
+    pub fn destination_cause(self, expected: JobGenerationV2) -> Option<TransferCause> {
+        if self.identity != expected
+            || self.phase != ManifestFailurePhaseV2::Destination
+            || self.entry_id.is_some()
+        {
+            return None;
+        }
+        DESTINATION_REJECTIONS
+            .iter()
+            .find_map(|&(code, cause)| (self.failure_code == code).then_some(cause))
+    }
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

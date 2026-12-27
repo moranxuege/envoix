@@ -701,8 +701,7 @@ pub async fn send_transfer_job_v2(
                     });
                 }
                 Err(error)
-                    if !cancellation.token.is_cancelled()
-                        && !matches!(error, SessionError::InvitationConsumed(_)) =>
+                    if !cancellation.token.is_cancelled() && can_try_next_send_route(&error) =>
                 {
                     observer.on_diagnostic(format!("route failed; trying next route: {error}"));
                     last_error = Some(error);
@@ -1349,6 +1348,14 @@ fn nearby_hybrid_room_context(
     Ok((broker, lease, config))
 }
 
+fn can_try_next_send_route(error: &SessionError) -> bool {
+    // Changing the transport cannot resolve a rejection by the destination.
+    !matches!(
+        error,
+        SessionError::InvitationConsumed(_) | SessionError::PeerCause(_)
+    )
+}
+
 async fn send_attempt(
     source: &PeerSource,
     context: SendAttemptContext<'_>,
@@ -1987,6 +1994,23 @@ mod tests {
             pairing_phase(PairingStep::Exchanged),
             Some(FfiManifestV2Phase::Pairing)
         );
+    }
+
+    #[test]
+    fn peer_admission_rejection_stops_route_fallback_without_asking_sender_for_a_folder() {
+        let error = SessionError::PeerCause(TransferCause::ReceiverSpaceInsufficient);
+        assert!(!can_try_next_send_route(&error));
+        assert!(can_try_next_send_route(&SessionError::Transport(
+            "lost".into()
+        )));
+        let failure = reported_failure(
+            &error,
+            FfiTransferDirection::Send,
+            FfiFailurePhase::Transferring,
+        );
+        assert_eq!(failure.code, FfiFailureCode::ReceiverSpaceInsufficient);
+        assert_eq!(failure.phase, FfiFailurePhase::Negotiating);
+        assert_eq!(failure.recovery_action, FfiRecoveryAction::Retry);
     }
 
     #[test]

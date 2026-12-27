@@ -209,9 +209,13 @@ impl PendingManifestV2Receive {
         };
         match &result {
             Ok(_) => self.connection.await_peer_close().await,
-            Err(_) => {
+            Err(error) => {
                 self.timeline.record(failure_stage(cancel));
-                let _ = ManifestV2FrameConnection::close(&mut self.connection).await;
+                if notify_destination_rejection(&mut self.connection, &self.offer, error).await {
+                    self.connection.await_peer_close().await;
+                } else {
+                    let _ = ManifestV2FrameConnection::close(&mut self.connection).await;
+                }
             }
         }
         self.bound_endpoint.local_endpoint.close().await;
@@ -295,13 +299,44 @@ impl PendingNativeManifestV2Receive {
         };
         match &result {
             Ok(_) => self.connection.await_peer_close().await,
-            Err(_) => {
+            Err(error) => {
                 self.timeline.record(failure_stage(cancel));
-                let _ = ManifestV2FrameConnection::close(&mut self.connection).await;
+                if notify_destination_rejection(&mut self.connection, &self.offer, error).await {
+                    self.connection.await_peer_close().await;
+                } else {
+                    let _ = ManifestV2FrameConnection::close(&mut self.connection).await;
+                }
             }
         }
         result
     }
+}
+
+// Keep the local diagnostic and space figures on the receiver. The sender
+// needs only a typed reason for declining its Offer or ResumeRequest.
+async fn notify_destination_rejection(
+    connection: &mut impl ManifestV2FrameConnection,
+    offer: &ManifestOfferV2,
+    error: &SessionError,
+) -> bool {
+    use envoix_protocol::manifest_v2_frames::ManifestErrorV2;
+    const NOTICE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+    let CoreError::Cause { cause, .. } = error else {
+        return false;
+    };
+    let Some(notice) =
+        ManifestErrorV2::destination_rejection(manifest_identity(&offer.manifest), *cause)
+    else {
+        return false;
+    };
+    matches!(
+        tokio::time::timeout(
+            NOTICE_TIMEOUT,
+            connection.send_manifest_v2_frame(ManifestV2Frame::Error(notice)),
+        )
+        .await,
+        Ok(Ok(()))
+    )
 }
 
 pub async fn send_manifest_v2_manual(

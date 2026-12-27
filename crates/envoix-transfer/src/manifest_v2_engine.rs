@@ -839,6 +839,9 @@ impl ManifestV2DataPlane {
             .await?;
         let (status, repairs) = match connection.recv_manifest_v2_frame().await? {
             ManifestV2Frame::ResumeStatus(status) => (status, Vec::new()),
+            ManifestV2Frame::Error(error) => {
+                return Err(destination_rejection(error, delivery_record.identity()));
+            }
             ManifestV2Frame::ResumeRepair { status, bitmaps }
                 if connection.supports_repair()
                     && delivery_record.phase() == SenderTransferPhaseV2::Transferring =>
@@ -914,6 +917,9 @@ impl ManifestV2DataPlane {
                     .await?;
                 let accept = match connection.recv_manifest_v2_frame().await? {
                     ManifestV2Frame::Accept(accept) => accept,
+                    ManifestV2Frame::Error(error) => {
+                        return Err(destination_rejection(error, delivery_record.identity()));
+                    }
                     _ => return Err(ManifestV2DataError::UnexpectedFrame("waiting for Accept")),
                 };
                 validate_accept(&offer, &accept)?;
@@ -1836,6 +1842,16 @@ where
         .await?;
     sink.retire_payload(entry).await?;
     Ok(())
+}
+
+fn destination_rejection(
+    error: envoix_protocol::manifest_v2_frames::ManifestErrorV2,
+    identity: JobGenerationV2,
+) -> ManifestV2DataError {
+    match error.destination_cause(identity) {
+        Some(cause) => CoreError::PeerCause(cause).into(),
+        None => ManifestV2DataError::UnexpectedFrame("invalid destination rejection"),
+    }
 }
 
 fn validate_accept(
