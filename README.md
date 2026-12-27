@@ -32,6 +32,21 @@ remains the current public release until those gates are complete.
 
 Manifest v1 and the former single-file protocol are not supported.
 
+## Testing nearby discovery
+
+On Android, iOS and macOS, enable **Developer mode** in Settings. Switch
+**Bluetooth discovery (BLE)** and **Local network discovery (mDNS)** off
+independently to isolate nearby discovery and invitation delivery. A change
+restarts active discovery, clearing old results and pending nearby invitations.
+Turning off developer mode restores both sources while retaining your choices
+for the next test.
+
+These switches leave the system radios, QR and manual invitations, remembered
+connections and transfer routing alone. They do not force file data onto
+Wi-Fi Aware. On supported iOS devices an exact Wi-Fi Aware peer remains
+available. Android currently offers publisher and subscriber probes in
+developer settings, with no automatic Wi-Fi Aware provider in the nearby list.
+
 ## CLI
 
 ### Persistent desktop Agent

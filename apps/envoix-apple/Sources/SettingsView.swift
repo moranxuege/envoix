@@ -6,6 +6,16 @@ import AppKit
 
 // Extracted from ContentView.swift (2026-07-20 split, no behavior change)
 
+struct NearbyDiscoverySettings: DynamicProperty {
+    @AppStorage("envoix.developerMode") var developerMode = false
+    @AppStorage("envoix.discovery.bluetooth") var bluetooth = true
+    @AppStorage("envoix.discovery.mdns") var mdns = true
+
+    var enabledSources: Set<NearbyDiscoverySource> {
+        NearbyDiscoverySource.enabled(developerMode: developerMode, bluetooth: bluetooth, mdns: mdns)
+    }
+}
+
 struct SettingsStageView: View {
     @EnvironmentObject private var model: AppModel
     @AppStorage("envoix.appearance") private var appearance: Appearance = .system
@@ -15,7 +25,7 @@ struct SettingsStageView: View {
     @AppStorage("envoix.candidatesAllow") private var candidatesAllow = ""
     @AppStorage("envoix.candidatesDeny") private var candidatesDeny = ""
     @AppStorage("envoix.compressionPolicy") private var compressionPolicy = "smart"
-    @AppStorage("envoix.developerMode") private var developerMode = false
+    private var discoverySettings = NearbyDiscoverySettings()
     @AppStorage("envoix.verboseLog") private var verboseLog = false
     @AppStorage("envoix.logServer") private var logServer = defaultLogServer
     @State private var showAdvanced = false
@@ -145,10 +155,24 @@ struct SettingsStageView: View {
             settingToggle(
                 AppText.localized("settings.developer.enable", language: language),
                 subtitle: AppText.localized("settings.developer.enable_detail", language: language),
-                isOn: $developerMode
+                isOn: discoverySettings.$developerMode
             )
             .accessibilityIdentifier("settings_developer_mode")
-            if developerMode {
+            if discoverySettings.developerMode {
+                Divider().overlay(Theme.line.opacity(0.5))
+                settingToggle(
+                    AppText.localized("settings.developer.discover_bluetooth", language: language),
+                    subtitle: AppText.localized("settings.developer.discover_bluetooth_detail", language: language),
+                    isOn: discoverySettings.$bluetooth
+                )
+                .accessibilityIdentifier("settings_discover_bluetooth")
+                Divider().overlay(Theme.line.opacity(0.5))
+                settingToggle(
+                    AppText.localized("settings.developer.discover_mdns", language: language),
+                    subtitle: AppText.localized("settings.developer.discover_mdns_detail", language: language),
+                    isOn: discoverySettings.$mdns
+                )
+                .accessibilityIdentifier("settings_discover_mdns")
                 Divider().overlay(Theme.line.opacity(0.5))
                 settingToggle(
                     AppText.localized("settings.developer.verbose_logging", language: language),

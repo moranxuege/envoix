@@ -2961,6 +2961,30 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "压缩" } }
       }
     },
+    "settings.developer.discover_bluetooth" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Bluetooth discovery (BLE)" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "蓝牙发现（BLE）" } }
+      }
+    },
+    "settings.developer.discover_bluetooth_detail" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Allow Bluetooth scanning, broadcasts and nearby invitations without changing system settings." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "通过蓝牙扫描、广播和交换附近邀请。关闭后不会更改系统蓝牙设置。" } }
+      }
+    },
+    "settings.developer.discover_mdns" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Local network discovery (mDNS)" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "局域网发现（mDNS）" } }
+      }
+    },
+    "settings.developer.discover_mdns_detail" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Find devices and exchange invitations over the LAN. File transfers and Wi-Fi Aware are separate." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "在局域网查找设备并交换邀请。此选项不限制文件传输或 Wi-Fi Aware。" } }
+      }
+    },
     "settings.developer.enable" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Enable developer mode" } },
@@ -2969,8 +2993,8 @@
     },
     "settings.developer.enable_detail" : {
       "localizations" : {
-        "en" : { "stringUnit" : { "state" : "translated", "value" : "Reveal path selection, IDs, failure details, live logs and diagnostic reports." } },
-        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "显示链路选择、ID、失败详情、实时日志和诊断报告。" } }
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Adjust nearby discovery and view diagnostics. Turning this off restores default discovery." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "调整附近发现方式并查看诊断信息。关闭开发者模式会恢复默认的发现方式。" } }
       }
     },
     "settings.developer.log_server" : {

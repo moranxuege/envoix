@@ -786,6 +786,93 @@ final class NearbyDiscoveryTests: XCTestCase {
         XCTAssertTrue(coordinator.state.peers.isEmpty)
     }
 
+    func testDiscoveryFiltersApplyIndependentlyOnlyInDeveloperMode() {
+        let all = Set(NearbyDiscoverySource.allCases)
+        XCTAssertEqual(
+            NearbyDiscoverySource.enabled(developerMode: false, bluetooth: false, mdns: false), all
+        )
+        XCTAssertEqual(
+            NearbyDiscoverySource.enabled(developerMode: true, bluetooth: true, mdns: true), all
+        )
+        XCTAssertEqual(
+            NearbyDiscoverySource.enabled(developerMode: true, bluetooth: false, mdns: true),
+            [.mdns, .wifiAware]
+        )
+        XCTAssertEqual(
+            NearbyDiscoverySource.enabled(developerMode: true, bluetooth: true, mdns: false),
+            [.bluetooth, .wifiAware]
+        )
+        XCTAssertEqual(
+            NearbyDiscoverySource.enabled(developerMode: true, bluetooth: false, mdns: false),
+            [.wifiAware]
+        )
+    }
+
+    func testChangingDiscoverySourcesDropsOldPeersOffersAndDelayedEvents() {
+        let bluetooth = CountingNearbyDiscoveryProvider(source: .bluetooth)
+        let mdns = CountingNearbyDiscoveryProvider(source: .mdns)
+        let wifi = CountingNearbyDiscoveryProvider(source: .wifiAware)
+        let coordinator = NearbyDiscoveryCoordinator(
+            identity: LocalNearbyDiscoveryIdentity(peerKey: "0011223344556677", displayName: "iPhone"),
+            clock: { 100 },
+            providerFactory: { _ in [bluetooth, mdns, wifi] }
+        )
+        coordinator.setEnabledSources([.bluetooth, .wifiAware])
+        XCTAssertFalse(coordinator.state.isActive)
+        coordinator.start()
+        XCTAssertEqual(mdns.startCount, 0)
+        let observation = NearbyDiscoveryObservation(
+            peerKey: "8899aabbccddeeff",
+            source: .bluetooth,
+            seenAtMilliseconds: 100
+        )
+        bluetooth.emit(.observation(observation))
+        bluetooth.emit(.rendezvousOffer(rendezvousOffer(requestID: "first")))
+        XCTAssertEqual(coordinator.state.peers.count, 1)
+        XCTAssertNotNil(coordinator.state.incomingRendezvousOffer)
+
+        coordinator.setEnabledSources([.wifiAware])
+        coordinator.setEnabledSources([.wifiAware])
+        XCTAssertEqual(bluetooth.stopCount, 1)
+        XCTAssertEqual(bluetooth.startCount, 1)
+        XCTAssertEqual(mdns.startCount, 0)
+        XCTAssertEqual(wifi.startCount, 2)
+        bluetooth.emitFromStart(0, event: .observation(observation))
+        bluetooth.emitFromStart(0, event: .rendezvousOffer(rendezvousOffer(requestID: "late")))
+        XCTAssertTrue(coordinator.state.peers.isEmpty)
+        XCTAssertNil(coordinator.state.incomingRendezvousOffer)
+
+        coordinator.stop()
+        coordinator.setEnabledSources(Set(NearbyDiscoverySource.allCases))
+        XCTAssertFalse(coordinator.state.isActive)
+        coordinator.start()
+        XCTAssertEqual(bluetooth.startCount, 2)
+        XCTAssertEqual(mdns.startCount, 1)
+        coordinator.stop()
+    }
+
+    func testDiscoveryFiltersAlsoRestrictInvitationsFromCachedSelections() {
+        let bluetooth = RoutingNearbyDiscoveryProvider(source: .bluetooth, canOffer: true)
+        let mdns = RoutingNearbyDiscoveryProvider(source: .mdns, canOffer: true)
+        let wifi = RoutingNearbyDiscoveryProvider(source: .wifiAware, canOffer: true)
+        let coordinator = NearbyDiscoveryCoordinator(
+            identity: LocalNearbyDiscoveryIdentity(peerKey: "0011223344556677", displayName: "iPhone"),
+            providerFactory: { _ in [bluetooth, mdns, wifi] }
+        )
+        let lanSelection = routingSelection()
+        let bluetoothSelection = routingSelection(hasInviteRoute: false)
+        coordinator.start()
+        XCTAssertTrue(coordinator.canOfferRoomInvite(to: lanSelection))
+        XCTAssertTrue(coordinator.canOfferRoomInvite(to: bluetoothSelection))
+        coordinator.setEnabledSources([.wifiAware])
+        XCTAssertFalse(coordinator.canOfferRoomInvite(to: lanSelection))
+        XCTAssertFalse(coordinator.canOfferRoomInvite(to: bluetoothSelection))
+        XCTAssertTrue(coordinator.canOfferRoomInvite(to: routingSelection(
+            nearbyWifiAwareDeviceID: "0000000000000042"
+        )))
+        coordinator.stop()
+    }
+
     func testCoordinatorAppliesAdvertisingPolicyBeforeProviderStarts() {
         let provider = CountingNearbyDiscoveryProvider(source: .bluetooth)
         let coordinator = NearbyDiscoveryCoordinator(

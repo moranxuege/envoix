@@ -307,6 +307,7 @@ struct MobileConnectionFlowView: View {
     @AppStorage("envoix.candidatesDeny") private var candidatesDeny = ""
     @AppStorage("envoix.speedLimit") private var speedLimit = 40
     @AppStorage("envoix.outputDirDisplayName") private var outputDirDisplayName = ""
+    private var discoverySettings = NearbyDiscoverySettings()
 
     @ObservedObject private var runtime = AppleApplicationRuntime.shared
     @ObservedObject private var nearbyCoordinator =
@@ -631,6 +632,7 @@ struct MobileConnectionFlowView: View {
             Task { await helperTransfers.refresh() }
             #endif
             rememberedOutbox.start()
+            nearbyCoordinator.setEnabledSources(discoverySettings.enabledSources)
             updateRuntimeRequest()
             presentPendingSendSelection()
             synchronizeRememberedOutbox()
@@ -765,6 +767,9 @@ struct MobileConnectionFlowView: View {
             updateRuntimeRequest()
         }
         .onChange(of: presence.visibility) { _ in updateRuntimeRequest() }
+        .onChange(of: discoverySettings.enabledSources) { sources in
+            nearbyCoordinator.setEnabledSources(sources)
+        }
         .onChange(of: workflow.controlPhase) { phase in
             if phase == .connected,
                workflow.room != nil {

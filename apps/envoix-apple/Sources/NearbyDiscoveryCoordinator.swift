@@ -45,6 +45,8 @@ final class NearbyDiscoveryCoordinator: ObservableObject {
         category: "discovery"
     )
 
+    private var enabledSources = Set(NearbyDiscoverySource.allCases)
+    private var availableProviders: [NearbyDiscoveryProvider] = []
     private var providers: [NearbyDiscoveryProvider] = []
     private var nfcReadinessOffers = NearbyNFCReadinessOfferRegistry()
     private var refreshTimer: Timer?
@@ -104,9 +106,10 @@ final class NearbyDiscoveryCoordinator: ObservableObject {
         state.pairedDevices = []
         clearPendingRendezvousOffers()
         state.incomingNFCReadinessOffer = nil
-        if providers.isEmpty {
-            providers = providerFactory(identity)
+        if availableProviders.isEmpty {
+            availableProviders = providerFactory(identity)
         }
+        providers = availableProviders.filter { enabledSources.contains($0.source) }
         providers.forEach { provider in
             (provider as? NearbyIdentityConfigurable)?
                 .setIdentity(identity)
@@ -174,6 +177,12 @@ final class NearbyDiscoveryCoordinator: ObservableObject {
     func restart() {
         stop()
         start()
+    }
+
+    func setEnabledSources(_ sources: Set<NearbyDiscoverySource>) {
+        guard enabledSources != sources else { return }
+        enabledSources = sources
+        if started { restart() }
     }
 
     func configure(displayName: String, advertisingEnabled: Bool) {

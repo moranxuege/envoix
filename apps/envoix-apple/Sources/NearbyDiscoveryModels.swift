@@ -5,6 +5,13 @@ enum NearbyDiscoverySource: String, CaseIterable, Hashable {
     case mdns
     case wifiAware
 
+    static func enabled(developerMode: Bool, bluetooth: Bool, mdns: Bool) -> Set<Self> {
+        var sources = Set(allCases)
+        if developerMode && !bluetooth { sources.remove(.bluetooth) }
+        if developerMode && !mdns { sources.remove(.mdns) }
+        return sources
+    }
+
     var logName: String {
         switch self {
         case .bluetooth: return "bluetooth"
