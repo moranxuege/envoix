@@ -752,6 +752,7 @@ mod tests {
         POST_SAVE_RESERVE_BYTES, TransferEvent,
     };
     use iroh::endpoint::transports::PathSelector;
+    use n0_watcher::Watcher;
     use tempfile::tempdir;
     use tokio::fs;
     use tokio::sync::Mutex as AsyncMutex;
@@ -1152,21 +1153,25 @@ mod tests {
             .bind()
             .await
             .unwrap();
-        // This test exercises path migration, not asynchronous address discovery.
-        // Seed the bound loopback backup explicitly: a custom-only ticket can race
-        // address advertisement and leave CI with no IP path to migrate onto.
-        let server_ip = server_endpoint
-            .bound_sockets()
-            .into_iter()
-            .next()
-            .expect("the fixture binds an IPv4 loopback socket");
-        let server_addr = EndpointAddr::from_parts(
-            server_id,
-            [
-                TransportAddr::Custom(server_custom_addr.clone()),
-                TransportAddr::Ip(server_ip),
-            ],
-        );
+        // Binding a socket precedes publishing it to iroh's NAT traversal state.
+        // Make both candidates available before the custom-only room handshake.
+        // Seeding the ticket with IP instead races the two paths for path zero.
+        let ready_by = tokio::time::Instant::now() + HYBRID_TEST_PATH_DISCOVERY_TIMEOUT;
+        for (side, endpoint) in [("client", &client_endpoint), ("server", &server_endpoint)] {
+            let bound = endpoint
+                .bound_sockets()
+                .into_iter()
+                .next()
+                .expect("the fixture binds an IPv4 loopback socket");
+            let mut published = endpoint
+                .watch_addr()
+                .map(move |addr| addr.addrs.contains(&TransportAddr::Ip(bound)).then_some(()));
+            tokio::time::timeout_at(ready_by, published.initialized())
+                .await
+                .unwrap_or_else(|_| panic!("{side} did not publish its loopback candidate"));
+        }
+        let server_addr =
+            EndpointAddr::from_parts(server_id, [TransportAddr::Custom(server_custom_addr)]);
         let (server_connection_tx, server_connection_rx) = tokio::sync::oneshot::channel();
 
         let server = tokio::spawn({
@@ -1198,7 +1203,7 @@ mod tests {
         assert_eq!(&before, b"before");
         let server_connection = server_connection_rx.await.unwrap();
 
-        let mixed_paths_settled = tokio::time::timeout(HYBRID_TEST_PATH_DISCOVERY_TIMEOUT, async {
+        let mixed_paths_settled = tokio::time::timeout_at(ready_by, async {
             loop {
                 let both_endpoints_ready =
                     [&connection, &server_connection]
@@ -1232,24 +1237,30 @@ mod tests {
             }
         })
         .await;
-        if mixed_paths_settled.is_err() {
-            let paths = connection.paths();
-            let snapshot = paths
+        let snapshot = |candidate: &iroh::endpoint::Connection| {
+            let paths = candidate.paths();
+            let summary = paths
                 .iter()
                 .map(|path| {
+                    let stats = path.stats();
                     format!(
-                        "{:?} selected={} rtt={:?}",
+                        "{:?} selected={} tx={} rx={} rtt={:?}",
                         path.remote_addr(),
                         path.is_selected(),
+                        stats.udp_tx.datagrams,
+                        stats.udp_rx.datagrams,
                         path.rtt()
                     )
                 })
                 .collect::<Vec<_>>();
-            panic!(
-                "mixed IP and selected Wi-Fi Aware paths did not settle: {}",
-                snapshot.join(", ")
-            );
-        }
+            format!("closed={:?} paths={summary:?}", candidate.close_reason())
+        };
+        assert!(
+            mixed_paths_settled.is_ok(),
+            "mixed IP and selected Wi-Fi Aware paths did not settle: client {} server {}",
+            snapshot(&connection),
+            snapshot(&server_connection)
+        );
 
         client_bridge.close().await;
         server_bridge.close().await;
@@ -1268,25 +1279,12 @@ mod tests {
             }
         })
         .await;
-        if migrated.is_err() {
-            let paths = connection.paths();
-            let snapshot = paths
-                .iter()
-                .map(|path| {
-                    format!(
-                        "{:?} selected={} rtt={:?}",
-                        path.remote_addr(),
-                        path.is_selected(),
-                        path.rtt()
-                    )
-                })
-                .collect::<Vec<_>>();
-            panic!(
-                "connection did not migrate from Wi-Fi Aware to IP; close_reason={:?}; paths={}",
-                connection.close_reason(),
-                snapshot.join(", ")
-            );
-        }
+        assert!(
+            migrated.is_ok(),
+            "connection did not migrate from Wi-Fi Aware to IP: client {} server {}",
+            snapshot(&connection),
+            snapshot(&server_connection)
+        );
 
         send.finish().unwrap();
         let mut after = [0_u8; 5];
