@@ -3,12 +3,13 @@ package dev.envoix.app
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.provider.DocumentsContract
+import android.provider.DocumentsContract.Document
 import android.provider.OpenableColumns
 import androidx.documentfile.provider.DocumentFile
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.util.UUID
 
 data class ManifestV2Source(
@@ -42,29 +43,30 @@ internal object ManifestV2SourceStager {
         source: ManifestV2Source,
     ): ManifestV2StageResult =
         withContext(Dispatchers.IO) {
-            require(validComponent(source.displayName)) { "Source has an unsafe display name" }
+            require(providerComponent(jobId) == jobId) { "Invalid transfer job ID" }
+            require(providerComponent(source.displayName) != null) { "Source has an unsafe display name" }
             takeReadPermission(context, source.uri)
             val sourceDirectory =
                 File(File(context.filesDir, "manifest-v2/source-staging/$jobId"), UUID.randomUUID().toString())
             check(sourceDirectory.mkdirs()) { "Could not create source staging" }
             val root = File(sourceDirectory, source.displayName)
-            val issues = mutableListOf<ManifestV2ProviderIssue>()
             try {
-                if (source.directory) {
-                    check(root.mkdir()) { "Could not create directory staging" }
-                    val document = DocumentFile.fromTreeUri(context, source.uri)
-                    if (document == null) {
-                        issues +=
-                            ManifestV2ProviderIssue(
-                                emptyList(),
-                                ManifestV2ProviderIssueKind.Unavailable,
-                            )
+                val issues =
+                    if (source.directory) {
+                        check(root.mkdir()) { "Could not create directory staging" }
+                        val tree = source.uri
+                        stageProviderTree(
+                            DocumentsContract.getTreeDocumentId(tree),
+                            root,
+                            children = { id, limit -> listChildren(context, tree, id, limit) },
+                            openFile = { id ->
+                                context.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id))
+                            },
+                        )
                     } else {
-                        copyDirectory(context, document, root, emptyList(), issues)
+                        copyProviderFile(root) { context.contentResolver.openInputStream(source.uri) }
+                        emptyList()
                     }
-                } else {
-                    copyFile(context, source.uri, root)
-                }
                 ManifestV2StageResult(root, issues)
             } catch (error: Throwable) {
                 sourceDirectory.deleteRecursively()
@@ -87,7 +89,7 @@ internal object ManifestV2SourceStager {
                         if (cursor.moveToFirst()) cursor.getString(0) else null
                     }
             }
-        val name = rawName?.takeIf(::validComponent) ?: if (directory) "Folder" else "File"
+        val name = providerComponent(rawName) ?: if (directory) "Folder" else "File"
         return ManifestV2Source(uri, directory, name)
     }
 
@@ -134,90 +136,43 @@ internal object ManifestV2SourceStager {
             issues = staged.issues,
         )
 
-    private fun copyDirectory(
+    private fun listChildren(
         context: Context,
-        source: DocumentFile,
-        destination: File,
-        relative: List<String>,
-        issues: MutableList<ManifestV2ProviderIssue>,
-    ) {
-        val children =
-            try {
-                source.listFiles()
-            } catch (_: SecurityException) {
-                issues +=
-                    ManifestV2ProviderIssue(
-                        relative,
-                        ManifestV2ProviderIssueKind.PermissionDenied,
-                    )
-                return
-            } catch (_: Throwable) {
-                issues +=
-                    ManifestV2ProviderIssue(
-                        relative,
-                        ManifestV2ProviderIssueKind.Unavailable,
-                    )
-                return
-            }
-        for (child in children) {
-            val name = child.name?.takeIf(::validComponent)
-            if (name == null) {
-                issues +=
-                    ManifestV2ProviderIssue(
-                        relative,
-                        ManifestV2ProviderIssueKind.InvalidName,
-                    )
-                continue
-            }
-            val target = File(destination, name)
-            val childPath = relative + name
-            try {
-                when {
-                    child.isDirectory -> {
-                        if (!target.mkdir()) error("Could not create local directory")
-                        copyDirectory(context, child, target, childPath, issues)
-                    }
-                    child.isFile -> copyFile(context, child.uri, target)
-                    else ->
-                        issues +=
-                            ManifestV2ProviderIssue(
-                                childPath,
-                                ManifestV2ProviderIssueKind.SpecialFile,
-                            )
-                }
-            } catch (_: SecurityException) {
-                target.deleteRecursively()
-                issues +=
-                    ManifestV2ProviderIssue(
-                        childPath,
-                        ManifestV2ProviderIssueKind.PermissionDenied,
-                    )
-            } catch (_: Throwable) {
-                target.deleteRecursively()
-                issues +=
-                    ManifestV2ProviderIssue(
-                        childPath,
-                        ManifestV2ProviderIssueKind.Unavailable,
+        tree: Uri,
+        id: String,
+        limit: Int,
+    ): List<ProviderDocument> {
+        val uri = DocumentsContract.buildChildDocumentsUriUsingTree(tree, id)
+        val columns =
+            arrayOf(
+                Document.COLUMN_DOCUMENT_ID,
+                Document.COLUMN_DISPLAY_NAME,
+                Document.COLUMN_MIME_TYPE,
+                Document.COLUMN_SIZE,
+            )
+        val rows = mutableListOf<ProviderDocument>()
+        val cursor = checkNotNull(context.contentResolver.query(uri, columns, null, null, null))
+        cursor.use {
+            val document = cursor.getColumnIndexOrThrow(Document.COLUMN_DOCUMENT_ID)
+            val name = cursor.getColumnIndexOrThrow(Document.COLUMN_DISPLAY_NAME)
+            val mime = cursor.getColumnIndexOrThrow(Document.COLUMN_MIME_TYPE)
+            val size = cursor.getColumnIndex(Document.COLUMN_SIZE)
+            while (rows.size < limit && cursor.moveToNext()) {
+                val type = cursor.getString(mime)?.takeIf { it.isNotBlank() }
+                val bytes = if (size >= 0 && !cursor.isNull(size)) cursor.getLong(size).takeIf { it >= 0 } else null
+                rows +=
+                    ProviderDocument(
+                        id = cursor.getString(document),
+                        name = cursor.getString(name),
+                        directory = type?.let { it == Document.MIME_TYPE_DIR },
+                        size = bytes,
                     )
             }
+            // A cloud provider may expose a nonempty but still incomplete listing.
+            val extras = cursor.extras
+            check(!extras.getBoolean(DocumentsContract.EXTRA_LOADING) && extras.getString(DocumentsContract.EXTRA_ERROR) == null)
         }
-    }
-
-    private fun copyFile(
-        context: Context,
-        source: Uri,
-        destination: File,
-    ) {
-        destination.parentFile?.mkdirs()
-        val input =
-            context.contentResolver.openInputStream(source)
-                ?: error("Selected item cannot be opened")
-        input.use { from ->
-            FileOutputStream(destination).use { to ->
-                from.copyTo(to)
-                to.fd.sync()
-            }
-        }
+        return rows
     }
 
     private fun takeReadPermission(
@@ -231,14 +186,6 @@ internal object ManifestV2SourceStager {
             )
         }
     }
-
-    private fun validComponent(value: String): Boolean =
-        value.isNotBlank() &&
-            value != "." &&
-            value != ".." &&
-            '/' !in value &&
-            '\\' !in value &&
-            '\u0000' !in value
 
     private fun canApprovePartial(issues: List<ManifestV2JobIssue>): Boolean =
         issues.none { issue ->

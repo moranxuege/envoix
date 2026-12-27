@@ -118,6 +118,7 @@ internal class TransferSourcePreparationCoordinator(
         jobId: String,
         uris: List<Uri>,
         directory: Boolean,
+        replacing: PreparedManifestV2Source? = null,
     ) {
         val staged = mutableListOf<Pair<ManifestV2Source, ManifestV2StageResult>>()
         var committed = false
@@ -134,15 +135,28 @@ internal class TransferSourcePreparationCoordinator(
             // can run cleanup. The draft mutex serializes removal and discard.
             withContext(NonCancellable) {
                 val roots = staged.map { (source, result) -> ManifestV2SourceStager.stagedProviderRoot(source, result) }
-                val snapshot = jobGateway.addStagedProviderRoots(store, jobId, roots)
-                committed = true
-                val previous = preparation.preparedSources.map { it.rootItemId }
-                val added = snapshot.appendedSelections(previous, staged.size)
-                val prepared =
-                    staged.mapIndexed { index, (source, result) ->
-                        ManifestV2SourceStager.preparedSource(source, result.root, added[index])
+                val snapshot =
+                    if (replacing == null) {
+                        jobGateway.addStagedProviderRoots(store, jobId, roots)
+                    } else {
+                        jobGateway.reauthorizeStagedProviderSource(store, jobId, replacing.rootItemId, roots.single())
                     }
-                preparation.preparedSources.addAll(prepared)
+                committed = true
+                if (replacing == null) {
+                    val previous = preparation.preparedSources.map { it.rootItemId }
+                    val added = snapshot.appendedSelections(previous, staged.size)
+                    val prepared =
+                        staged.mapIndexed { index, (source, result) ->
+                            ManifestV2SourceStager.preparedSource(source, result.root, added[index])
+                        }
+                    preparation.preparedSources.addAll(prepared)
+                } else {
+                    val (source, result) = staged.single()
+                    val index = preparation.preparedSources.indexOf(replacing)
+                    preparation.preparedSources[index] =
+                        ManifestV2SourceStager.parsePreparedSnapshot(source, result.root, snapshot, replacing.rootItemId)
+                    withContext(Dispatchers.IO) { replacing.localRoot.parentFile?.deleteRecursively() }
+                }
                 preparation.summary.value = snapshot
             }
         } finally {
@@ -165,16 +179,21 @@ internal class TransferSourcePreparationCoordinator(
                 if (!preparation.acceptsPreparationChanges()) return@withLock
                 preparation.preparingCount.value += 1
                 try {
-                    val snapshot =
-                        jobGateway.resolveSourceIssue(
-                            jobStoreDirectory(),
-                            jobId,
-                            source.rootItemId,
-                            ManifestV2SourceDecision.RemoveSelection,
-                        )
-                    preparation.preparedSources.remove(source)
-                    source.localRoot.parentFile?.deleteRecursively()
-                    preparation.summary.value = snapshot
+                    check(source in preparation.preparedSources) { messages.selectionChanged }
+                    withContext(NonCancellable) {
+                        val snapshot =
+                            jobGateway.resolveSourceIssue(
+                                jobStoreDirectory(),
+                                jobId,
+                                source.rootItemId,
+                                ManifestV2SourceDecision.RemoveSelection,
+                            )
+                        preparation.preparedSources.remove(source)
+                        withContext(Dispatchers.IO) { source.localRoot.parentFile?.deleteRecursively() }
+                        preparation.summary.value = snapshot
+                    }
+                } catch (canceled: CancellationException) {
+                    throw canceled
                 } catch (error: Throwable) {
                     preparation.error.value = error.message ?: messages.removeFailed
                 } finally {
@@ -221,34 +240,12 @@ internal class TransferSourcePreparationCoordinator(
                 if (!preparation.acceptsPreparationChanges()) return@withLock
                 preparation.preparingCount.value += 1
                 preparation.error.value = null
-                var staged: ManifestV2StageResult? = null
-                var committed = false
                 try {
-                    val source = withContext(Dispatchers.IO) { ManifestV2SourceStager.sourceFromUri(appContext, uri, true) }
-                    val stagedResult = ManifestV2SourceStager.stage(appContext, jobId, source)
-                    staged = stagedResult
-                    val snapshot =
-                        jobGateway.reauthorizeStagedProviderSource(
-                            jobStoreDirectory(),
-                            jobId,
-                            previous.rootItemId,
-                            ManifestV2SourceStager.stagedProviderRoot(source, stagedResult),
-                        )
-                    committed = true
-                    val replacement =
-                        ManifestV2SourceStager.parsePreparedSnapshot(
-                            source,
-                            stagedResult.root,
-                            snapshot,
-                            previous.rootItemId,
-                        )
-                    val index = preparation.preparedSources.indexOf(previous)
-                    check(index >= 0) { messages.selectionChanged }
-                    preparation.preparedSources[index] = replacement
-                    previous.localRoot.parentFile?.deleteRecursively()
-                    preparation.summary.value = snapshot
+                    check(previous in preparation.preparedSources) { messages.selectionChanged }
+                    attachBatch(preparation, jobStoreDirectory(), jobId, listOf(uri), previous.source.directory, previous)
+                } catch (canceled: CancellationException) {
+                    throw canceled
                 } catch (error: Throwable) {
-                    if (!committed) staged?.root?.parentFile?.deleteRecursively()
                     preparation.error.value = error.message ?: messages.authorizationFailed
                 } finally {
                     preparation.preparingCount.value -= 1
