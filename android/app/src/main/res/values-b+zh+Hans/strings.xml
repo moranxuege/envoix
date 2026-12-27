@@ -80,8 +80,12 @@
     <string name="settings_candidate_allow">允许的候选地址 · 每行一个 CIDR</string>
     <string name="settings_candidate_deny">拒绝的候选地址 · 每行一个 CIDR</string>
     <string name="settings_developer_section">开发者</string>
+    <string name="settings_discover_bluetooth">蓝牙发现（BLE）</string>
+    <string name="settings_discover_bluetooth_description">通过蓝牙扫描、广播和交换附近邀请。关闭后不会更改系统蓝牙设置。</string>
+    <string name="settings_discover_mdns">局域网发现（mDNS）</string>
+    <string name="settings_discover_mdns_description">在局域网查找设备并交换邀请。此选项不限制文件传输或 Wi-Fi Aware。</string>
     <string name="settings_developer_mode">开发者模式</string>
-    <string name="settings_developer_mode_description">显示诊断信息、详细日志及后续的日志上传功能。</string>
+    <string name="settings_developer_mode_description">调整附近发现方式并查看诊断信息。关闭开发者模式会恢复默认的发现方式。</string>
     <string name="settings_verbose_logging">详细日志（-vv）</string>
     <string name="settings_verbose_logging_description">同时记录 iroh 内部信息：路径选择与打洞。日志量较大。</string>
     <string name="settings_trace_iroh">跟踪 iroh 内部状态（-vvv）</string>

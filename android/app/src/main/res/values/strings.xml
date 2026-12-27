@@ -83,8 +83,12 @@
     <string name="settings_candidate_allow">Candidate allow · one CIDR per line</string>
     <string name="settings_candidate_deny">Candidate deny · one CIDR per line</string>
     <string name="settings_developer_section">DEVELOPER</string>
+    <string name="settings_discover_bluetooth">Bluetooth discovery (BLE)</string>
+    <string name="settings_discover_bluetooth_description">Allow Bluetooth scanning, broadcasts and nearby invitations without changing system settings.</string>
+    <string name="settings_discover_mdns">Local network discovery (mDNS)</string>
+    <string name="settings_discover_mdns_description">Find devices and exchange invitations over the LAN. File transfers and Wi-Fi Aware are separate.</string>
     <string name="settings_developer_mode">Developer mode</string>
-    <string name="settings_developer_mode_description">Reveal diagnostics — verbose logging (and, later, log upload).</string>
+    <string name="settings_developer_mode_description">Adjust nearby discovery and view diagnostics. Turning this off restores default discovery.</string>
     <string name="settings_verbose_logging">Verbose logging (-vv)</string>
     <string name="settings_verbose_logging_description">Also capture iroh internals: path selection, hole-punching. High volume.</string>
     <string name="settings_trace_iroh">Trace iroh internals (-vvv)</string>

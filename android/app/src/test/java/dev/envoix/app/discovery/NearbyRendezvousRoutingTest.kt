@@ -1,5 +1,6 @@
 package dev.envoix.app.discovery
 
+import dev.envoix.app.Settings
 import dev.envoix.app.ffi.FfiNearbyInviteEndpoint
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -8,6 +9,21 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class NearbyRendezvousRoutingTest {
+    @Test
+    fun `discovery filters are independent and only active in developer mode`() {
+        val defaults = Settings(broker = "https://broker.example", relay = RELAY_URL, nearbyDisplayName = "Test device")
+        val all = DiscoverySource.entries.toSet()
+        assertEquals(all, defaults.enabledDiscoverySources())
+        val debug = defaults.copy(devMode = true)
+        assertEquals(all, debug.enabledDiscoverySources())
+        assertEquals(all - DiscoverySource.Bluetooth, debug.copy(discoverBluetooth = false).enabledDiscoverySources())
+        assertEquals(all - DiscoverySource.Mdns, debug.copy(discoverMdns = false).enabledDiscoverySources())
+        val isolated = debug.copy(discoverBluetooth = false, discoverMdns = false)
+        assertEquals(setOf(DiscoverySource.WifiAware), isolated.enabledDiscoverySources())
+        assertEquals(all, isolated.copy(devMode = false).enabledDiscoverySources())
+        assertEquals(all, defaults.copy(useRoom = false, useMdns = false).enabledDiscoverySources())
+    }
+
     @Test
     fun `secure local-network inbox is preferred when both carriers are visible`() {
         assertEquals(

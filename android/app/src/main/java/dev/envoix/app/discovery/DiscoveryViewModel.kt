@@ -6,6 +6,7 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import dev.envoix.app.InviteCodec
 import dev.envoix.app.OpLog
+import dev.envoix.app.Settings
 import dev.envoix.app.SettingsStore
 import dev.envoix.app.ui.RoomControlInviteFormat
 import kotlinx.coroutines.Job
@@ -65,26 +66,13 @@ internal class DiscoveryViewModel(
     private var generation = 0
     private var ticker: Job? = null
     private var advertisedNfcReadinessOfferId: String? = null
-    private var currentPresence =
-        PresenceSettings(
-            displayName = identity.displayName,
-            visibility =
-                NearbyVisibility.fromPersisted(
-                    SettingsStore.settings.value.nearbyVisibility,
-                ),
-            expiresAtEpochMs = SettingsStore.settings.value.nearbyVisibilityExpiresAtEpochMs,
-        )
+    private var currentPresence = SettingsStore.settings.value.presenceSettings()
 
     init {
         viewModelScope.launch {
             SettingsStore.settings
-                .map {
-                    PresenceSettings(
-                        displayName = it.nearbyDisplayName,
-                        visibility = NearbyVisibility.fromPersisted(it.nearbyVisibility),
-                        expiresAtEpochMs = it.nearbyVisibilityExpiresAtEpochMs,
-                    )
-                }.distinctUntilChanged()
+                .map { it.presenceSettings() }
+                .distinctUntilChanged()
                 .collect { presence ->
                     val normalizedName =
                         DiscoveryPeerRegistry.sanitizeDisplayName(presence.displayName)
@@ -156,6 +144,7 @@ internal class DiscoveryViewModel(
                 localName = identity.displayName,
                 active = true,
                 peers = emptyList(),
+                statuses = stoppedStatuses().filterKeys { it in currentPresence.sources },
                 mode = requestedMode,
                 incomingRendezvousOffers = offerQueue.snapshot(SystemClock.elapsedRealtime()),
             )
@@ -346,16 +335,19 @@ internal class DiscoveryViewModel(
         }
 
     private fun createProviders(): List<DiscoveryProvider> =
-        listOf(
-            BluetoothDiscoveryProvider(getApplication(), identity, advertisingAllowed()),
-            MdnsDiscoveryProvider(
-                getApplication(),
-                identity,
-                advertisingAllowed(),
-                SettingsStore.settings.value.relay,
-            ),
-            WifiAwareDiscoveryProvider(),
-        )
+        currentPresence.sources.map { source ->
+            when (source) {
+                DiscoverySource.Bluetooth -> BluetoothDiscoveryProvider(getApplication(), identity, advertisingAllowed())
+                DiscoverySource.Mdns ->
+                    MdnsDiscoveryProvider(
+                        getApplication(),
+                        identity,
+                        advertisingAllowed(),
+                        SettingsStore.settings.value.relay,
+                    )
+                DiscoverySource.WifiAware -> WifiAwareDiscoveryProvider()
+            }
+        }
 
     private fun advertisingAllowed(): Boolean =
         nearbyAdvertisingAllowed(
@@ -402,7 +394,23 @@ private data class PresenceSettings(
     val displayName: String,
     val visibility: NearbyVisibility,
     val expiresAtEpochMs: Long,
+    val sources: Set<DiscoverySource>,
 )
+
+private fun Settings.presenceSettings(): PresenceSettings =
+    PresenceSettings(
+        displayName = nearbyDisplayName,
+        visibility = NearbyVisibility.fromPersisted(nearbyVisibility),
+        expiresAtEpochMs = nearbyVisibilityExpiresAtEpochMs,
+        sources = enabledDiscoverySources(),
+    )
+
+internal fun Settings.enabledDiscoverySources(): Set<DiscoverySource> =
+    buildSet {
+        if (!devMode || discoverBluetooth) add(DiscoverySource.Bluetooth)
+        if (!devMode || discoverMdns) add(DiscoverySource.Mdns)
+        add(DiscoverySource.WifiAware)
+    }
 
 internal fun preferredRendezvousSource(
     selection: NearbyPairingSelection,

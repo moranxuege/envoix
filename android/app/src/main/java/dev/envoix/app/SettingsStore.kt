@@ -50,6 +50,9 @@ data class Settings(
     val traceIroh: Boolean = false,
     /** Base URL of the rdz log-collection endpoint. Empty = uploads off. */
     val logServer: String = Endpoints.LOG_SERVER,
+    // Nearby discovery only. Transfer rendezvous settings remain independent.
+    val discoverBluetooth: Boolean = true,
+    val discoverMdns: Boolean = true,
 )
 
 /** App settings, persisted in SharedPreferences and observable as a StateFlow. */
@@ -92,6 +95,8 @@ object SettingsStore {
                 useRoom = prefs.getBoolean("useRoom", true),
                 useMdns = prefs.getBoolean("useMdns", true),
                 devMode = prefs.getBoolean("devMode", false),
+                discoverBluetooth = prefs.getBoolean("discoverBluetooth", true),
+                discoverMdns = prefs.getBoolean("discoverMdns", true),
                 verboseLog = prefs.getBoolean("verboseLog", false),
                 traceIroh = prefs.getBoolean("traceIroh", false),
                 logServer = prefs.getString("logServer", Endpoints.LOG_SERVER)!!,
@@ -144,6 +149,8 @@ object SettingsStore {
             .putBoolean("useRoom", s.useRoom)
             .putBoolean("useMdns", s.useMdns)
             .putBoolean("devMode", s.devMode)
+            .putBoolean("discoverBluetooth", s.discoverBluetooth)
+            .putBoolean("discoverMdns", s.discoverMdns)
             .putBoolean("verboseLog", s.verboseLog)
             .putBoolean("traceIroh", s.traceIroh)
             .putString("logServer", s.logServer)

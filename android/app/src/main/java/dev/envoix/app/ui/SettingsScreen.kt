@@ -237,6 +237,18 @@ internal fun SettingsScreen(
                 if (settings.devMode) {
                     Spacer(Modifier.height(16.dp))
                     ToggleRow(
+                        title = appString(R.string.settings_discover_bluetooth),
+                        subtitle = appString(R.string.settings_discover_bluetooth_description),
+                        checked = settings.discoverBluetooth,
+                    ) { onUpdateSettings { s -> s.copy(discoverBluetooth = it) } }
+                    Spacer(Modifier.height(12.dp))
+                    ToggleRow(
+                        title = appString(R.string.settings_discover_mdns),
+                        subtitle = appString(R.string.settings_discover_mdns_description),
+                        checked = settings.discoverMdns,
+                    ) { onUpdateSettings { s -> s.copy(discoverMdns = it) } }
+                    Spacer(Modifier.height(16.dp))
+                    ToggleRow(
                         title = appString(R.string.settings_verbose_logging),
                         subtitle = appString(R.string.settings_verbose_logging_description),
                         checked = settings.verboseLog,
