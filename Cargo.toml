@@ -95,3 +95,6 @@ zstd = "0.13"
 # actual GSO sends with EIO. The patched crate keeps ordinary Android UDP socket
 # behavior but schedules one datagram per send.
 noq-udp = { path = "vendor/noq-udp" }
+# The GUI is Windows-only. Retain the native AccessKit adapter while
+# leaving its unused Unix D-Bus backend opt-in (RUSTSEC-2026-0724).
+accesskit_winit = { path = "vendor/accesskit_winit" }
