@@ -728,7 +728,7 @@ where
 }
 
 fn sealed_manifest(job: &CanonicalTransferJob) -> Result<&ManifestV2, CoreError> {
-    job.manifest()
+    job.sendable_manifest()
         .ok_or_else(|| CoreError::InvalidInput("transfer job must be sealed before dialing".into()))
 }
 

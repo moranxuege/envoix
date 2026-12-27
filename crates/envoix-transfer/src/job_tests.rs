@@ -352,3 +352,125 @@ async fn snapshot_hashes_across_buffers_without_changing_a_sealed_offer() {
         assert_eq!(source.hash().await.unwrap(), digest);
     }
 }
+
+#[tokio::test]
+async fn sealed_sources_preserve_selection_order_after_repreparation_and_reload() {
+    let dir = tempdir().unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    for name in ["first", "second", "third"] {
+        let path = dir.path().join(name);
+        fs::create_dir(&path).await.unwrap();
+        fs::write(path.join("same.txt"), name).await.unwrap();
+        job.add_local_path(path).await.unwrap();
+    }
+    let first = job.selections[0].root_item_id;
+    job.prepare_all().await.unwrap();
+    job.prepare_selection(first).await.unwrap();
+    assert_ne!(job.inventory[0].root_item_id, first);
+    let manifest = job.seal_for_send().unwrap().clone();
+    let bytes = serde_json::to_vec(&job).unwrap();
+    let restored: CanonicalTransferJob = serde_json::from_slice(&bytes).unwrap();
+    for current in [&job, &restored] {
+        current.validate_durable().unwrap();
+        for root in &manifest.roots {
+            let source = current
+                .source_for_sealed_entry(root.root_entry_id + 1)
+                .unwrap();
+            assert_eq!(
+                fs::read_to_string(source.path).await.unwrap(),
+                root.requested_name
+            );
+            assert!(matches!(
+                current.source_for_sealed_entry(root.root_entry_id),
+                Err(TransferJobError::NotRegularFile)
+            ));
+        }
+        assert!(matches!(
+            current.source_for_sealed_entry(u32::MAX),
+            Err(TransferJobError::UnknownItem(_))
+        ));
+        assert_eq!(serde_json::to_vec(current).unwrap(), bytes);
+    }
+}
+
+#[tokio::test]
+async fn sealed_sources_reject_inventory_permutations_that_disagree_with_the_offer() {
+    let dir = tempdir().unwrap();
+    fs::write(dir.path().join("a"), b"1").await.unwrap();
+    fs::write(dir.path().join("b"), b"2").await.unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    job.add_local_path(dir.path().to_owned()).await.unwrap();
+    job.prepare_all().await.unwrap();
+    job.seal_for_send().unwrap();
+    job.inventory.swap(1, 2);
+    let restored: CanonicalTransferJob =
+        serde_json::from_slice(&serde_json::to_vec(&job).unwrap()).unwrap();
+    assert!(matches!(
+        restored.validate_durable(),
+        Err(TransferJobError::InvalidRecord(_))
+    ));
+}
+
+#[tokio::test]
+async fn sealed_sources_can_be_canceled_and_persisted_without_mutating_the_offer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("item");
+    fs::write(&path, b"contents").await.unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    job.add_local_path(path).await.unwrap();
+    job.prepare_all().await.unwrap();
+    job.seal_for_send().unwrap();
+    let original = job.sealed_offer_bytes().unwrap().to_vec();
+    job.cancel().unwrap();
+    job.cancel().unwrap();
+    let store = TransferJobStore::new(dir.path().join("jobs"));
+    store.save(&job).await.unwrap();
+    let restored = store.load(job.job_id()).await.unwrap().unwrap();
+    assert_eq!(restored.lifecycle(), JobLifecycle::Canceled);
+    assert_eq!(restored.sealed_offer_bytes(), Some(original.as_slice()));
+    assert!(restored.manifest().is_some());
+    assert!(restored.sendable_manifest().is_none());
+    assert!(matches!(
+        restored.source_for_sealed_entry(0),
+        Err(TransferJobError::PreparationIncomplete)
+    ));
+}
+
+#[tokio::test]
+async fn sealed_sources_restore_1024_files_across_roots_with_repeated_names() {
+    const ROOTS: usize = 128;
+    const CHILDREN: usize = 8;
+    let dir = tempdir().unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    for root in 0..ROOTS {
+        let path = dir.path().join(format!("root-{root}"));
+        std::fs::create_dir(&path).unwrap();
+        for child in 0..CHILDREN {
+            std::fs::write(path.join(format!("item-{child}.txt")), [child as u8]).unwrap();
+        }
+        job.add_local_path(path).await.unwrap();
+    }
+    job.prepare_all().await.unwrap();
+    job.seal_for_send().unwrap();
+    let encoded = serde_json::to_vec(&job).unwrap();
+    let restored: CanonicalTransferJob = serde_json::from_slice(&encoded).unwrap();
+    let sealed = restored.sealed.as_ref().unwrap();
+    assert!(sealed.source_positions.get().is_none());
+    restored.validate_durable().unwrap();
+    let positions = sealed.source_positions.get().unwrap();
+    assert_eq!(positions.len(), ROOTS * (CHILDREN + 1));
+    let mut files = 0;
+    for entry in &sealed.manifest.entries {
+        if entry.kind == ManifestEntryKindV2::RegularFile {
+            let file = restored.source_for_sealed_entry(entry.entry_id).unwrap();
+            assert_eq!(file.path.file_name().unwrap(), entry.component.as_str());
+            assert_eq!(
+                file.path.parent().unwrap().file_name().unwrap(),
+                format!("root-{}", entry.root_id).as_str()
+            );
+            files += 1;
+        }
+    }
+    assert_eq!(files, ROOTS * CHILDREN);
+    assert_eq!(serde_json::to_vec(&restored).unwrap(), encoded);
+}

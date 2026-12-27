@@ -799,7 +799,9 @@ impl ManifestV2DataPlane {
         delivery_record: &SenderDeliveryRecordV2,
         connection: &mut C,
     ) -> Result<(ResumeStatusV2, Vec<RepairBitmapV2>), ManifestV2DataError> {
-        let manifest = job.manifest().ok_or(ManifestV2DataError::JobNotSealed)?;
+        let manifest = job
+            .sendable_manifest()
+            .ok_or(ManifestV2DataError::JobNotSealed)?;
         let offer = build_manifest_offer_v2(manifest.clone()).map_err(|error| {
             ManifestV2DataError::Codec(ManifestV2FrameCodecError::Offer(error.to_string()))
         })?;
@@ -883,7 +885,9 @@ impl ManifestV2DataPlane {
     where
         C: ManifestV2FrameConnection,
     {
-        let manifest = job.manifest().ok_or(ManifestV2DataError::JobNotSealed)?;
+        let manifest = job
+            .sendable_manifest()
+            .ok_or(ManifestV2DataError::JobNotSealed)?;
         let offer = build_manifest_offer_v2(manifest.clone()).map_err(|error| {
             ManifestV2DataError::Codec(ManifestV2FrameCodecError::Offer(error.to_string()))
         })?;

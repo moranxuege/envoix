@@ -607,6 +607,12 @@ get_item(job_id, item_id)
 inventory_summary(job_id)
 ```
 
+Sealing groups inventory positions in the selected root order. Reload rebuilds
+the in-memory index and checks the mapping against the sealed manifest before
+resuming. Indexes are not serialized. Canceling a sealed job updates its
+lifecycle while retaining the selection revision committed in its offer.
+Canceled records can be inspected but cannot initiate a send or reconnect.
+
 Multiple folders, mixed files/folders, repeated Add Folder, Photos and Share
 items all become roots of one job. Overlap normalization uses source identity;
 content hashes never collapse logically distinct paths.

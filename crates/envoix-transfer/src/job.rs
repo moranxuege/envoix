@@ -1,8 +1,9 @@
 //! Canonical local transfer preparation and immutable Manifest v2 Seal.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use envoix_protocol::manifest_v2::{
@@ -317,6 +318,10 @@ struct SealedTransferJob {
     manifest: ManifestV2,
     structural_digest: ContentDigestV2,
     offer_bytes: Vec<u8>,
+    // The wire order follows selections, which may differ from enumeration
+    // order after reauthorization. Rebuild this derived index once on reload.
+    #[serde(skip)]
+    source_positions: OnceLock<Vec<usize>>,
 }
 
 impl SealedTransferJob {
@@ -341,6 +346,7 @@ impl SealedTransferJob {
             manifest: offer.manifest,
             structural_digest: offer.structural_digest,
             offer_bytes,
+            source_positions: OnceLock::new(),
         })
     }
 }
@@ -449,6 +455,13 @@ impl CanonicalTransferJob {
 
     pub fn manifest(&self) -> Option<&ManifestV2> {
         self.sealed.as_ref().map(|sealed| &sealed.manifest)
+    }
+
+    /// A canceled job retains its immutable offer for history, but cannot
+    /// authorize a new dial, payload transfer or reconnect.
+    pub fn sendable_manifest(&self) -> Option<&ManifestV2> {
+        self.manifest()
+            .filter(|_| self.lifecycle == JobLifecycle::Sealed)
     }
 
     pub fn structural_digest(&self) -> Option<ContentDigestV2> {
@@ -1056,6 +1069,28 @@ impl CanonicalTransferJob {
         Ok(())
     }
 
+    fn inventory_by_selection(&self) -> impl Iterator<Item = (&SourceSelection, Vec<usize>)> {
+        let mut groups = HashMap::with_capacity(self.selections.len());
+        for (index, item) in self.inventory.iter().enumerate() {
+            groups
+                .entry(item.root_item_id)
+                .or_insert_with(Vec::new)
+                .push(index);
+        }
+        self.selections.iter().map(move |selection| {
+            let positions = groups.remove(&selection.root_item_id).unwrap_or_default();
+            (selection, positions)
+        })
+    }
+
+    fn source_positions<'a>(&self, sealed: &'a SealedTransferJob) -> &'a [usize] {
+        sealed.source_positions.get_or_init(|| {
+            self.inventory_by_selection()
+                .flat_map(|(_, positions)| positions)
+                .collect()
+        })
+    }
+
     pub fn source_for_sealed_entry(
         &self,
         entry_id: u32,
@@ -1063,15 +1098,14 @@ impl CanonicalTransferJob {
         if self.lifecycle != JobLifecycle::Sealed {
             return Err(TransferJobError::PreparationIncomplete);
         }
+        let sealed = self
+            .sealed
+            .as_ref()
+            .ok_or(TransferJobError::PreparationIncomplete)?;
         let entry = self
-            .selections
-            .iter()
-            .flat_map(|selection| {
-                self.inventory
-                    .iter()
-                    .filter(move |entry| entry.root_item_id == selection.root_item_id)
-            })
-            .nth(entry_id as usize)
+            .source_positions(sealed)
+            .get(entry_id as usize)
+            .and_then(|&index| self.inventory.get(index))
             .ok_or(TransferJobError::UnknownItem(SourceItemId(entry_id as u64)))?;
         if entry.kind != ManifestEntryKindV2::RegularFile {
             return Err(TransferJobError::NotRegularFile);
@@ -1105,12 +1139,9 @@ impl CanonicalTransferJob {
         let mut roots = Vec::with_capacity(self.selections.len());
         let mut entries = Vec::with_capacity(self.inventory.len());
         let mut item_to_entry = BTreeMap::new();
-        for (root_index, selection) in self.selections.iter().enumerate() {
+        let mut positions = Vec::with_capacity(self.inventory.len());
+        for (root_index, (selection, root_entries)) in self.inventory_by_selection().enumerate() {
             let root_id = root_index as u32;
-            let root_entries = self
-                .inventory
-                .iter()
-                .filter(|entry| entry.root_item_id == selection.root_item_id);
             let root_entry_id = entries.len() as u32;
             roots.push(ManifestRootV2 {
                 root_id,
@@ -1118,7 +1149,9 @@ impl CanonicalTransferJob {
                 requested_name: selection.requested_name.clone(),
                 completeness: selection.completeness,
             });
-            for inventory_entry in root_entries {
+            for position in root_entries {
+                positions.push(position);
+                let inventory_entry = &self.inventory[position];
                 let entry_id = entries.len() as u32;
                 let parent_entry_id = inventory_entry
                     .parent_item_id
@@ -1159,10 +1192,10 @@ impl CanonicalTransferJob {
                 total_plaintext_bytes: summary.total_plaintext_bytes,
             },
         };
-        self.sealed = Some(
-            SealedTransferJob::encode(manifest)
-                .map_err(|error| TransferJobError::Protocol(error.to_string()))?,
-        );
+        let mut sealed = SealedTransferJob::encode(manifest)
+            .map_err(|error| TransferJobError::Protocol(error.to_string()))?;
+        sealed.source_positions = OnceLock::from(positions);
+        self.sealed = Some(sealed);
         self.lifecycle = JobLifecycle::Sealed;
         self.updated_unix_ms = unix_time_ms().max(self.updated_unix_ms);
         self.sealed
@@ -1175,8 +1208,14 @@ impl CanonicalTransferJob {
         if self.lifecycle == JobLifecycle::Canceled {
             return Ok(());
         }
+        // Cancellation changes lifecycle, not an already sealed selection.
+        if self.sealed.is_none() {
+            self.bump_revision()?;
+        } else {
+            self.updated_unix_ms = unix_time_ms().max(self.updated_unix_ms);
+        }
         self.lifecycle = JobLifecycle::Canceled;
-        self.bump_revision()
+        Ok(())
     }
 
     pub fn validate_durable(&self) -> Result<(), TransferJobError> {
@@ -1195,12 +1234,13 @@ impl CanonicalTransferJob {
                 "identity, revision, generation, or bounds are invalid".into(),
             ));
         }
-        let unique_items = self
+        let item_positions = self
             .inventory
             .iter()
-            .map(|entry| entry.item_id)
-            .collect::<HashSet<_>>();
-        if unique_items.len() != self.inventory.len() {
+            .enumerate()
+            .map(|(index, entry)| (entry.item_id, index))
+            .collect::<HashMap<_, _>>();
+        if item_positions.len() != self.inventory.len() {
             return Err(TransferJobError::InvalidRecord(
                 "inventory item IDs are not unique".into(),
             ));
@@ -1235,7 +1275,8 @@ impl CanonicalTransferJob {
             }
             let root_entry = selection
                 .root_inventory_item_id
-                .and_then(|item_id| self.inventory.iter().find(|entry| entry.item_id == item_id));
+                .and_then(|item_id| item_positions.get(&item_id))
+                .map(|&index| &self.inventory[index]);
             if root_entry.is_some_and(|entry| {
                 entry.root_item_id != selection.root_item_id
                     || entry.parent_item_id.is_some()
@@ -1247,8 +1288,7 @@ impl CanonicalTransferJob {
                 ));
             }
         }
-        let mut seen = HashSet::new();
-        for entry in &self.inventory {
+        for (index, entry) in self.inventory.iter().enumerate() {
             if !root_ids.contains(&entry.root_item_id)
                 || validate_component(&entry.name).is_err()
                 || entry.relative_components.len() > MAX_MANIFEST_V2_PATH_DEPTH
@@ -1269,16 +1309,13 @@ impl CanonicalTransferJob {
                 ));
             }
             if let Some(parent_item_id) = entry.parent_item_id {
-                let Some(parent) = self
-                    .inventory
-                    .iter()
-                    .find(|candidate| candidate.item_id == parent_item_id)
-                else {
+                let Some(&parent_index) = item_positions.get(&parent_item_id) else {
                     return Err(TransferJobError::InvalidRecord(
                         "inventory parent is missing".into(),
                     ));
                 };
-                if !seen.contains(&parent_item_id)
+                let parent = &self.inventory[parent_index];
+                if parent_index >= index
                     || parent.root_item_id != entry.root_item_id
                     || parent.kind != ManifestEntryKindV2::Directory
                 {
@@ -1287,13 +1324,12 @@ impl CanonicalTransferJob {
                     ));
                 }
             }
-            seen.insert(entry.item_id);
         }
         if self.source_bindings.len() != self.inventory.len()
             || self
                 .source_bindings
                 .keys()
-                .any(|item_id| !unique_items.contains(item_id))
+                .any(|item_id| !item_positions.contains_key(item_id))
         {
             return Err(TransferJobError::InvalidRecord(
                 "source bindings do not match inventory".into(),
@@ -1360,6 +1396,54 @@ impl CanonicalTransferJob {
             {
                 return Err(TransferJobError::InvalidRecord(
                     "sealed Manifest bytes or digest changed".into(),
+                ));
+            }
+            self.validate_sealed_inventory(sealed)?;
+        }
+        Ok(())
+    }
+
+    fn validate_sealed_inventory(
+        &self,
+        sealed: &SealedTransferJob,
+    ) -> Result<(), TransferJobError> {
+        let manifest = &sealed.manifest;
+        let positions = self.source_positions(sealed);
+        if manifest.roots.len() != self.selections.len()
+            || manifest.entries.len() != self.inventory.len()
+            || positions.len() != self.inventory.len()
+        {
+            return Err(TransferJobError::InvalidRecord(
+                "sealed inventory count changed".into(),
+            ));
+        }
+        for (selection, root) in self.selections.iter().zip(&manifest.roots) {
+            let item = &self.inventory[positions[root.root_entry_id as usize]];
+            if selection.root_inventory_item_id != Some(item.item_id)
+                || selection.requested_name != root.requested_name
+                || selection.completeness != root.completeness
+            {
+                return Err(TransferJobError::InvalidRecord(
+                    "sealed source root changed".into(),
+                ));
+            }
+        }
+        // Manifest validation already checked dense IDs and parent ordering.
+        for (entry, &position) in manifest.entries.iter().zip(positions) {
+            let source = &self.inventory[position];
+            let selection = &self.selections[entry.root_id as usize];
+            let parent = entry
+                .parent_entry_id
+                .map(|id| self.inventory[positions[id as usize]].item_id);
+            if source.root_item_id != selection.root_item_id
+                || source.parent_item_id != parent
+                || source.name != entry.component
+                || source.kind != entry.kind
+                || source.plaintext_size != entry.plaintext_size
+                || matches!(entry.content_digest, EntryContentDigestV2::Known(digest) if source.digest != Some(digest))
+            {
+                return Err(TransferJobError::InvalidRecord(
+                    "sealed source does not match its manifest entry".into(),
                 ));
             }
         }

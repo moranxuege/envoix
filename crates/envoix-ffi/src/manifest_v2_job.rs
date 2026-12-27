@@ -166,7 +166,7 @@ pub struct FfiTransferJobV2 {
 impl FfiTransferJobV2 {
     pub(crate) async fn clone_sealed_job(&self) -> Result<CanonicalTransferJob, EnvoixError> {
         let job = self.job.lock().await;
-        if job.manifest().is_none() {
+        if job.sendable_manifest().is_none() {
             return Err(EnvoixError::Operation {
                 reason: "transfer job must be sealed by an explicit Send action".into(),
             });
@@ -752,6 +752,41 @@ mod tests {
             assert_eq!(repaired.selections[0].root_item_id, root_item_id);
             assert!(repaired.selections[0].issues.is_empty());
         });
+    }
+
+    #[test]
+    fn cancel_after_seal_survives_native_job_restoration() {
+        let temporary = tempfile::tempdir().unwrap();
+        let source = temporary.path().join("payload.txt");
+        std::fs::write(&source, b"payload").unwrap();
+        let store = temporary.path().join("jobs").to_string_lossy().into_owned();
+        crate::ffi_runtime().block_on(async {
+            let job = create_transfer_job_v2(store.clone(), FfiCompressionPolicyV2::Smart)
+                .await
+                .unwrap();
+            job.add_local_paths(vec![source.to_string_lossy().into_owned()])
+                .await
+                .unwrap();
+            let seal = job.seal_for_send().await.unwrap();
+            let canceled = job.cancel_job().await.unwrap();
+            assert_eq!(canceled.state, FfiTransferJobStateV2::Canceled);
+            assert_eq!(canceled.selection_revision, seal.selection_revision);
+            drop(job);
+            let restored = restore_transfer_job_v2(store.clone(), seal.job_id)
+                .await
+                .unwrap();
+            assert_eq!(restored.snapshot().await, canceled);
+            assert_eq!(restored.cancel_job().await.unwrap(), canceled);
+            assert!(restored.seal_for_send().await.is_err());
+            assert!(restored.clone_sealed_job().await.is_err());
+            assert!(
+                list_preparing_transfer_jobs_v2(store)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+        });
+        assert_eq!(std::fs::read(&source).unwrap(), b"payload");
     }
 
     #[test]
