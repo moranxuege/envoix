@@ -761,15 +761,14 @@ impl LocalDestinationProviderV2 {
         &self.plan
     }
 
-    /// Reconciles durable block boundaries with receiver-owned staging before
-    /// advertising ResumeStatus. A missing/inconsistent incomplete payload is
-    /// reset to block zero; an already-finalized root is left for save-intent
-    /// adoption and is never downloaded again.
+    /// Reconcile only receiver-owned staging before reporting a resume boundary.
+    /// Saved roots remain under the save-intent adoption protocol.
     pub async fn reconcile_resume(
         &mut self,
         ledger: &mut crate::ReceiverDataPlaneLedgerV2,
         store: &crate::ReceiverDataPlaneStoreV2,
     ) -> Result<(), ManifestV2DataError> {
+        ledger.validate(&self.manifest)?;
         for (entry_id, digest) in ledger.pending_reuse_entries() {
             let entry = &self.manifest.entries[entry_id as usize];
             let reuse = self
@@ -778,18 +777,10 @@ impl LocalDestinationProviderV2 {
                 .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
             self.reuse_objects.insert(entry_id, reuse);
         }
-        for (entry_id, next_plaintext_block, plaintext_bytes, payload_complete) in
-            ledger.pending_payload_boundaries()
-        {
+        let mut changed = false;
+        for pending in ledger.pending_payloads() {
+            let entry_id = pending.entry_id;
             let entry = &self.manifest.entries[entry_id as usize];
-            if next_plaintext_block == 0 && !payload_complete {
-                // The first write may have reached disk before its checkpoint.
-                // No payload bytes have been committed for this entry yet.
-                if entry.kind == ManifestEntryKindV2::RegularFile {
-                    self.retire_staged_file(entry_id).await?;
-                }
-                continue;
-            }
             let root_state = &self.save_ledger.roots[entry.root_id as usize];
             if matches!(
                 root_state,
@@ -805,24 +796,119 @@ impl LocalDestinationProviderV2 {
             }
             let path = &self.entry_paths[entry_id as usize];
             if entry.kind == ManifestEntryKindV2::Directory {
-                // A completed directory has no byte boundary. Restore it before its children.
                 fs::create_dir_all(path).await?;
                 continue;
             }
-            let boundary_is_owned = match fs::metadata(path).await {
-                Ok(metadata) => metadata.is_file() && metadata.len() == plaintext_bytes,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            };
-            if boundary_is_owned {
+            let Some(mut file) = self.open_staged(path, false).await? else {
+                if pending.bytes > 0 || pending.complete_digest.is_some() {
+                    ledger.rewind_payload(entry_id, 0)?;
+                    changed = true;
+                }
                 continue;
+            };
+            let len = file.metadata().await?.len();
+            let block = pending.block_bytes;
+            // sync_data may have completed before its journal append. Never
+            // advertise uncommitted bytes or discard an earlier complete block.
+            let mut keep = if len < pending.bytes {
+                len / block * block
+            } else {
+                pending.bytes
+            };
+            if len > keep {
+                file.set_len(keep).await?;
+                file.sync_all().await?;
             }
-            self.retire_staged_file(entry_id).await?;
-            ledger
-                .reset_payload_checkpoint(&self.manifest, entry_id, store)
-                .await?;
+            if let Some(expected) = pending.complete_digest
+                && keep == pending.bytes
+                && hash_open_file(&mut file).await? != expected
+            {
+                keep = 0;
+                file.set_len(0).await?;
+                file.sync_all().await?;
+            }
+            if keep != pending.bytes {
+                ledger.rewind_payload(entry_id, keep / block)?;
+                changed = true;
+            }
+        }
+        if changed {
+            store.save(ledger).await?;
         }
         Ok(())
+    }
+
+    async fn open_staged(
+        &self,
+        path: &Path,
+        create: bool,
+    ) -> Result<Option<fs::File>, ManifestV2DataError> {
+        let parent = path
+            .parent()
+            .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
+        if create {
+            fs::create_dir_all(parent).await?;
+        }
+        match fs::canonicalize(parent).await {
+            Ok(canonical) if canonical.starts_with(&self.plan.staging_directory) => {}
+            Ok(_) => return Err(DestinationPlanErrorV2::InvalidEntryState.into()),
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        }
+        let mut options = fs::OpenOptions::new();
+        options
+            .read(true)
+            .write(true)
+            .create(create)
+            .truncate(false);
+        #[cfg(unix)]
+        options.mode(0o600).custom_flags(
+            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
+        );
+        #[cfg(windows)]
+        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = match options.open(path).await {
+            Ok(file) => file,
+            Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(None);
+            }
+            Err(error) => return Err(error.into()),
+        };
+        let metadata = file.metadata().await?;
+        if !metadata.is_file() {
+            return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if metadata.nlink() != 1 {
+                return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+            }
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::io::AsRawHandle;
+            use windows_sys::Win32::Storage::FileSystem::{
+                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
+                GetFileInformationByHandle,
+            };
+            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+            // SAFETY: stable std does not expose link count on Windows. The
+            // file owns this handle and the API initializes info on success.
+            let info = unsafe {
+                if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+                    return Err(std::io::Error::last_os_error().into());
+                }
+                info.assume_init()
+            };
+            if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+            {
+                return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+            }
+        }
+        Ok(Some(file))
     }
 
     async fn retire_staged_file(&mut self, entry_id: u32) -> Result<(), ManifestV2DataError> {
@@ -1052,20 +1138,14 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
         let path = self.entry_paths[entry.entry_id as usize].clone();
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).await?;
-        }
         let expected_bytes = next_plaintext_block
             .checked_mul(start.plaintext_block_bytes as u64)
             .ok_or(ManifestV2DataError::ArithmeticOverflow)?
             .min(entry.plaintext_size);
-        let mut file = fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&path)
-            .await?;
+        let mut file = self
+            .open_staged(&path, true)
+            .await?
+            .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
         let metadata = file.metadata().await?;
         if metadata.len() != expected_bytes {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
@@ -1146,10 +1226,12 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
         payload.file.sync_all().await?;
         if payload.bytes != entry.plaintext_size
+            || payload.file.metadata().await?.len() != entry.plaintext_size
             || ContentDigestV2(*payload.hasher.clone().finalize().as_bytes()) != final_digest
         {
             return Err(ManifestV2DataError::FinalMismatch);
         }
+        self.payloads.remove(&entry.entry_id);
         Ok(())
     }
 

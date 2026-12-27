@@ -472,6 +472,11 @@ confirmed boundary and seeks to the first uncached block. Missing or invalid
 records require local rehashing, never retransmission of confirmed blocks.
 The final block always participates in the root operation, even for exact
 multiples. The receiver rehashes its own staging file independently.
+It trims unjournaled writes, rolls back a torn block to the last full
+boundary, and rechecks completed files still in staging before resuming.
+Repair preserves the original entry encoding and any committed digest.
+A missing or damaged payload cannot turn an authenticated resume into
+a fresh offer. Finalized roots follow the existing save-intent rules.
 
 Desktop outbox snapshots compute digests during the copy. These normally enter
 the offer as known digests so the receiver can select reuse before payload.

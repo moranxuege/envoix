@@ -10,8 +10,9 @@ use async_trait::async_trait;
 use envoix_error::CoreError;
 use envoix_protocol::manifest_v2::{
     CompressionPolicyV2, ContentDigestV2, DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
-    EntryContentDigestV2, MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES, ManifestEntryKindV2,
-    ManifestEntryV2, ManifestOfferV2, ManifestV2, build_manifest_offer_v2,
+    EntryContentDigestV2, MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES,
+    MAX_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES, ManifestEntryKindV2, ManifestEntryV2, ManifestOfferV2,
+    ManifestV2, build_manifest_offer_v2,
 };
 use envoix_protocol::manifest_v2_frames::{
     EntryArbiterV2, EntryBlockV2, EntryCompleteV2, EntryCompletionChoiceV2,
@@ -157,6 +158,17 @@ struct ReceiverEntryCheckpointV2 {
     payload_retired: bool,
 }
 
+impl ReceiverEntryCheckpointV2 {
+    fn block_bytes(&self) -> u64 {
+        u64::from(
+            self.start
+                .map_or(DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES, |start| {
+                    start.plaintext_block_bytes
+                }),
+        )
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct ReceiverDataPlaneLedgerV2 {
@@ -244,6 +256,7 @@ impl ReceiverDataPlaneLedgerV2 {
                 entry.start.is_some()
                     || entry.completion.is_some()
                     || entry.result.is_some()
+                    || entry.payload_retired
                     || entry.next_plaintext_block > 0
                     || entry.plaintext_bytes > 0
             })
@@ -281,6 +294,30 @@ impl ReceiverDataPlaneLedgerV2 {
             {
                 return Err(ManifestV2DataError::InvalidLedger(
                     "entry checkpoint identity changed".into(),
+                ));
+            }
+            let entry = &manifest.entries[index];
+            let block_bytes = checkpoint.block_bytes();
+            if block_bytes == 0
+                || block_bytes > u64::from(MAX_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES)
+                || matches!(entry.content_digest, EntryContentDigestV2::Known(expected) if checkpoint.content_digest != Some(expected))
+                || checkpoint.next_plaintext_block > entry.plaintext_size.div_ceil(block_bytes)
+                || checkpoint.plaintext_bytes
+                    != checkpoint
+                        .next_plaintext_block
+                        .saturating_mul(block_bytes)
+                        .min(entry.plaintext_size)
+                || checkpoint.completion.is_some_and(|completion| {
+                    completion.final_size != entry.plaintext_size
+                        || (entry.kind == ManifestEntryKindV2::RegularFile
+                            && Some(completion.final_digest) != checkpoint.content_digest)
+                })
+                || (checkpoint.arbiter == EntryArbiterV2::PayloadCompleteChosen
+                    && (checkpoint.completion.is_none()
+                        || checkpoint.plaintext_bytes != entry.plaintext_size))
+            {
+                return Err(ManifestV2DataError::InvalidLedger(
+                    "inconsistent payload boundary".into(),
                 ));
             }
         }
@@ -342,7 +379,7 @@ impl ReceiverDataPlaneLedgerV2 {
         })
     }
 
-    pub(crate) fn pending_payload_boundaries(&self) -> Vec<(u32, u64, u64, bool)> {
+    pub(crate) fn pending_payloads(&self) -> Vec<PendingPayload> {
         self.entries
             .iter()
             .filter(|entry| {
@@ -354,13 +391,11 @@ impl ReceiverDataPlaneLedgerV2 {
                     && self.accept.entry_plans[entry.entry_id as usize].disposition
                         == EntryDispositionV2::ReceivePayload
             })
-            .map(|entry| {
-                (
-                    entry.entry_id,
-                    entry.next_plaintext_block,
-                    entry.plaintext_bytes,
-                    entry.completion.is_some(),
-                )
+            .map(|entry| PendingPayload {
+                entry_id: entry.entry_id,
+                block_bytes: entry.block_bytes(),
+                bytes: entry.plaintext_bytes,
+                complete_digest: entry.completion.map(|completion| completion.final_digest),
             })
             .collect()
     }
@@ -373,47 +408,46 @@ impl ReceiverDataPlaneLedgerV2 {
             .collect()
     }
 
-    pub(crate) async fn reset_payload_checkpoint(
+    /// Reopen only receiver-owned payload. Keep the original start and any
+    /// committed late digest so repair cannot renegotiate the file contents.
+    pub(crate) fn rewind_payload(
         &mut self,
-        manifest: &ManifestV2,
         entry_id: u32,
-        store: &ReceiverDataPlaneStoreV2,
+        next_block: u64,
     ) -> Result<(), ManifestV2DataError> {
-        let entry = manifest
-            .entries
-            .get(entry_id as usize)
-            .filter(|entry| entry.entry_id == entry_id)
-            .ok_or(ManifestV2DataError::EntryOrder)?;
-        let disposition = self
-            .accept
-            .entry_plans
-            .get(entry_id as usize)
-            .filter(|plan| plan.entry_id == entry_id)
-            .ok_or(ManifestV2DataError::EntryOrder)?
-            .disposition;
+        let index = entry_id as usize;
         let checkpoint = self
             .entries
-            .get_mut(entry_id as usize)
+            .get_mut(index)
             .filter(|checkpoint| checkpoint.entry_id == entry_id)
             .ok_or(ManifestV2DataError::EntryOrder)?;
-        if checkpoint.result.is_some() || disposition != EntryDispositionV2::ReceivePayload {
+        if checkpoint.result.is_some()
+            || checkpoint.arbiter == EntryArbiterV2::ReuseChosen
+            || self.accept.entry_plans[index].disposition != EntryDispositionV2::ReceivePayload
+            || next_block > checkpoint.next_plaintext_block
+        {
             return Err(ManifestV2DataError::InvalidLedger(
-                "cannot reset a terminal or reuse payload checkpoint".into(),
+                "invalid payload rewind".into(),
             ));
         }
-        checkpoint.start = None;
+        checkpoint.plaintext_bytes = next_block
+            .checked_mul(checkpoint.block_bytes())
+            .filter(|&bytes| bytes <= checkpoint.plaintext_bytes)
+            .ok_or(ManifestV2DataError::BlockOrder)?;
         checkpoint.arbiter = EntryArbiterV2::PayloadOpen;
-        checkpoint.next_plaintext_block = 0;
-        checkpoint.plaintext_bytes = 0;
-        checkpoint.content_digest = match entry.content_digest {
-            EntryContentDigestV2::Known(digest) => Some(digest),
-            EntryContentDigestV2::Deferred => None,
-        };
+        checkpoint.next_plaintext_block = next_block;
         checkpoint.completion = None;
-        checkpoint.payload_retired = true;
+        checkpoint.payload_retired = next_block == 0;
         self.sender_completion_set_digest = None;
-        store.save(self).await
+        Ok(())
     }
+}
+
+pub(crate) struct PendingPayload {
+    pub(crate) entry_id: u32,
+    pub(crate) block_bytes: u64,
+    pub(crate) bytes: u64,
+    pub(crate) complete_digest: Option<ContentDigestV2>,
 }
 
 #[derive(Clone, Debug)]

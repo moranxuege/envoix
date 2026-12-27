@@ -879,3 +879,181 @@ async fn deferred_digest_reads_one_source_stream_and_preserves_resume_and_reuse(
         );
     }
 }
+
+// Models a process exit after a staged write with a separately committed ledger.
+struct StagedFile {
+    _directory: tempfile::TempDir,
+    offer: ManifestOfferV2,
+    plan: DestinationWritePlanV2,
+    store: ReceiverDataPlaneStoreV2,
+    ledger: ReceiverDataPlaneLedgerV2,
+    path: PathBuf,
+}
+
+impl StagedFile {
+    async fn new(bytes: &[u8], committed: usize, complete: bool) -> Self {
+        let directory = tempdir().unwrap();
+        let mut manifest = offer().manifest;
+        let digest = ContentDigestV2(*blake3::hash(bytes).as_bytes());
+        manifest.entries[0].plaintext_size = bytes.len() as u64;
+        manifest.entries[0].content_digest = EntryContentDigestV2::Deferred;
+        manifest.totals.total_plaintext_bytes = bytes.len() as u64;
+        let offer = build_manifest_offer_v2(manifest).unwrap();
+        let plan = DestinationWritePlanV2::create(
+            &offer,
+            DestinationRequestV2 {
+                target_directory: directory.path().join("received"),
+                copy_staging_directory: None,
+                decision: DestinationDecisionV2::UseDirectSave,
+                target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES * 4),
+                staging_allocatable_bytes: None,
+                stable_object_identity: true,
+                exceptional_transfer_approved: false,
+                preplanned_root_names: None,
+            },
+        )
+        .await
+        .unwrap();
+        let path = directory
+            .path()
+            .join("received/.envoix-staging-v2")
+            .join(
+                offer
+                    .manifest
+                    .job_id
+                    .0
+                    .iter()
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<String>(),
+            )
+            .join("root-0");
+        fs::write(&path, bytes).await.unwrap();
+        let accept = plan.create_initial_accept(&offer).unwrap();
+        let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
+        let identity = ledger.identity;
+        let checkpoint = &mut ledger.entries[0];
+        checkpoint.start = Some(EntryStartV2 {
+            identity,
+            entry_id: 0,
+            encoding: EntryEncodingV2::Identity,
+            plaintext_block_bytes: DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
+        });
+        checkpoint.plaintext_bytes = committed as u64;
+        checkpoint.next_plaintext_block =
+            (committed as u64).div_ceil(u64::from(DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES));
+        if complete {
+            checkpoint.content_digest = Some(digest);
+            checkpoint.arbiter = EntryArbiterV2::PayloadCompleteChosen;
+            checkpoint.completion = Some(EntryCompleteV2 {
+                identity,
+                entry_id: 0,
+                final_size: committed as u64,
+                final_digest: digest,
+                completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+            });
+        }
+        let store = ReceiverDataPlaneStoreV2::new(directory.path().join("data"));
+        store.save(&ledger).await.unwrap();
+        Self {
+            _directory: directory,
+            offer,
+            plan,
+            store,
+            ledger,
+            path,
+        }
+    }
+
+    async fn reopen(&mut self) -> Result<LocalDestinationProviderV2, ManifestV2DataError> {
+        self.ledger = self.store.load(self.ledger.identity).await?.unwrap();
+        self.ledger.validate(&self.offer.manifest)?;
+        let mut sink =
+            LocalDestinationProviderV2::new(self.plan.clone(), self.offer.manifest.clone()).await?;
+        sink.reconcile_resume(&mut self.ledger, &self.store).await?;
+        Ok(sink)
+    }
+}
+
+#[tokio::test]
+async fn resume_preserves_committed_blocks_after_an_unjournaled_tail() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let bytes = vec![7; block + 73];
+    let mut staged = StagedFile::new(&bytes, block, false).await;
+    staged.reopen().await.unwrap();
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 1);
+    assert_eq!(fs::read(&staged.path).await.unwrap().len(), block);
+    staged.reopen().await.unwrap();
+    assert_eq!(staged.ledger.entries[0].plaintext_bytes, block as u64);
+}
+
+#[tokio::test]
+async fn resume_rechecks_completed_staging_and_keeps_the_committed_digest() {
+    let original = b"original";
+    let mut staged = StagedFile::new(original, original.len(), true).await;
+    staged.reopen().await.unwrap();
+    assert!(staged.ledger.entries[0].completion.is_some());
+    fs::write(&staged.path, b"modified").await.unwrap();
+    staged.reopen().await.unwrap();
+    let entry = &staged.ledger.entries[0];
+    assert_eq!(entry.arbiter, EntryArbiterV2::PayloadOpen);
+    assert_eq!(entry.next_plaintext_block, 0);
+    assert_eq!(
+        entry.content_digest,
+        Some(ContentDigestV2(*blake3::hash(original).as_bytes()))
+    );
+    assert!(entry.completion.is_none());
+    assert!(staged.ledger.requires_authenticated_resume());
+    staged.reopen().await.unwrap();
+    assert!(staged.ledger.requires_authenticated_resume());
+    assert!(!staged.plan.target_path_for_root(0).unwrap().exists());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_does_not_truncate_linked_files() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let mut staged = StagedFile::new(&vec![9; block + 1], block, false).await;
+    let external = staged._directory.path().join("external");
+    fs::rename(&staged.path, &external).await.unwrap();
+    std::os::unix::fs::symlink(&external, &staged.path).unwrap();
+    assert!(staged.reopen().await.is_err());
+    fs::remove_file(&staged.path).await.unwrap();
+    fs::hard_link(&external, &staged.path).await.unwrap();
+    assert!(staged.reopen().await.is_err());
+    assert_eq!(
+        fs::metadata(external).await.unwrap().len(),
+        block as u64 + 1
+    );
+}
+
+#[tokio::test]
+async fn resume_rewinds_a_torn_block_to_a_durable_boundary() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let mut staged = StagedFile::new(&vec![5; block * 2 + 1], block * 2, false).await;
+    fs::OpenOptions::new()
+        .write(true)
+        .open(&staged.path)
+        .await
+        .unwrap()
+        .set_len(block as u64 + 43)
+        .await
+        .unwrap();
+    staged.reopen().await.unwrap();
+    assert_eq!(
+        fs::metadata(&staged.path).await.unwrap().len(),
+        block as u64
+    );
+    staged.reopen().await.unwrap();
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 1);
+}
+
+#[test]
+fn inconsistent_local_offsets_and_digests_cannot_authorize_a_resume() {
+    let offer = offer();
+    let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept(&offer)).unwrap();
+    ledger.entries[0].plaintext_bytes = 1;
+    assert!(ledger.validate(&offer.manifest).is_err());
+    ledger.entries[0].plaintext_bytes = 0;
+    ledger.entries[0].content_digest = None;
+    assert!(ledger.validate(&offer.manifest).is_err());
+}
