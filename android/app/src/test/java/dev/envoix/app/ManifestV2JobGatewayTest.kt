@@ -6,11 +6,14 @@ import dev.envoix.app.ffi.FfiProviderSourceIssueKindV2
 import dev.envoix.app.ffi.FfiProviderSourceIssueV2
 import dev.envoix.app.ffi.FfiSourceDecisionV2
 import dev.envoix.app.ffi.FfiSourceOriginV2
+import dev.envoix.app.ffi.FfiSourceSelectionStateV2
+import dev.envoix.app.ffi.FfiSourceSelectionV2
 import dev.envoix.app.ffi.FfiStagedProviderRootV2
 import dev.envoix.app.ffi.FfiTransferJobSnapshotV2
 import dev.envoix.app.ffi.FfiTransferJobStateV2
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -27,6 +30,42 @@ class ManifestV2JobGatewayTest {
             assertEquals(2, result.inventory.fileCount)
             assertEquals(FfiCompressionPolicyV2.SMART, native.createdCompressionPolicy)
             assertEquals(1, job.closeCount)
+        }
+
+    @Test
+    fun `one native call appends same named roots in selection order`() =
+        runTest {
+            val current = snapshot(FfiTransferJobStateV2.READY_TO_SEND)
+            val job = FakeManifestV2NativeJob(current)
+            val gateway = ManifestV2JobGateway(FakeManifestV2JobNativeCore(job))
+            val roots =
+                listOf("one", "two").map {
+                    ManifestV2StagedProviderRoot("/staging/$it/Photos", "Photos", ManifestV2SourceOrigin.ContentUri, emptyList())
+                }
+            var calls = 0
+            job.addStagedProviderRoots = { batch ->
+                calls++
+                job.receivedRoots = batch
+                current.copy(
+                    inventory = current.inventory.copy(rootCount = 3u),
+                    selections =
+                        listOf(2uL, 9uL, 14uL).map { id ->
+                            FfiSourceSelectionV2(id, "Photos", FfiSourceSelectionStateV2.READY, false, emptyList())
+                        },
+                )
+            }
+
+            val result = gateway.addStagedProviderRoots("/tmp/jobs", current.jobId, roots)
+            val added = result.appendedSelections(listOf(2L), roots.size)
+
+            assertEquals(1, calls)
+            assertEquals(1, job.closeCount)
+            assertEquals(roots.map { it.path }, job.receivedRoots.map { it.path })
+            assertEquals(listOf(9L, 14L), added.map { it.rootItemId })
+            assertThrows(IllegalStateException::class.java) { result.appendedSelections(listOf(9L), 2) }
+            assertThrows(IllegalStateException::class.java) { result.appendedSelections(listOf(2L), 1) }
+            val duplicate = result.copy(selections = result.selections.take(2) + added.first())
+            assertThrows(IllegalStateException::class.java) { duplicate.appendedSelections(listOf(2L), 2) }
         }
 
     @Test

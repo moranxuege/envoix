@@ -164,6 +164,18 @@ pub struct FfiTransferJobV2 {
 }
 
 impl FfiTransferJobV2 {
+    // One native batch commits one complete draft. A rejected root or
+    // a failed save must leave the live handle and the stored selection in sync.
+    async fn commit_selection(
+        &self,
+        current: &mut CanonicalTransferJob,
+        draft: CanonicalTransferJob,
+    ) -> Result<FfiTransferJobSnapshotV2, EnvoixError> {
+        self.store.save(&draft).await.map_err(op_err)?;
+        *current = draft;
+        Ok(snapshot(current))
+    }
+
     pub(crate) async fn clone_sealed_job(&self) -> Result<CanonicalTransferJob, EnvoixError> {
         let job = self.job.lock().await;
         if job.sendable_manifest().is_none() {
@@ -195,15 +207,15 @@ impl FfiTransferJobV2 {
                 });
             }
             let mut job = self.job.lock().await;
+            let mut draft = job.clone();
             for path in paths {
-                job.add_local_path(PathBuf::from(path))
+                draft
+                    .add_local_path(PathBuf::from(path))
                     .await
                     .map_err(op_err)?;
-                self.store.save(&job).await.map_err(op_err)?;
             }
-            job.prepare_all().await.map_err(op_err)?;
-            self.store.save(&job).await.map_err(op_err)?;
-            Ok(snapshot(&job))
+            draft.prepare_all().await.map_err(op_err)?;
+            self.commit_selection(&mut job, draft).await
         })
         .await
     }
@@ -261,18 +273,19 @@ impl FfiTransferJobV2 {
                 });
             }
             let mut job = self.job.lock().await;
+            let mut draft = job.clone();
             for root in roots {
-                job.add_provider_path(
-                    PathBuf::from(root.path),
-                    root.requested_name,
-                    core_source_origin(root.origin),
-                    root.issues.into_iter().map(core_provider_issue).collect(),
-                )
-                .await
-                .map_err(op_err)?;
-                self.store.save(&job).await.map_err(op_err)?;
+                draft
+                    .add_provider_path(
+                        PathBuf::from(root.path),
+                        root.requested_name,
+                        core_source_origin(root.origin),
+                        root.issues.into_iter().map(core_provider_issue).collect(),
+                    )
+                    .await
+                    .map_err(op_err)?;
             }
-            Ok(snapshot(&job))
+            self.commit_selection(&mut job, draft).await
         })
         .await
     }
@@ -751,6 +764,158 @@ mod tests {
             assert_eq!(repaired.state, FfiTransferJobStateV2::ReadyToSend);
             assert_eq!(repaired.selections[0].root_item_id, root_item_id);
             assert!(repaired.selections[0].issues.is_empty());
+        });
+    }
+
+    #[test]
+    fn failed_native_batch_never_leaves_a_partial_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs").to_string_lossy().into_owned();
+        let source = dir.path().join("valid");
+        std::fs::write(&source, b"keep").unwrap();
+        let path = source.to_string_lossy().into_owned();
+        crate::ffi_runtime().block_on(async {
+            for provider in [false, true] {
+                let job = create_transfer_job_v2(store.clone(), FfiCompressionPolicyV2::Smart)
+                    .await
+                    .unwrap();
+                let before = job.snapshot().await;
+                if provider {
+                    let root = |name: &str| FfiStagedProviderRootV2 {
+                        path: path.clone(),
+                        requested_name: name.into(),
+                        origin: FfiSourceOriginV2::ContentUri,
+                        issues: Vec::new(),
+                    };
+                    assert!(
+                        job.add_staged_provider_roots(vec![root("valid"), root("..")])
+                            .await
+                            .is_err()
+                    );
+                } else {
+                    assert!(
+                        job.add_local_paths(vec![path.clone(), "..".into()])
+                            .await
+                            .is_err()
+                    );
+                }
+                assert_eq!(job.snapshot().await, before);
+                let restored = restore_transfer_job_v2(store.clone(), before.job_id.clone())
+                    .await
+                    .unwrap();
+                assert_eq!(restored.snapshot().await, before);
+            }
+        });
+        assert_eq!(std::fs::read(source).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn native_provider_batch_keeps_duplicate_names_and_issues_in_selection_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs").to_string_lossy().into_owned();
+        let roots = ["first", "second"]
+            .into_iter()
+            .map(|name| {
+                let path = dir.path().join(name);
+                std::fs::create_dir(&path).unwrap();
+                std::fs::write(path.join("payload"), name).unwrap();
+                FfiStagedProviderRootV2 {
+                    path: path.to_string_lossy().into_owned(),
+                    requested_name: "Photos".into(),
+                    origin: FfiSourceOriginV2::Photos,
+                    issues: if name == "second" {
+                        vec![FfiProviderSourceIssueV2 {
+                            relative_components: vec!["missing.jpg".into()],
+                            kind: FfiProviderSourceIssueKindV2::PermissionDenied,
+                        }]
+                    } else {
+                        Vec::new()
+                    },
+                }
+            })
+            .collect();
+        crate::ffi_runtime().block_on(async {
+            let job = create_transfer_job_v2(store.clone(), FfiCompressionPolicyV2::Smart)
+                .await
+                .unwrap();
+            let snapshot = job.add_staged_provider_roots(roots).await.unwrap();
+            assert_eq!(snapshot.state, FfiTransferJobStateV2::NeedsSourceDecision);
+            assert_eq!(snapshot.inventory.root_count, 2);
+            let first = &snapshot.selections[0];
+            let second = &snapshot.selections[1];
+            assert_ne!(first.root_item_id, second.root_item_id);
+            assert_eq!(first.requested_name, second.requested_name);
+            assert!(first.issues.is_empty());
+            assert_eq!(second.issues.len(), 1);
+            let restored = restore_transfer_job_v2(store, snapshot.job_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(restored.snapshot().await, snapshot);
+        });
+    }
+
+    #[test]
+    fn native_batch_failed_save_preserves_the_previous_draft() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs");
+        let first = dir.path().join("first");
+        let second = dir.path().join("second");
+        std::fs::write(&first, b"one").unwrap();
+        std::fs::write(&second, b"two").unwrap();
+        crate::ffi_runtime().block_on(async {
+            let directory = store.to_string_lossy().into_owned();
+            let job = create_transfer_job_v2(directory.clone(), FfiCompressionPolicyV2::Smart)
+                .await
+                .unwrap();
+            let before = job
+                .add_local_paths(vec![first.to_string_lossy().into_owned()])
+                .await
+                .unwrap();
+            let blocked = store.join(format!(".job-{}.tmp", before.job_id));
+            std::fs::create_dir(&blocked).unwrap();
+            let paths = vec![second.to_string_lossy().into_owned()];
+            assert!(job.add_local_paths(paths.clone()).await.is_err());
+            assert_eq!(job.snapshot().await, before);
+            let restored = restore_transfer_job_v2(directory, before.job_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(restored.snapshot().await, before);
+            std::fs::remove_dir(blocked).unwrap();
+            let retry = job.add_local_paths(paths).await.unwrap();
+            assert_eq!(retry.inventory.file_count, 2);
+            assert_eq!(retry.state, FfiTransferJobStateV2::ReadyToSend);
+        });
+    }
+
+    #[test]
+    fn native_batch_prepares_and_restores_many_paths_in_order() {
+        const COUNT: u32 = 128;
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs").to_string_lossy().into_owned();
+        let paths: Vec<_> = (0..COUNT)
+            .map(|id| {
+                let file = dir.path().join(format!("input-{id}"));
+                std::fs::write(&file, [id as u8]).unwrap();
+                file.to_string_lossy().into_owned()
+            })
+            .collect();
+        crate::ffi_runtime().block_on(async {
+            let job = create_transfer_job_v2(store.clone(), FfiCompressionPolicyV2::Never)
+                .await
+                .unwrap();
+            let snapshot = job.add_local_paths(paths).await.unwrap();
+            assert_eq!(snapshot.state, FfiTransferJobStateV2::ReadyToSend);
+            assert_eq!(snapshot.inventory.file_count, COUNT);
+            assert_eq!(snapshot.inventory.total_plaintext_bytes, u64::from(COUNT));
+            drop(job);
+            let restored = restore_transfer_job_v2(store, snapshot.job_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(restored.snapshot().await, snapshot);
+            for (id, selection) in snapshot.selections.iter().enumerate() {
+                assert_eq!(selection.requested_name, format!("input-{id}"));
+            }
+            restored.seal_for_send().await.unwrap();
         });
     }
 

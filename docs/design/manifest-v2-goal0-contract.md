@@ -607,6 +607,13 @@ get_item(job_id, item_id)
 inventory_summary(job_id)
 ```
 
+Each native add call saves one complete batch after enumeration. A rejected root
+or a failed save leaves the previous draft available. Inaccessible entries that
+need a user decision remain part of the draft. Android stages distinct file URIs
+in picker order, up to 32 per call, and stages directory roots one at a time.
+Each root has its own private parent, so equal names keep distinct IDs. Earlier
+batches survive if a later batch fails.
+
 Sealing groups inventory positions in the selected root order. Reload rebuilds
 the in-memory index and checks the mapping against the sealed manifest before
 resuming. Indexes are not serialized. Canceling a sealed job updates its

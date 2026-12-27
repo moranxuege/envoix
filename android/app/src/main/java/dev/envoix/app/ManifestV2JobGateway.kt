@@ -90,7 +90,23 @@ internal data class ManifestV2JobSnapshot(
     val state: ManifestV2JobState,
     val inventory: ManifestV2JobInventory,
     val selections: List<ManifestV2JobSelection>,
-)
+) {
+    /** Private UUID staging paths append in picker order, even for equal display names. */
+    fun appendedSelections(
+        previousRootIds: List<Long>,
+        count: Int,
+    ): List<ManifestV2JobSelection> {
+        require(count > 0)
+        val ids = selections.map { it.rootItemId }
+        check(
+            ids.size == previousRootIds.size + count &&
+                ids.take(previousRootIds.size) == previousRootIds &&
+                ids.all { it > 0 } &&
+                ids.toSet().size == ids.size,
+        ) { "Native job returned inconsistent staged root IDs" }
+        return selections.takeLast(count)
+    }
+}
 
 internal interface ManifestV2JobNativeCore {
     suspend fun create(
@@ -144,10 +160,18 @@ internal class ManifestV2JobGateway(
         storeDirectory: String,
         jobId: String,
         root: ManifestV2StagedProviderRoot,
-    ): ManifestV2JobSnapshot =
-        withRestoredJob(storeDirectory, jobId) { job ->
-            job.addStagedProviderRoots(listOf(root.toFfi())).project()
+    ): ManifestV2JobSnapshot = addStagedProviderRoots(storeDirectory, jobId, listOf(root))
+
+    suspend fun addStagedProviderRoots(
+        storeDirectory: String,
+        jobId: String,
+        roots: List<ManifestV2StagedProviderRoot>,
+    ): ManifestV2JobSnapshot {
+        require(roots.isNotEmpty())
+        return withRestoredJob(storeDirectory, jobId) { job ->
+            job.addStagedProviderRoots(roots.map { it.toFfi() }).project()
         }
+    }
 
     suspend fun resolveSourceIssue(
         storeDirectory: String,

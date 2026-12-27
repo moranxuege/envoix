@@ -105,7 +105,15 @@ internal object ManifestV2SourceStager {
         check(expectedRootItemId == null || selection.rootItemId == expectedRootItemId) {
             "Native job did not retain the reauthorized source"
         }
-        return PreparedManifestV2Source(
+        return preparedSource(source, localRoot, selection)
+    }
+
+    fun preparedSource(
+        source: ManifestV2Source,
+        localRoot: File,
+        selection: ManifestV2JobSelection,
+    ): PreparedManifestV2Source =
+        PreparedManifestV2Source(
             source = source.copy(displayName = selection.requestedName),
             localRoot = localRoot,
             rootItemId = selection.rootItemId,
@@ -113,7 +121,6 @@ internal object ManifestV2SourceStager {
             canApprovePartial = canApprovePartial(selection.issues),
             partialApproved = selection.partialApproved,
         )
-    }
 
     fun stagedProviderRoot(
         source: ManifestV2Source,
