@@ -19,13 +19,14 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unicode_normalization::UnicodeNormalization;
 
+use crate::local_file::{HASH_READ_BUFFER_BYTES, hash_exact};
+
 const LEGACY_JOB_SCHEMA_VERSION: u16 = 1;
 const TRANSFER_JOB_SCHEMA_VERSION: u16 = 2;
 const FIRST_SELECTION_REVISION: u64 = 1;
 const FIRST_GENERATION: u32 = 1;
 const FIRST_SOURCE_ITEM_ID: u64 = 1;
 const DERIVED_ITEM_ID_MASK: u64 = 1 << 63;
-const HASH_READ_BUFFER_BYTES: usize = 1024 * 1024;
 const MAX_COMPRESSION_SAMPLE_BYTES: usize = 256 * 1024;
 pub const DEFAULT_INVENTORY_PAGE_SIZE: usize = 128;
 pub const MAX_INVENTORY_PAGE_SIZE: usize = 512;
@@ -191,6 +192,20 @@ impl PreparedFileSource {
         schema_version: u16,
         expected_digest: Option<ContentDigestV2>,
     ) -> Self {
+        Self::new(
+            &binding.path,
+            binding.fingerprint.clone(),
+            schema_version,
+            expected_digest,
+        )
+    }
+
+    fn new(
+        path: &Path,
+        fingerprint: SourceFingerprint,
+        schema_version: u16,
+        expected_digest: Option<ContentDigestV2>,
+    ) -> Self {
         Self {
             expected_digest,
             #[cfg(test)]
@@ -198,8 +213,8 @@ impl PreparedFileSource {
             #[cfg(test)]
             opens: Default::default(),
             schema_version,
-            path: binding.path.clone(),
-            fingerprint: binding.fingerprint.clone(),
+            path: path.to_owned(),
+            fingerprint,
         }
     }
 
@@ -228,17 +243,11 @@ impl PreparedFileSource {
 
     pub async fn hash(&self) -> Result<ContentDigestV2, TransferJobError> {
         let mut file = self.open().await?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0_u8; HASH_READ_BUFFER_BYTES];
-        loop {
-            let read = file.read(&mut buffer).await?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
+        let digest = hash_exact(&mut file, self.fingerprint.plaintext_size)
+            .await?
+            .ok_or(TransferJobError::SourceChanged)?;
+        self.check_metadata(&file.metadata().await?)?;
         self.verify_unchanged().await?;
-        let digest = ContentDigestV2(*hasher.finalize().as_bytes());
         if self
             .expected_digest
             .is_some_and(|expected| expected != digest)
@@ -246,6 +255,22 @@ impl PreparedFileSource {
             return Err(TransferJobError::SourceChanged);
         }
         Ok(digest)
+    }
+
+    async fn copy_staged(
+        &self,
+        source: fs::File,
+        destination: &mut fs::File,
+    ) -> Result<(), TransferJobError> {
+        let size = self.fingerprint.plaintext_size;
+        let mut bounded = source.take(size);
+        if tokio::io::copy(&mut bounded, destination).await? != size {
+            return Err(TransferJobError::SourceChanged);
+        }
+        self.check_metadata(&bounded.get_ref().metadata().await?)?;
+        self.verify_unchanged().await?;
+        destination.sync_all().await?;
+        Ok(())
     }
 
     pub async fn verify_unchanged(&self) -> Result<(), TransferJobError> {
@@ -1379,10 +1404,11 @@ impl CanonicalTransferJob {
             }
         }
         if self.source_bindings.len() != self.inventory.len()
-            || self
-                .source_bindings
-                .keys()
-                .any(|item_id| !item_positions.contains_key(item_id))
+            || self.source_bindings.iter().any(|(id, binding)| {
+                item_positions.get(id).is_none_or(|&index| {
+                    binding.fingerprint.plaintext_size != self.inventory[index].plaintext_size
+                })
+            })
         {
             return Err(TransferJobError::InvalidRecord(
                 "source bindings do not match inventory".into(),
@@ -2073,16 +2099,27 @@ impl TransferJobStore {
         }
         let requested_name = canonical_component(&requested_name);
         validate_component(&requested_name)?;
+        job.ensure_mutable()?;
+        if job.selections.len() >= MAX_MANIFEST_V2_ROOTS {
+            return Err(TransferJobError::RootLimit);
+        }
         let source_metadata = fs::symlink_metadata(source_path).await?;
-        if source_metadata.file_type().is_symlink() || !source_metadata.is_file() {
+        if !source_metadata.is_file() {
             return Err(TransferJobError::NotRegularFile);
         }
+        // A new import can use current object checks even in a legacy draft.
+        let prepared = PreparedFileSource::new(
+            source_path,
+            fingerprint(source_path, &source_metadata, TRANSFER_JOB_SCHEMA_VERSION),
+            TRANSFER_JOB_SCHEMA_VERSION,
+            None,
+        );
+        let source = prepared.open().await?;
         let staging_directory = self
             .directory
             .join(".envoix-staging")
             .join(encode_job_id(job.job_id()));
         fs::create_dir_all(&staging_directory).await?;
-        let (mut source, _) = crate::local_file::open_read_only(source_path, false).await?;
         let staged_path = loop {
             let mut random_name = [0_u8; 16];
             getrandom::fill(&mut random_name).map_err(|_| TransferJobError::Entropy)?;
@@ -2094,15 +2131,10 @@ impl TransferJobStore {
                 .await
             {
                 Ok(mut destination) => {
-                    if let Err(error) = tokio::io::copy(&mut source, &mut destination).await {
+                    if let Err(error) = prepared.copy_staged(source, &mut destination).await {
                         drop(destination);
                         let _ = fs::remove_file(&candidate).await;
-                        return Err(error.into());
-                    }
-                    if let Err(error) = destination.sync_all().await {
-                        drop(destination);
-                        let _ = fs::remove_file(&candidate).await;
-                        return Err(error.into());
+                        return Err(error);
                     }
                     break candidate;
                 }

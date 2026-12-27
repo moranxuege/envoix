@@ -197,6 +197,90 @@ async fn committed_removal_survives_a_busy_artifact_and_retries_on_restore() {
 }
 
 #[tokio::test]
+async fn exact_digest_stops_after_one_extra_byte_and_rejects_short_files() {
+    use crate::local_file::hash_exact;
+
+    let mut growing = b"growth".as_slice();
+    assert_eq!(hash_exact(&mut growing, 2).await.unwrap(), None);
+    assert_eq!(growing, b"wth");
+    assert_eq!(hash_exact(&mut b"abc".as_slice(), 4).await.unwrap(), None);
+    for bytes in [Vec::new(), vec![3; HASH_READ_BUFFER_BYTES + 1]] {
+        let expected = ContentDigestV2(*blake3::hash(&bytes).as_bytes());
+        assert_eq!(
+            hash_exact(&mut bytes.as_slice(), bytes.len() as u64)
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[tokio::test]
+async fn staged_copy_stops_at_the_prepared_size_if_the_open_file_grows() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("growing");
+    fs::write(&path, b"first").await.unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    job.add_local_path(path.clone()).await.unwrap();
+    job.prepare_all().await.unwrap();
+    job.seal_for_send().unwrap();
+    let prepared = job.source_for_sealed_entry(0).unwrap();
+    let opened = prepared.open().await.unwrap();
+    let mut append = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .await
+        .unwrap();
+    append.write_all(b" trailing bytes").await.unwrap();
+    append.flush().await.unwrap();
+    drop(append);
+    let copy = dir.path().join("copy");
+    let mut target = fs::File::create_new(&copy).await.unwrap();
+    assert!(matches!(
+        prepared.copy_staged(opened, &mut target).await,
+        Err(TransferJobError::SourceChanged)
+    ));
+    drop(target);
+    assert_eq!(fs::read(&copy).await.unwrap(), b"first");
+
+    let store_dir = dir.path().join("store");
+    let store = TransferJobStore::new(&store_dir);
+    assert!(matches!(
+        store
+            .import_staged_file(
+                &mut job,
+                &path,
+                "share".into(),
+                LocalSourceOrigin::ShareStaging
+            )
+            .await,
+        Err(TransferJobError::SealedMutation)
+    ));
+    assert!(!fs::try_exists(store_dir).await.unwrap());
+}
+
+#[tokio::test]
+async fn durable_bindings_must_agree_with_inventory_sizes() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("payload");
+    fs::write(&path, b"bytes").await.unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    job.add_local_path(path).await.unwrap();
+    job.prepare_all().await.unwrap();
+    job.validate_durable().unwrap();
+    job.source_bindings
+        .values_mut()
+        .next()
+        .unwrap()
+        .fingerprint
+        .plaintext_size += 1;
+    assert!(matches!(
+        job.validate_durable(),
+        Err(TransferJobError::InvalidRecord(_))
+    ));
+}
+
+#[tokio::test]
 async fn store_owned_staging_is_deleted_only_after_remove_is_persisted() {
     let temporary = tempdir().unwrap();
     let source = temporary.path().join("share.bin");

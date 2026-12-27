@@ -1,9 +1,35 @@
 //! Open local transfer files without following links or truncating a path
 //! before checking the actual file handle. Private data needs a single link.
+use envoix_protocol::manifest_v2::ContentDigestV2;
 use std::fs::Metadata;
 use std::io;
 use std::path::Path;
 use tokio::fs;
+use tokio::io::{AsyncRead, AsyncReadExt};
+
+pub(crate) const HASH_READ_BUFFER_BYTES: usize = 1024 * 1024;
+
+/// Hash exactly the declared bytes and check EOF with a single byte. An
+/// appending writer must never keep a preflight or a reuse check running.
+pub(crate) async fn hash_exact(
+    reader: &mut (impl AsyncRead + Unpin),
+    size: u64,
+) -> io::Result<Option<ContentDigestV2>> {
+    let mut bounded = reader.take(size);
+    let mut buffer = vec![0; size.min(HASH_READ_BUFFER_BYTES as u64) as usize];
+    let mut hasher = blake3::Hasher::new();
+    while bounded.limit() != 0 {
+        let read = bounded.read(&mut buffer).await?;
+        if read == 0 {
+            return Ok(None);
+        }
+        hasher.update(&buffer[..read]);
+    }
+    if bounded.into_inner().read(&mut [0]).await? != 0 {
+        return Ok(None);
+    }
+    Ok(Some(ContentDigestV2(*hasher.finalize().as_bytes())))
+}
 
 /// Bind the local file version to a path fingerprint or disposable subtree
 /// cache key. Neither includes a handle or inode in the wire manifest.

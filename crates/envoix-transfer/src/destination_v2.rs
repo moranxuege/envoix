@@ -976,7 +976,7 @@ impl LocalDestinationProviderV2 {
                 && keep == pending.bytes
             {
                 let revision = Revision::of(&file.metadata().await?);
-                if hash_open_file(&mut file).await? != expected {
+                if hash_open_file(&mut file, pending.bytes).await? != Some(expected) {
                     keep = 0;
                     file.set_len(0).await?;
                     file.sync_all().await?;
@@ -1072,7 +1072,7 @@ impl LocalDestinationProviderV2 {
         let (mut file, opened) = open_read_only(&candidate, false).await?;
         let revision = Revision::of(&metadata);
         if revision != Revision::of(&opened)
-            || hash_open_file(&mut file).await? != digest
+            || hash_open_file(&mut file, entry.plaintext_size).await? != Some(digest)
             || revision != Revision::of(&fs::symlink_metadata(&candidate).await?)
         {
             return Ok(None);
@@ -1130,7 +1130,8 @@ impl LocalDestinationProviderV2 {
                         let (mut file, opened) =
                             open_read_only(&path, check != RootCheck::Adoption).await?;
                         if revision != Revision::of(&opened)
-                            || hash_open_file(&mut file).await? != digest
+                            || hash_open_file(&mut file, entry.plaintext_size).await?
+                                != Some(digest)
                             || revision != Revision::of(&fs::symlink_metadata(&path).await?)
                         {
                             return Err(DestinationPlanErrorV2::LateCollision);
@@ -1899,8 +1900,10 @@ async fn discover_known_reuse_entries(
             Err(error) => return Err(error.into()),
         };
         let (mut file, opened) = open_read_only(&path, false).await?;
-        if Revision::of(&opened) == Revision::of(&metadata)
-            && hash_open_file(&mut file).await? == expected_digest
+        let revision = Revision::of(&metadata);
+        if Revision::of(&opened) == revision
+            && hash_open_file(&mut file, entry.plaintext_size).await? == Some(expected_digest)
+            && Revision::of(&fs::symlink_metadata(&path).await?) == revision
         {
             reusable.push(entry.entry_id);
         }
@@ -2087,18 +2090,12 @@ fn name_equivalence_key(component: &str) -> String {
     }
 }
 
-async fn hash_open_file(file: &mut fs::File) -> Result<ContentDigestV2, std::io::Error> {
-    file.seek(std::io::SeekFrom::Start(0)).await?;
-    let mut hasher = blake3::Hasher::new();
-    let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-    loop {
-        let read = file.read(&mut buffer).await?;
-        if read == 0 {
-            break;
-        }
-        hasher.update(&buffer[..read]);
-    }
-    Ok(ContentDigestV2(*hasher.finalize().as_bytes()))
+async fn hash_open_file(
+    file: &mut fs::File,
+    size: u64,
+) -> Result<Option<ContentDigestV2>, std::io::Error> {
+    file.rewind().await?;
+    crate::local_file::hash_exact(file, size).await
 }
 
 // Manifest validation guarantees a dense depth-first traversal per root.

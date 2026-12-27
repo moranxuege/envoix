@@ -62,6 +62,13 @@ changes without locking the file or reading it twice. They cannot detect all
 changes on filesystems with coarse or reused metadata. Schema 1 jobs keep
 their original path, length and modification-time checks and sealed offers.
 
+The stored source length must agree with the inventory. An explicit source
+hash or a receiver's whole-file recheck reads at most the expected length
+plus one byte to detect growth. Short and extended files cannot satisfy
+that check. Importing a transient provider file copies at most its initial
+size and checks both the opened file and its path before attaching the copy.
+The transfer itself continues to hash the payload as it streams.
+
 Sender-owned record:
 
 ```text
