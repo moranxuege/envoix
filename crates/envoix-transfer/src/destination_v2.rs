@@ -571,7 +571,7 @@ impl DestinationPlanStoreV2 {
 
 enum PayloadHash {
     Streaming(Box<blake3::Hasher>),
-    Indexed(VerifiedBlocks),
+    Indexed(Box<VerifiedBlocks>),
 }
 
 struct OpenPayload {
@@ -779,8 +779,24 @@ impl LocalDestinationProviderV2 {
         ledger: &mut crate::ReceiverDataPlaneLedgerV2,
         store: &crate::ReceiverDataPlaneStoreV2,
     ) -> Result<(), ManifestV2DataError> {
+        self.reconcile_resume_with_repair(ledger, store, false)
+            .await
+    }
+
+    pub async fn reconcile_resume_with_repair(
+        &mut self,
+        ledger: &mut crate::ReceiverDataPlaneLedgerV2,
+        store: &crate::ReceiverDataPlaneStoreV2,
+        supports_repair: bool,
+    ) -> Result<(), ManifestV2DataError> {
         ledger.validate(&self.manifest)?;
         self.resumed_blocks.clear();
+        ledger.repairs.clear();
+        let mut repair_budget = if supports_repair {
+            envoix_protocol::manifest_v2_frames::MAX_REPAIR_BITMAP_BYTES
+        } else {
+            0
+        };
         for (entry_id, digest) in ledger.pending_reuse_entries() {
             let entry = &self.manifest.entries[entry_id as usize];
             let reuse = self
@@ -811,40 +827,50 @@ impl LocalDestinationProviderV2 {
                 fs::create_dir_all(path).await?;
                 continue;
             }
+            let (hashes, stamp) = ledger.block_index(entry_id);
+            let block = pending.block_bytes;
+            let committed = pending.bytes.div_ceil(block);
+            let indexed = receiver_blocks::supported(entry.plaintext_size, block)
+                && hashes.len() as u64 >= committed
+                && hashes.len() as u64 <= entry.plaintext_size.div_ceil(block);
+            let has_suffix = hashes.len() as u64 > committed;
             let Some(mut file) = self.open_staged(path, false).await? else {
-                if pending.bytes > 0 || pending.complete_digest.is_some() {
-                    ledger.rewind_payload(entry_id, 0)?;
+                if pending.bytes > 0 || pending.complete_digest.is_some() || has_suffix {
+                    ledger.rewind_payload(entry_id, 0, None)?;
                     changed = true;
                 }
                 continue;
             };
-            let len = file.metadata().await?.len();
-            let block = pending.block_bytes;
-            // sync_data may have completed before its journal append. Never
-            // advertise uncommitted bytes or discard an earlier complete block.
-            let mut keep = if len < pending.bytes {
-                len / block * block
+            // After an interrupted repair, preserve the old suffix only if we
+            // can revalidate each block and the new peer can skip it.
+            let extent = if indexed && repair_budget > 0 && has_suffix {
+                (hashes.len() as u64 * block).min(entry.plaintext_size)
             } else {
                 pending.bytes
+            };
+            let len = file.metadata().await?.len();
+            let mut keep = if len < extent {
+                len / block * block
+            } else {
+                extent
             };
             if len > keep {
                 file.set_len(keep).await?;
                 file.sync_all().await?;
             }
-            let (hashes, stamp) = ledger.block_index(entry_id);
             let count = keep.div_ceil(block);
-            if receiver_blocks::supported(entry.plaintext_size, block)
-                && count > 0
-                && hashes.len() as u64 >= count
-            {
+            let mut repair = None;
+            if indexed && count > 0 {
                 let stamp = stamp.filter(|_| {
                     self.plan.storage_domain.stable_object_identity
                         && keep == pending.bytes
-                        && count == hashes.len() as u64
+                        && !has_suffix
                 });
                 let mut verified = VerifiedBlocks::recover(
                     &mut file,
                     &hashes[..count as usize],
+                    committed,
+                    repair_budget,
                     stamp,
                     self.save_ledger.manifest_digest,
                     entry_id,
@@ -853,19 +879,27 @@ impl LocalDestinationProviderV2 {
                 let scanned_len = keep;
                 if verified.len() < count {
                     keep = verified.len() * block;
+                    repair = verified.repair_bitmap(entry_id);
                 } else if keep == pending.bytes
                     && pending.complete_digest.is_some()
                     && verified.digest() != pending.complete_digest
                 {
                     keep = 0;
                 }
-                if keep != scanned_len {
+                let retained = if let Some(map) = &repair {
+                    repair_budget -= map.verified.len();
+                    let last = map.last_verified().ok_or(ManifestV2DataError::BlockOrder)?;
+                    ((last + 1) * block).min(entry.plaintext_size)
+                } else {
+                    keep
+                };
+                if retained != scanned_len {
                     verified.check_revision(&file.metadata().await?)?;
-                    file.set_len(keep).await?;
+                    file.set_len(retained).await?;
                     file.sync_all().await?;
                     verified.revision = receiver_blocks::Revision::of(&file.metadata().await?);
                 }
-                if keep > 0 && (pending.complete_digest.is_none() || keep != pending.bytes) {
+                if retained > 0 && (pending.complete_digest.is_none() || keep != pending.bytes) {
                     self.resumed_blocks.insert(entry_id, verified);
                 }
             } else if let Some(expected) = pending.complete_digest
@@ -876,8 +910,8 @@ impl LocalDestinationProviderV2 {
                 file.set_len(0).await?;
                 file.sync_all().await?;
             }
-            if keep != pending.bytes {
-                ledger.rewind_payload(entry_id, keep / block)?;
+            if keep != pending.bytes || has_suffix {
+                ledger.rewind_payload(entry_id, keep / block, repair)?;
                 changed = true;
             }
         }
@@ -1204,22 +1238,25 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             .await?
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
         let metadata = file.metadata().await?;
-        if metadata.len() != expected_bytes {
+        let resumed = self.resumed_blocks.remove(&entry.entry_id);
+        if metadata.len() != expected_bytes
+            && !resumed.as_ref().is_some_and(VerifiedBlocks::has_suffix)
+        {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
-        let hasher = if let Some(blocks) = self.resumed_blocks.remove(&entry.entry_id) {
+        let hasher = if let Some(blocks) = resumed {
             blocks.check_revision(&metadata)?;
             if blocks.len() != next_plaintext_block {
                 return Err(DestinationPlanErrorV2::InvalidEntryState.into());
             }
-            PayloadHash::Indexed(blocks)
+            PayloadHash::Indexed(Box::new(blocks))
         } else if expected_bytes == 0
             && receiver_blocks::supported(
                 entry.plaintext_size,
                 u64::from(start.plaintext_block_bytes),
             )
         {
-            PayloadHash::Indexed(VerifiedBlocks::new(&metadata))
+            PayloadHash::Indexed(Box::new(VerifiedBlocks::new(&metadata)))
         } else {
             let mut hasher = Box::new(blake3::Hasher::new());
             if expected_bytes > 0 {
@@ -1291,6 +1328,13 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             .bytes
             .checked_add(block.plaintext_length as u64)
             .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
+        if let PayloadHash::Indexed(blocks) = &payload.hasher {
+            let next = (blocks.len() * crate::block_tree::BLOCK).min(entry.plaintext_size);
+            if next != payload.bytes {
+                payload.file.seek(std::io::SeekFrom::Start(next)).await?;
+                payload.bytes = next;
+            }
+        }
         Ok(())
     }
 

@@ -450,7 +450,14 @@ pub(crate) async fn dial_peer_addr_for_protocol(
     protocol: TransferProtocol,
 ) -> Result<IrohFrameConnection, SessionError> {
     let connection = local_endpoint
-        .connect(peer_addr, protocol.alpn())
+        .connect_with_opts(
+            peer_addr,
+            envoix_protocol::manifest_v2::MANIFEST_V2_REPAIR_ALPN,
+            iroh::endpoint::ConnectOptions::new()
+                .with_additional_alpns(vec![protocol.alpn().to_vec()]),
+        )
+        .await
+        .map_err(|error| CoreError::Transport(error.to_string()))?
         .await
         .map_err(|error| CoreError::Transport(error.to_string()))?;
     let negotiated = TransferProtocol::from_alpn(connection.alpn()).ok_or_else(|| {

@@ -105,9 +105,10 @@ impl NativeFrameConnection {
     ) -> Result<Self, CoreError> {
         let (stream, bridge) = bridge_transport(transport);
         let handshake = async {
+            let alpns = envoix_protocol::TransferProtocol::ManifestV2.supported_alpns();
             match role {
-                NativeTransportRole::Client => connect_tls_client(stream).await,
-                NativeTransportRole::Server => accept_tls_server(stream).await,
+                NativeTransportRole::Client => connect_tls_client(stream, alpns).await,
+                NativeTransportRole::Server => accept_tls_server(stream, alpns).await,
             }
         };
         let result = tokio::select! {
@@ -217,6 +218,11 @@ impl FrameConnection for NativeFrameConnection {
 
 #[async_trait]
 impl ManifestV2FrameConnection for NativeFrameConnection {
+    fn supports_repair(&self) -> bool {
+        self.stream.get_ref().1.alpn_protocol()
+            == Some(envoix_protocol::manifest_v2::MANIFEST_V2_REPAIR_ALPN)
+    }
+
     async fn send_manifest_v2_frame(
         &mut self,
         frame: ManifestV2Frame,
@@ -343,17 +349,21 @@ fn native_tls_provider() -> Arc<CryptoProvider> {
     Arc::new(provider)
 }
 
-async fn connect_tls_client(stream: DuplexStream) -> Result<TlsStream<DuplexStream>, CoreError> {
+async fn connect_tls_client(
+    stream: DuplexStream,
+    alpns: Vec<Vec<u8>>,
+) -> Result<TlsStream<DuplexStream>, CoreError> {
     let provider = native_tls_provider();
     let verifier = Arc::new(PakeBoundServerVerifier {
         algorithms: provider.clone(),
     });
-    let config = ClientConfig::builder_with_provider(provider)
+    let mut config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_setup_error)?
         .dangerous()
         .with_custom_certificate_verifier(verifier)
         .with_no_client_auth();
+    config.alpn_protocols = alpns;
     let server_name = ServerName::try_from(NATIVE_TLS_SERVER_NAME)
         .map_err(tls_setup_error)?
         .to_owned();
@@ -364,7 +374,10 @@ async fn connect_tls_client(stream: DuplexStream) -> Result<TlsStream<DuplexStre
         .map_err(tls_io_error)
 }
 
-async fn accept_tls_server(stream: DuplexStream) -> Result<TlsStream<DuplexStream>, CoreError> {
+async fn accept_tls_server(
+    stream: DuplexStream,
+    alpns: Vec<Vec<u8>>,
+) -> Result<TlsStream<DuplexStream>, CoreError> {
     let certified = generate_simple_self_signed([NATIVE_TLS_CERTIFICATE_NAME.to_string()])
         .map_err(tls_setup_error)?;
     let certificate = certified.cert.der().clone();
@@ -372,12 +385,13 @@ async fn accept_tls_server(stream: DuplexStream) -> Result<TlsStream<DuplexStrea
         certified.signing_key.serialize_der(),
     ));
     let provider = native_tls_provider();
-    let config = ServerConfig::builder_with_provider(provider)
+    let mut config = ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(tls_setup_error)?
         .with_no_client_auth()
         .with_single_cert(vec![certificate], key)
         .map_err(tls_setup_error)?;
+    config.alpn_protocols = alpns;
     TlsAcceptor::from(Arc::new(config))
         .accept(stream)
         .await
@@ -459,7 +473,7 @@ fn tls_io_error(error: impl fmt::Display) -> CoreError {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     use envoix_protocol::manifest_v2::CompressionPolicyV2;
     use envoix_transfer::{
@@ -481,6 +495,7 @@ mod tests {
         reader: AsyncMutex<ReadHalf<DuplexStream>>,
         writer: AsyncMutex<WriteHalf<DuplexStream>>,
         fragment_bytes: usize,
+        sent: AtomicUsize,
     }
 
     impl MemoryPlatformTransport {
@@ -493,11 +508,13 @@ mod tests {
                     reader: AsyncMutex::new(left_reader),
                     writer: AsyncMutex::new(left_writer),
                     fragment_bytes,
+                    sent: AtomicUsize::new(0),
                 }),
                 Arc::new(Self {
                     reader: AsyncMutex::new(right_reader),
                     writer: AsyncMutex::new(right_writer),
                     fragment_bytes,
+                    sent: AtomicUsize::new(0),
                 }),
             )
         }
@@ -506,6 +523,7 @@ mod tests {
     #[async_trait]
     impl PlatformDuplexTransport for MemoryPlatformTransport {
         async fn send(&self, bytes: Vec<u8>) -> Result<(), CoreError> {
+            self.sent.fetch_add(bytes.len(), Ordering::Relaxed);
             let mut writer = self.writer.lock().await;
             for fragment in bytes.chunks(self.fragment_bytes) {
                 writer
@@ -615,6 +633,20 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn native_tls_preserves_legacy_peers_without_alpn_in_both_directions() {
+        let new = envoix_protocol::TransferProtocol::ManifestV2.supported_alpns();
+        for (dial, accept) in [(new.clone(), Vec::new()), (Vec::new(), new)] {
+            let (client, server) = tokio::io::duplex(NATIVE_TRANSPORT_BRIDGE_BYTES);
+            let (client, server) = tokio::join!(
+                connect_tls_client(client, dial),
+                accept_tls_server(server, accept)
+            );
+            assert!(client.unwrap().get_ref().1.alpn_protocol().is_none());
+            assert!(server.unwrap().get_ref().1.alpn_protocol().is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn fragmented_transport_completes_tls_exporter_and_spake2() {
         let (client_transport, server_transport) = MemoryPlatformTransport::pair(7);
         let client_cancel = TransferCancelToken::new();
@@ -633,6 +665,7 @@ mod tests {
         );
         let mut client = client.unwrap();
         let mut server = server.unwrap();
+        assert!(client.supports_repair() && server.supports_repair());
         let label = b"envoix-native-test";
         let context = b"wifi-aware";
         assert_eq!(
@@ -729,6 +762,161 @@ mod tests {
 
         assert!(matches!(error, CoreError::InvalidInput(_)));
         assert!(!transport.closed.load(Ordering::SeqCst));
+    }
+
+    struct PauseAt {
+        bytes: u64,
+        token: TransferCancelToken,
+    }
+
+    impl EventSink for PauseAt {
+        fn on_event(&self, event: TransferEvent) {
+            if matches!(event, TransferEvent::Progress { bytes_transferred, .. } if bytes_transferred >= self.bytes)
+            {
+                self.token.pause();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn native_repair_resumes_after_pause_with_one_corruption_and_a_missing_tail() {
+        tokio::time::timeout(Duration::from_secs(30), run_native_repair())
+            .await
+            .unwrap();
+    }
+
+    async fn run_native_repair() {
+        use tokio::io::AsyncSeekExt;
+        let temporary = tempdir().unwrap();
+        let block =
+            envoix_protocol::manifest_v2::DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+        let mut bytes = vec![0; block * 4 + 43];
+        for (index, chunk) in bytes.chunks_mut(block).enumerate() {
+            chunk.fill(index as u8 + 1);
+        }
+        let source = temporary.path().join("repair.bin");
+        fs::write(&source, &bytes).await.unwrap();
+        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+        job.add_local_path(source).await.unwrap();
+        job.prepare_all().await.unwrap();
+        job.seal_for_send().unwrap();
+        let target = temporary.path().join("received");
+        fs::create_dir_all(&target).await.unwrap();
+        let destination = DestinationRequestV2 {
+            target_directory: target.clone(),
+            copy_staging_directory: None,
+            decision: DestinationDecisionV2::UseDirectSave,
+            target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES * 4),
+            staging_allocatable_bytes: None,
+            stable_object_identity: true,
+            exceptional_transfer_approved: false,
+            preplanned_root_names: None,
+        };
+        let pairing = PairingConfig::spake2_shared_token("repair-transport-secret").unwrap();
+        for first in [true, false] {
+            let (dial, accept) =
+                MemoryPlatformTransport::pair(NATIVE_TRANSPORT_IO_CHUNK_BYTES as usize);
+            let sender_cancel = TransferCancelToken::new();
+            let receiver_cancel = TransferCancelToken::new();
+            let sent = Arc::new(RecordingEvents::default());
+            let received = Arc::new(RecordingEvents::default());
+            let receiver_events: Arc<dyn EventSink> = if first {
+                Arc::new(PauseAt {
+                    bytes: 3 * block as u64,
+                    token: receiver_cancel.clone(),
+                })
+            } else {
+                received.clone()
+            };
+            let sender = send_manifest_v2_over_native_transport(
+                dial.clone(),
+                &job,
+                temporary.path().join("sender"),
+                &pairing,
+                sent.clone(),
+                &sender_cancel,
+            );
+            let receiver = async {
+                receive_manifest_v2_offer_over_native_transport(
+                    accept,
+                    &pairing,
+                    receiver_events,
+                    &receiver_cancel,
+                )
+                .await
+                .unwrap()
+                .receive(
+                    destination.clone(),
+                    temporary.path().join("receiver"),
+                    &receiver_cancel,
+                )
+                .await
+            };
+            let (sender, receiver) = tokio::join!(sender, receiver);
+            if first {
+                assert!(receiver_cancel.is_pause());
+                assert!(receiver.is_err() && sender.is_err());
+                let job_id = job
+                    .job_id()
+                    .0
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>();
+                let staged = target
+                    .join(".envoix-staging-v2")
+                    .join(job_id)
+                    .join("root-0");
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .open(staged)
+                    .await
+                    .unwrap();
+                assert_eq!(file.metadata().await.unwrap().len(), 3 * block as u64);
+                file.seek(std::io::SeekFrom::Start(block as u64 + 10))
+                    .await
+                    .unwrap();
+                file.write_all(&[0xff]).await.unwrap();
+                file.sync_all().await.unwrap();
+                continue;
+            }
+            let sender = sender.unwrap();
+            let receiver = receiver.unwrap();
+            assert_eq!(sender.delivery_proof_digest, receiver.delivery_proof_digest);
+            assert_eq!(
+                fs::read(&receiver.saved_root_paths[0]).await.unwrap(),
+                bytes
+            );
+            let wire_bytes = dial.sent.load(Ordering::Relaxed);
+            // Two full blocks plus a short tail and TLS/control framing. Three
+            // full blocks would mean the intact third block was retransmitted.
+            assert!(
+                (2 * block + 43..3 * block).contains(&wire_bytes),
+                "{wire_bytes} bytes"
+            );
+            for events in [sent, received] {
+                let progress: Vec<_> = events
+                    .events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter_map(|event| match event {
+                        TransferEvent::Progress {
+                            bytes_transferred, ..
+                        } => Some(*bytes_transferred),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    progress,
+                    [
+                        2 * block as u64,
+                        3 * block as u64,
+                        4 * block as u64,
+                        bytes.len() as u64
+                    ]
+                );
+            }
+        }
     }
 
     #[tokio::test]

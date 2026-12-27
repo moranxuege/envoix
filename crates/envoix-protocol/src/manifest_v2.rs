@@ -6,6 +6,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub const MANIFEST_V2_ALPN: &[u8] = b"envoix/manifest/2";
+/// Negotiated opt-in to ResumeRepair. Base v2 framing stays unchanged.
+pub const MANIFEST_V2_REPAIR_ALPN: &[u8] = b"envoix/manifest/2+repair1";
 pub const MANIFEST_V2_PROTOCOL_VERSION: u16 = 2;
 
 pub const MAX_MANIFEST_V2_ENCODED_BYTES: usize = 4 * 1024 * 1024;
@@ -46,6 +48,7 @@ pub enum ManifestV2FrameType {
     ResumeStatus = 11,
     Cancel = 12,
     Error = 13,
+    ResumeRepair = 14,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1064,8 +1067,9 @@ mod tests {
             ManifestV2FrameType::ResumeStatus as u16,
             ManifestV2FrameType::Cancel as u16,
             ManifestV2FrameType::Error as u16,
+            ManifestV2FrameType::ResumeRepair as u16,
         ];
-        assert_eq!(actual, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+        assert_eq!(actual, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     }
 
     #[test]

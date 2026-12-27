@@ -101,7 +101,7 @@ pub(crate) async fn bind_datagram_endpoint(
     );
     let endpoint = match Endpoint::builder(presets::N0)
         .secret_key(secret_key)
-        .alpns(vec![TransferProtocol::ManifestV2.alpn().to_vec()])
+        .alpns(TransferProtocol::ManifestV2.supported_alpns())
         .transport_config(fixed_mtu_data_transport_config(
             window,
             negotiated_datagram_size,

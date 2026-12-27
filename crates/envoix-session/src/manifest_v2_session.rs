@@ -1162,20 +1162,22 @@ where
                     .await
                     .map_err(session_destination_error)?;
             provider
-                .reconcile_resume(&mut ledger, &data_store)
+                .reconcile_resume_with_repair(
+                    &mut ledger,
+                    &data_store,
+                    connection.supports_repair(),
+                )
                 .await
                 .map_err(session_receiver_data_error)?;
             resumed_destination_provider = Some(provider);
         }
-        let mut status = ledger.resume_status();
-        status.challenge_nonce = resume_request.challenge_nonce;
-        status.challenge_mac = ManifestV2DeliveryAuthority::answer_resume_challenge(
+        let mac = ManifestV2DeliveryAuthority::answer_resume_challenge(
             identity,
             resume_request.challenge_nonce,
             accept.proof_capability,
         );
         connection
-            .send_manifest_v2_frame(ManifestV2Frame::ResumeStatus(status))
+            .send_manifest_v2_frame(ledger.resume_frame(resume_request.challenge_nonce, mac))
             .await
             .map_err(|error| CoreError::Protocol(error.to_string()))?;
     } else {

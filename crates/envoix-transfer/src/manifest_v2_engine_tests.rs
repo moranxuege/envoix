@@ -17,6 +17,7 @@ use crate::{
 };
 
 struct ChannelConnection {
+    repair: bool,
     outgoing: UnboundedSender<ManifestV2Frame>,
     incoming: UnboundedReceiver<ManifestV2Frame>,
 }
@@ -26,10 +27,12 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
     let (right_to_left, left_incoming) = unbounded_channel();
     (
         ChannelConnection {
+            repair: false,
             outgoing: left_to_right,
             incoming: left_incoming,
         },
         ChannelConnection {
+            repair: false,
             outgoing: right_to_left,
             incoming: right_incoming,
         },
@@ -38,6 +41,10 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
 
 #[async_trait]
 impl ManifestV2FrameConnection for ChannelConnection {
+    fn supports_repair(&self) -> bool {
+        self.repair
+    }
+
     async fn send_manifest_v2_frame(
         &mut self,
         frame: ManifestV2Frame,
@@ -243,6 +250,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
         job.source_for_sealed_entry(entry.entry_id).unwrap(),
         frozen,
         FileTransferProgress {
+            repair: None,
             prefix_cache: Some((&checkpoint, offer.structural_digest)),
             completed_plaintext_bytes: &mut first_completed,
             total_plaintext_bytes: entry.plaintext_size,
@@ -272,6 +280,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
         source,
         frozen,
         FileTransferProgress {
+            repair: None,
             prefix_cache: Some((&checkpoint, offer.structural_digest)),
             completed_plaintext_bytes: &mut resumed_completed,
             total_plaintext_bytes: entry.plaintext_size,
@@ -845,6 +854,7 @@ async fn deferred_digest_reads_one_source_stream_and_preserves_resume_and_reuse(
             source,
             EntryEncodingV2::Zstd,
             FileTransferProgress {
+                repair: None,
                 prefix_cache: None,
                 completed_plaintext_bytes: &mut completed,
                 total_plaintext_bytes: size as u64,
@@ -968,21 +978,33 @@ impl StagedFile {
     }
 
     async fn interrupted(bytes: &[u8], blocks: usize, complete: bool) -> Self {
-        use envoix_protocol::manifest_v2_frames::{CancelScopeV2, CancelV2};
         let mut staged = Self::new(bytes, 0, false).await;
-        let mut sink = staged.reopen().await.unwrap();
-        let identity = staged.ledger.identity;
+        let sink = staged.reopen().await.unwrap();
+        staged
+            .interrupt_after(sink, bytes, 0..blocks, complete)
+            .await;
+        staged
+    }
+
+    async fn interrupt_after(
+        &mut self,
+        mut sink: LocalDestinationProviderV2,
+        bytes: &[u8],
+        indices: std::ops::Range<usize>,
+        complete: bool,
+    ) {
+        use envoix_protocol::manifest_v2_frames::{CancelScopeV2, CancelV2};
+        let identity = self.ledger.identity;
         let (sender, mut receiver) = connection_pair();
-        let start = staged.ledger.entries[0].start.unwrap();
+        receiver.repair = !self.ledger.repairs.is_empty();
+        let start = self.ledger.entries[0].start.unwrap();
         sender
             .outgoing
             .send(ManifestV2Frame::EntryStart(start))
             .unwrap();
-        for (index, chunk) in bytes
-            .chunks(start.plaintext_block_bytes as usize)
-            .take(blocks)
-            .enumerate()
-        {
+        let block = start.plaintext_block_bytes as usize;
+        for index in indices {
+            let chunk = &bytes[index * block..((index + 1) * block).min(bytes.len())];
             sender
                 .outgoing
                 .send(ManifestV2Frame::EntryBlock(EntryBlockV2 {
@@ -1017,9 +1039,9 @@ impl StagedFile {
             }))
             .unwrap();
         let err = ManifestV2DataPlane::receive(
-            &staged.offer,
-            &mut staged.ledger,
-            &staged.store,
+            &self.offer,
+            &mut self.ledger,
+            &self.store,
             &mut sink,
             &mut receiver,
             &RecordingProgress::default(),
@@ -1031,8 +1053,7 @@ impl StagedFile {
             matches!(err, ManifestV2DataError::UnexpectedFrame(_)),
             "{err}"
         );
-        assert_eq!(staged.ledger.entries[0].completion.is_some(), complete);
-        staged
+        assert_eq!(self.ledger.entries[0].completion.is_some(), complete);
     }
 
     async fn damage(&self, offset: u64) {
@@ -1047,11 +1068,19 @@ impl StagedFile {
     }
 
     async fn reopen(&mut self) -> Result<LocalDestinationProviderV2, ManifestV2DataError> {
+        self.reopen_with_repair(false).await
+    }
+
+    async fn reopen_with_repair(
+        &mut self,
+        enabled: bool,
+    ) -> Result<LocalDestinationProviderV2, ManifestV2DataError> {
         self.ledger = self.store.load(self.ledger.identity).await?.unwrap();
         self.ledger.validate(&self.offer.manifest)?;
         let mut sink =
             LocalDestinationProviderV2::new(self.plan.clone(), self.offer.manifest.clone()).await?;
-        sink.reconcile_resume(&mut self.ledger, &self.store).await?;
+        sink.reconcile_resume_with_repair(&mut self.ledger, &self.store, enabled)
+            .await?;
         Ok(sink)
     }
 }
@@ -1227,4 +1256,223 @@ async fn changed_file_after_resume_cannot_inherit_the_validated_tree() {
     );
     staged.reopen().await.unwrap();
     assert_eq!(staged.ledger.entries[0].next_plaintext_block, 0);
+}
+
+#[tokio::test]
+async fn interrupted_repairs_revalidate_suffix_across_holes_and_commit_exact_tail_length() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let mut bytes = vec![0; 5 * block + 73];
+    for (index, chunk) in bytes.chunks_mut(block).enumerate() {
+        chunk.fill(20 + index as u8);
+    }
+    let mut staged = StagedFile::interrupted(&bytes, 6, true).await;
+    staged.damage(0).await;
+    staged.damage(2 * block as u64 + 4).await;
+    staged.reopen_with_repair(true).await.unwrap();
+    let expected = RepairBitmapV2 {
+        entry_id: 0,
+        first_block: 0,
+        verified: vec![0b11_1010],
+    };
+    assert_eq!(staged.ledger.repairs, std::slice::from_ref(&expected));
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 0);
+    assert!(staged.ledger.entries[0].repairing_completed);
+    assert!(
+        staged
+            .store
+            .load(staged.ledger.identity)
+            .await
+            .unwrap()
+            .unwrap()
+            .repairs
+            .is_empty()
+    );
+    // Crash before block zero is repaired. The suffix must be checked again.
+    let sink = staged.reopen_with_repair(true).await.unwrap();
+    assert_eq!(staged.ledger.repairs, [expected]);
+    staged.interrupt_after(sink, &bytes, 0..1, false).await;
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 2);
+    // A new damaged block appeared in an area once advertised as verified.
+    staged.damage(4 * block as u64 + 2).await;
+    let sink = staged.reopen_with_repair(true).await.unwrap();
+    assert_eq!(
+        staged.ledger.repairs,
+        [RepairBitmapV2 {
+            entry_id: 0,
+            first_block: 2,
+            verified: vec![0b1010]
+        }]
+    );
+    assert_eq!(
+        resume_plaintext_bytes(
+            &staged.offer.manifest,
+            &staged.ledger.resume_status(),
+            &staged.ledger.repairs
+        )
+        .unwrap(),
+        (3 * block + 73) as u64
+    );
+    staged.interrupt_after(sink, &bytes, 2..3, false).await;
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 4);
+    let sink = staged.reopen_with_repair(true).await.unwrap();
+    staged.interrupt_after(sink, &bytes, 4..5, true).await;
+    assert_eq!(staged.ledger.entries[0].plaintext_bytes, bytes.len() as u64);
+    staged.reopen_with_repair(true).await.unwrap();
+    assert!(staged.ledger.repairs.is_empty());
+    assert_eq!(
+        staged.ledger.entries[0].arbiter,
+        EntryArbiterV2::PayloadCompleteChosen
+    );
+    assert_eq!(fs::read(&staged.path).await.unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn interrupted_repair_can_downgrade_to_a_contiguous_peer() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let bytes = vec![77; 3 * block + 41];
+    let mut staged = StagedFile::interrupted(&bytes, 3, false).await;
+    staged.damage(block as u64).await;
+    staged.reopen_with_repair(true).await.unwrap();
+    assert_eq!(staged.ledger.repairs.len(), 1);
+    let sink = staged.reopen().await.unwrap();
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 1);
+    assert_eq!(staged.ledger.entries[0].block_hashes.len(), 1);
+    assert!(staged.ledger.repairs.is_empty());
+    assert_eq!(
+        fs::metadata(&staged.path).await.unwrap().len(),
+        block as u64
+    );
+    staged.interrupt_after(sink, &bytes, 1..4, true).await;
+    assert_eq!(fs::read(&staged.path).await.unwrap(), bytes);
+}
+
+#[tokio::test]
+async fn repair_rejects_bits_past_eof_and_cannot_be_forced_on_a_legacy_connection() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let bytes = vec![9; 2 * block + 5];
+    let mut staged = StagedFile::interrupted(&bytes, 3, true).await;
+    staged.damage(block as u64).await;
+    let mut sink = staged.reopen_with_repair(true).await.unwrap();
+    let mut invalid = staged.ledger.repairs.clone();
+    invalid[0].verified[0] |= 4;
+    assert!(
+        validate_repair_ranges(&staged.offer.manifest, staged.ledger.accept(), &invalid).is_err()
+    );
+    let (_sender, mut receiver) = connection_pair();
+    let result = ManifestV2DataPlane::receive(
+        &staged.offer,
+        &mut staged.ledger,
+        &staged.store,
+        &mut sink,
+        &mut receiver,
+        &RecordingProgress::default(),
+        &NoopManifestV2ResultGate,
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ManifestV2DataError::UnexpectedFrame(_))
+    ));
+}
+
+#[tokio::test]
+async fn compressed_repair_sends_only_holes_but_hashes_the_complete_stream() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("sample.txt");
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let bytes = vec![7; block * 5 + 39];
+    fs::write(&path, &bytes).await.unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Always).unwrap();
+    job.add_local_path(path).await.unwrap();
+    job.prepare_all().await.unwrap();
+    let offer = build_manifest_offer_v2(job.seal_for_send().unwrap().clone()).unwrap();
+    let entry = &offer.manifest.entries[0];
+    let identity = SenderDeliveryRecordV2::new(&offer).identity();
+    let map = RepairBitmapV2 {
+        entry_id: 0,
+        first_block: 1,
+        verified: vec![0b1_1010],
+    };
+    let plan = EntryPlanV2 {
+        entry_id: 0,
+        disposition: EntryDispositionV2::ReceivePayload,
+        next_plaintext_block: 1,
+    };
+    let mut connection = CapturingConnection::default();
+    let resumed = block as u64 + verified_suffix_bytes(entry, 1, Some(&map));
+    let mut completed = resumed;
+    assert_eq!(resumed, (block * 3 + 39) as u64);
+    let result = send_file(
+        &mut connection,
+        identity,
+        entry,
+        plan,
+        job.source_for_sealed_entry(0).unwrap(),
+        EntryEncodingV2::Zstd,
+        FileTransferProgress {
+            prefix_cache: None,
+            repair: Some(&map),
+            completed_plaintext_bytes: &mut completed,
+            total_plaintext_bytes: entry.plaintext_size,
+            sink: &RecordingProgress::default(),
+            resumed_entry_bytes: resumed,
+        },
+    )
+    .await
+    .unwrap();
+    let sent: Vec<_> = connection
+        .sent
+        .iter()
+        .filter_map(|frame| match frame {
+            ManifestV2Frame::EntryBlock(block) => Some(block.block_index),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, [1, 3]);
+    assert_eq!(completed, bytes.len() as u64);
+    assert_eq!(
+        result.final_digest,
+        ContentDigestV2(*blake3::hash(&bytes).as_bytes())
+    );
+}
+
+#[tokio::test]
+async fn repair_conflict_does_not_reset_an_already_committed_deferred_digest() {
+    let bytes = b"original";
+    let mut staged = StagedFile::new(bytes, bytes.len(), true).await;
+    let digest = staged.ledger.entries[0].content_digest;
+    staged.damage(0).await;
+    let mut sink = staged.reopen().await.unwrap();
+    let (sender, mut receiver) = connection_pair();
+    sender
+        .outgoing
+        .send(ManifestV2Frame::EntryStart(
+            staged.ledger.entries[0].start.unwrap(),
+        ))
+        .unwrap();
+    sender
+        .outgoing
+        .send(ManifestV2Frame::EntryContentDigest(
+            EntryContentDigestFrameV2 {
+                identity: staged.ledger.identity,
+                entry_id: 0,
+                digest: ContentDigestV2([42; 32]),
+                decision: EntryDigestDecisionV2::Proposed,
+            },
+        ))
+        .unwrap();
+    let result = ManifestV2DataPlane::receive(
+        &staged.offer,
+        &mut staged.ledger,
+        &staged.store,
+        &mut sink,
+        &mut receiver,
+        &RecordingProgress::default(),
+        &NoopManifestV2ResultGate,
+    )
+    .await;
+    assert!(matches!(result, Err(ManifestV2DataError::DigestConflict)));
+    staged.reopen().await.unwrap();
+    assert_eq!(staged.ledger.entries[0].content_digest, digest);
+    assert!(staged.ledger.entries[0].repairing_completed);
 }

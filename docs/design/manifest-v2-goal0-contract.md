@@ -175,8 +175,10 @@ mutate or collapse sender entries.
 
 ## 5. Frozen frame family
 
-The ALPN is only `envoix/manifest/2`. No V1 ALPN is negotiated by the completed
-implementation. Frame tags are reserved in code:
+Peers prefer `envoix/manifest/2+repair1` and also advertise the original
+`envoix/manifest/2` on QUIC and native TLS. A native TLS peer without ALPN
+uses base v2. The negotiated extension permits one alternate response for
+data resume. Initial offers and delivery-only replays retain their framing.
 
 | Tag | Frame | Direction and canonical payload |
 |---:|---|---|
@@ -193,6 +195,7 @@ implementation. Frame tags are reserved in code:
 | 11 | `ResumeStatus` | R→S; durable entry boundaries plus the challenge MAC |
 | 12 | `Cancel` | Either direction; typed scope/reason without raw OS text |
 | 13 | `Error` | Either direction; #38 failure code, phase and optional entry ID |
+| 14 | `ResumeRepair` | R→S with repair1 only, ResumeStatus body followed by verified block maps |
 
 Every frame after Offer repeats `job_id` and `generation`. `attempt_id` is bound
 to the authenticated connection/session context instead of being duplicated in
@@ -241,6 +244,8 @@ ResumeRequest         = P || encoded_offer_length: u32 || encoded Offer
 ResumeStatus          = P || accept_body_digest: bytes32
                         || plan_revision: u32 || array<ResumeEntry>
                         || challenge_nonce: bytes32 || challenge_mac: bytes32
+ResumeRepair          = canonical ResumeStatus body || array<RepairBitmap>
+RepairBitmap          = entry_id: u32 || byte_count: u32 || verified_bytes
 ResumeEntry           = entry_id: u32 || arbiter: u8
                         || next_plaintext_block: u64
                         || optional<content_digest: bytes32>
@@ -282,6 +287,24 @@ frame. That first durably recorded payload frame is the implicit commitment:
 after it exists, the receiver rejects a plain Offer and requires an authenticated
 ResumeRequest. The fresh challenge and its MAC are folded into
 `ResumeRequest/ResumeStatus`.
+
+If both sides negotiated repair1 and an open payload has verified blocks
+beyond a gap, the receiver sends a single `ResumeRepair` in place of
+`ResumeStatus`. The same nonce, challenge response, Accept digest, entry
+order and generation checks apply. A receiver without gaps sends the base
+response. Bitmaps are ordered by strictly increasing entry ID, limited to
+10,000 entries and 1 MiB of bitmap bytes in total. Each nonempty bitmap
+starts at that entry's `next_plaintext_block`, least-significant bit first.
+Bit zero is clear, the last byte is nonzero, and no set bit may exceed the
+file's last block. Set bits identify rechecked plaintext that the sender
+can omit. Every other block from the boundary onwards is sent in order.
+
+Reconnecting discards the prior connection's skip decisions and checks
+the retained subtrees again. A repaired block and the verified run following
+it advance the durable boundary together. A legacy reconnect truncates
+at the first gap. The same fallback applies beyond the bitmap budget.
+Progress credits each verified block once, including a short last block.
+The final whole-file digest and save-before-delivery rules are unchanged.
 
 The receiver persists DeliveryProof before sending it and replays the same proof
 when a connection is lost. The sender enters Delivered only after validating and
@@ -522,7 +545,8 @@ Rules:
 6. `PayloadCompleteChosen` cannot later become reuse. A final size/digest
    mismatch retires that entry's payload checkpoints before failure.
 7. Reconnect repeats `EntryStart` with the same effective encoding and block
-   size. `ResumeStatus` returns only the next complete block and durable arbiter.
+   size. Base `ResumeStatus` reports a contiguous boundary and durable arbiter.
+   Negotiated `ResumeRepair` also describes verified blocks after that boundary.
 8. Ack loss replays the identical committed result/proof. A changed capability,
    digest, root name plan, result set, or generation fails closed.
 9. Network EOF does not cancel `FinalizingSave`; save is a receiver standing

@@ -72,8 +72,22 @@ impl TransferProtocol {
         }
     }
 
+    /// Server preference order. Legacy callers may keep using alpn().
+    pub fn supported_alpns(self) -> Vec<Vec<u8>> {
+        match self {
+            Self::ManifestV2 => vec![
+                manifest_v2::MANIFEST_V2_REPAIR_ALPN.to_vec(),
+                self.alpn().to_vec(),
+            ],
+        }
+    }
+
     pub fn from_alpn(alpn: &[u8]) -> Option<Self> {
-        (alpn == manifest_v2::MANIFEST_V2_ALPN).then_some(Self::ManifestV2)
+        matches!(
+            alpn,
+            manifest_v2::MANIFEST_V2_ALPN | manifest_v2::MANIFEST_V2_REPAIR_ALPN
+        )
+        .then_some(Self::ManifestV2)
     }
 }
 

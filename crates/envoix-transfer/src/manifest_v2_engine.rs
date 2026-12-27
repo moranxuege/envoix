@@ -19,8 +19,8 @@ use envoix_protocol::manifest_v2_frames::{
     EntryContentDigestFrameV2, EntryDigestDecisionV2, EntryDispositionV2, EntryEncodingV2,
     EntryResultKindV2, EntryResultV2, EntryStartV2, JobCompleteV2, JobGenerationV2,
     ManifestAcceptV2, ManifestV2Frame, ManifestV2FrameCodecError, ManifestV2FrameConnection,
-    ResumeEntryV2, ResumeRequestV2, ResumeStatusV2, canonical_manifest_v2_frame_body_digest,
-    encode_manifest_v2_frame,
+    RepairBitmapV2, ResumeEntryV2, ResumeRequestV2, ResumeStatusV2,
+    canonical_manifest_v2_frame_body_digest, encode_manifest_v2_frame,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -170,6 +170,8 @@ struct ReceiverEntryCheckpointV2 {
     completion: Option<EntryCompleteV2>,
     result: Option<EntryResultV2>,
     payload_retired: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    repairing_completed: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     block_hashes: Vec<[u8; blake3::OUT_LEN]>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -213,6 +215,9 @@ pub struct ReceiverDataPlaneLedgerV2 {
     accept: ManifestAcceptV2,
     accept_body_digest: ContentDigestV2,
     entries: Vec<ReceiverEntryCheckpointV2>,
+    // Never trust a persisted skip decision. Rebuild from local staging on every reconnect.
+    #[serde(skip)]
+    pub(crate) repairs: Vec<RepairBitmapV2>,
     sender_completion_set_digest: Option<ContentDigestV2>,
 }
 
@@ -264,6 +269,7 @@ impl ReceiverDataPlaneLedgerV2 {
                 completion: None,
                 result: None,
                 payload_retired: false,
+                repairing_completed: false,
                 block_hashes: Vec::new(),
                 last_block: None,
             })
@@ -275,6 +281,7 @@ impl ReceiverDataPlaneLedgerV2 {
             accept,
             accept_body_digest,
             entries,
+            repairs: Vec::new(),
             sender_completion_set_digest: None,
         })
     }
@@ -337,6 +344,7 @@ impl ReceiverDataPlaneLedgerV2 {
             let block_bytes = checkpoint.block_bytes();
             if block_bytes == 0
                 || block_bytes > u64::from(MAX_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES)
+                || checkpoint.repairing_completed && checkpoint.content_digest.is_none()
                 || matches!(entry.content_digest, EntryContentDigestV2::Known(expected) if checkpoint.content_digest != Some(expected))
                 || checkpoint.next_plaintext_block > entry.plaintext_size.div_ceil(block_bytes)
                 || checkpoint.plaintext_bytes
@@ -386,6 +394,21 @@ impl ReceiverDataPlaneLedgerV2 {
                 .collect(),
             challenge_nonce: [0; 32],
             challenge_mac: [0; 32],
+        }
+    }
+
+    /// Only a negotiated data reconnect may have nonempty repair maps.
+    pub fn resume_frame(&self, nonce: [u8; 32], mac: [u8; 32]) -> ManifestV2Frame {
+        let mut status = self.resume_status();
+        status.challenge_nonce = nonce;
+        status.challenge_mac = mac;
+        if self.repairs.is_empty() {
+            ManifestV2Frame::ResumeStatus(status)
+        } else {
+            ManifestV2Frame::ResumeRepair {
+                status,
+                bitmaps: self.repairs.clone(),
+            }
         }
     }
 
@@ -462,6 +485,7 @@ impl ReceiverDataPlaneLedgerV2 {
         &mut self,
         entry_id: u32,
         next_block: u64,
+        repair: Option<RepairBitmapV2>,
     ) -> Result<(), ManifestV2DataError> {
         let index = entry_id as usize;
         let checkpoint = self
@@ -484,11 +508,23 @@ impl ReceiverDataPlaneLedgerV2 {
             .ok_or(ManifestV2DataError::BlockOrder)?;
         checkpoint.arbiter = EntryArbiterV2::PayloadOpen;
         checkpoint.next_plaintext_block = next_block;
+        checkpoint.repairing_completed |= checkpoint.completion.is_some();
         checkpoint.completion = None;
-        checkpoint.payload_retired = next_block == 0;
+        checkpoint.payload_retired = next_block == 0 && repair.is_none();
+        let retained = if let Some(map) = repair {
+            let end = map
+                .last_verified()
+                .and_then(|last| last.checked_add(1))
+                .filter(|&end| end <= checkpoint.block_hashes.len() as u64)
+                .ok_or(ManifestV2DataError::BlockOrder)?;
+            self.repairs.push(map);
+            end
+        } else {
+            next_block
+        };
         checkpoint
             .block_hashes
-            .truncate(usize::try_from(next_block).unwrap_or(usize::MAX));
+            .truncate(usize::try_from(retained).unwrap_or(usize::MAX));
         checkpoint.last_block =
             checkpoint
                 .block_hashes
@@ -712,6 +748,20 @@ impl ManifestV2DataPlane {
     where
         C: ManifestV2FrameConnection,
     {
+        let (status, repairs) = Self::sender_reconnect(job, delivery_record, connection).await?;
+        if !repairs.is_empty() {
+            return Err(ManifestV2DataError::UnexpectedFrame(
+                "waiting for contiguous resume status",
+            ));
+        }
+        Ok(status)
+    }
+
+    async fn sender_reconnect<C: ManifestV2FrameConnection>(
+        job: &CanonicalTransferJob,
+        delivery_record: &SenderDeliveryRecordV2,
+        connection: &mut C,
+    ) -> Result<(ResumeStatusV2, Vec<RepairBitmapV2>), ManifestV2DataError> {
         let manifest = job.manifest().ok_or(ManifestV2DataError::JobNotSealed)?;
         let offer = build_manifest_offer_v2(manifest.clone()).map_err(|error| {
             ManifestV2DataError::Codec(ManifestV2FrameCodecError::Offer(error.to_string()))
@@ -750,8 +800,15 @@ impl ManifestV2DataPlane {
         connection
             .send_manifest_v2_frame(ManifestV2Frame::ResumeRequest(request))
             .await?;
-        let status = match connection.recv_manifest_v2_frame().await? {
-            ManifestV2Frame::ResumeStatus(status) => status,
+        let (status, repairs) = match connection.recv_manifest_v2_frame().await? {
+            ManifestV2Frame::ResumeStatus(status) => (status, Vec::new()),
+            ManifestV2Frame::ResumeRepair { status, bitmaps }
+                if connection.supports_repair()
+                    && delivery_record.phase() == SenderTransferPhaseV2::Transferring =>
+            {
+                status.validate_bitmaps(&bitmaps)?;
+                (status, bitmaps)
+            }
             _ => {
                 return Err(ManifestV2DataError::UnexpectedFrame(
                     "waiting for receiver resume status",
@@ -769,7 +826,11 @@ impl ManifestV2DataPlane {
         )
         .map_err(ManifestV2DataError::Delivery)?;
         validate_resume_status(manifest, delivery_record, &status)?;
-        Ok(status)
+        let accept = delivery_record
+            .accept()
+            .ok_or(ManifestV2DataError::AcceptMismatch)?;
+        validate_repair_ranges(manifest, accept, &repairs)?;
+        Ok((status, repairs))
     }
 
     pub async fn send<C>(
@@ -794,33 +855,33 @@ impl ManifestV2DataPlane {
             .save(delivery_record)
             .await
             .map_err(ManifestV2DataError::Delivery)?;
-        let (accept, resume_status) = if delivery_record.phase()
-            == SenderTransferPhaseV2::Transferring
-        {
-            progress.on_stage(TransferStage::ManifestOffer);
-            let status = Self::establish_sender_reconnect(job, delivery_record, connection).await?;
-            let mut accept = delivery_record.accept().cloned().ok_or_else(|| {
-                ManifestV2DataError::InvalidLedger("sender Accept is missing".into())
-            })?;
-            for (plan, resume) in accept.entry_plans.iter_mut().zip(&status.entries) {
-                plan.next_plaintext_block = resume.next_plaintext_block;
-                if resume.arbiter == EntryArbiterV2::ReuseChosen {
-                    plan.disposition = EntryDispositionV2::ReuseExisting;
+        let (accept, resume_status, repairs) =
+            if delivery_record.phase() == SenderTransferPhaseV2::Transferring {
+                progress.on_stage(TransferStage::ManifestOffer);
+                let (status, repairs) =
+                    Self::sender_reconnect(job, delivery_record, connection).await?;
+                let mut accept = delivery_record.accept().cloned().ok_or_else(|| {
+                    ManifestV2DataError::InvalidLedger("sender Accept is missing".into())
+                })?;
+                for (plan, resume) in accept.entry_plans.iter_mut().zip(&status.entries) {
+                    plan.next_plaintext_block = resume.next_plaintext_block;
+                    if resume.arbiter == EntryArbiterV2::ReuseChosen {
+                        plan.disposition = EntryDispositionV2::ReuseExisting;
+                    }
                 }
-            }
-            (accept, Some(status))
-        } else {
-            progress.on_stage(TransferStage::ManifestOffer);
-            connection
-                .send_manifest_v2_frame(ManifestV2Frame::Offer(offer.clone()))
-                .await?;
-            let accept = match connection.recv_manifest_v2_frame().await? {
-                ManifestV2Frame::Accept(accept) => accept,
-                _ => return Err(ManifestV2DataError::UnexpectedFrame("waiting for Accept")),
+                (accept, Some(status), repairs)
+            } else {
+                progress.on_stage(TransferStage::ManifestOffer);
+                connection
+                    .send_manifest_v2_frame(ManifestV2Frame::Offer(offer.clone()))
+                    .await?;
+                let accept = match connection.recv_manifest_v2_frame().await? {
+                    ManifestV2Frame::Accept(accept) => accept,
+                    _ => return Err(ManifestV2DataError::UnexpectedFrame("waiting for Accept")),
+                };
+                validate_accept(&offer, &accept)?;
+                (accept, None, Vec::new())
             };
-            validate_accept(&offer, &accept)?;
-            (accept, None)
-        };
         let accept_body_digest = match &resume_status {
             Some(_) => delivery_record.accept_body_digest().ok_or_else(|| {
                 ManifestV2DataError::InvalidLedger("sender Accept digest is missing".into())
@@ -845,7 +906,7 @@ impl ManifestV2DataPlane {
         let total_plaintext_bytes = manifest.totals.total_plaintext_bytes;
         let mut completed_plaintext_bytes = resume_status
             .as_ref()
-            .map(|status| resume_plaintext_bytes(manifest, status))
+            .map(|status| resume_plaintext_bytes(manifest, status, &repairs))
             .transpose()?
             .unwrap_or(0);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
@@ -903,6 +964,7 @@ impl ManifestV2DataPlane {
                         total_plaintext_bytes,
                         sink: progress,
                         resumed_entry_bytes,
+                        repair: repair_for(&repairs, entry.entry_id),
                         prefix_cache: Some((&prefix_path, accept_body_digest)),
                     },
                 )
@@ -964,8 +1026,18 @@ impl ManifestV2DataPlane {
         ledger.validate(&offer.manifest)?;
         let identity = ledger.identity;
         let total_plaintext_bytes = offer.manifest.totals.total_plaintext_bytes;
+        let status = ledger.resume_status();
+        if !ledger.repairs.is_empty() {
+            if !connection.supports_repair() {
+                return Err(ManifestV2DataError::UnexpectedFrame(
+                    "repair not negotiated",
+                ));
+            }
+            status.validate_bitmaps(&ledger.repairs)?;
+            validate_repair_ranges(&offer.manifest, ledger.accept(), &ledger.repairs)?;
+        }
         let mut completed_plaintext_bytes =
-            resume_plaintext_bytes(&offer.manifest, &ledger.resume_status())?;
+            resume_plaintext_bytes(&offer.manifest, &status, &ledger.repairs)?;
         progress.on_phase(ManifestV2ProgressPhase::Transferring);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
         let mut journal = store.begin_journal(ledger).await?;
@@ -1070,6 +1142,7 @@ impl ManifestV2DataPlane {
             update_completion_set(&mut completion_hasher, completion)?;
         }
         drop(journal);
+        ledger.repairs.clear();
         let sender_digest = match connection.recv_manifest_v2_frame().await? {
             ManifestV2Frame::JobComplete(complete) if complete.identity == identity => {
                 complete.sender_completion_set_digest
@@ -1219,6 +1292,7 @@ struct FileTransferProgress<'a> {
     total_plaintext_bytes: u64,
     sink: &'a dyn ManifestV2ProgressSink,
     resumed_entry_bytes: u64,
+    repair: Option<&'a RepairBitmapV2>,
     prefix_cache: Option<(&'a Path, ContentDigestV2)>,
 }
 
@@ -1331,7 +1405,10 @@ where
             prefix.push(&bytes).await;
             None
         };
-        if length > 0 && block_index >= plan.next_plaintext_block {
+        if length > 0
+            && block_index >= plan.next_plaintext_block
+            && !progress.repair.is_some_and(|map| map.contains(block_index))
+        {
             if !reuse_chosen {
                 let response = connection
                     .send_entry_block_or_recv_frame(EntryBlockV2 {
@@ -1532,9 +1609,18 @@ where
                     return Err(ManifestV2DataError::DigestConflict);
                 }
                 if ledger.entries[checkpoint_index].arbiter == EntryArbiterV2::PayloadOpen
+                    && !ledger.entries[checkpoint_index].repairing_completed
                     && sink.try_choose_reuse(entry, digest_frame.digest).await?
                 {
-                    let received_plaintext = ledger.entries[checkpoint_index].plaintext_bytes;
+                    let checkpoint = &ledger.entries[checkpoint_index];
+                    let received_plaintext = checkpoint
+                        .plaintext_bytes
+                        .checked_add(verified_suffix_bytes(
+                            entry,
+                            checkpoint.next_plaintext_block,
+                            repair_for(&ledger.repairs, entry.entry_id),
+                        ))
+                        .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
                     ledger.entries[checkpoint_index].arbiter = EntryArbiterV2::ReuseChosen;
                     ledger.entries[checkpoint_index].next_plaintext_block = 0;
                     ledger.entries[checkpoint_index].plaintext_bytes = 0;
@@ -1580,10 +1666,15 @@ where
                     .next_plaintext_block
                     .checked_add(1)
                     .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-                checkpoint.plaintext_bytes = block
-                    .plaintext_offset
-                    .checked_add(block.plaintext_length as u64)
-                    .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
+                if let Some(map) = repair_for(&ledger.repairs, entry.entry_id) {
+                    while map.contains(checkpoint.next_plaintext_block) {
+                        checkpoint.next_plaintext_block += 1;
+                    }
+                }
+                checkpoint.plaintext_bytes = checkpoint
+                    .next_plaintext_block
+                    .saturating_mul(checkpoint.block_bytes())
+                    .min(entry.plaintext_size);
                 journal
                     .append(&mut ledger.entries[checkpoint_index])
                     .await?;
@@ -1597,11 +1688,9 @@ where
                 if completion.identity != identity || completion.entry_id != entry.entry_id {
                     return Err(ManifestV2DataError::IdentityMismatch);
                 }
-                if set_or_equal_digest(
-                    &mut ledger.entries[checkpoint_index],
-                    completion.final_digest,
-                )
-                .is_err()
+                if ledger.entries[checkpoint_index]
+                    .content_digest
+                    .is_some_and(|digest| digest != completion.final_digest)
                 {
                     retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
                     return Err(ManifestV2DataError::DigestConflict);
@@ -1675,6 +1764,8 @@ where
             ledger.entries[checkpoint_index].arbiter = EntryArbiterV2::PayloadCompleteChosen;
         }
     }
+    // A completion-only digest becomes durable only after successful verification.
+    ledger.entries[checkpoint_index].content_digest = Some(final_digest);
     journal.append(&mut ledger.entries[checkpoint_index]).await
 }
 
@@ -1694,10 +1785,7 @@ where
     checkpoint.arbiter = EntryArbiterV2::PayloadOpen;
     checkpoint.next_plaintext_block = 0;
     checkpoint.plaintext_bytes = 0;
-    checkpoint.content_digest = match entry.content_digest {
-        EntryContentDigestV2::Known(digest) => Some(digest),
-        EntryContentDigestV2::Deferred => None,
-    };
+    // Retiring bytes must never undo a previously committed content identity.
     checkpoint.completion = None;
     journal
         .append(&mut ledger.entries[checkpoint_index])
@@ -1835,9 +1923,58 @@ fn validate_resume_status(
     Ok(())
 }
 
+fn validate_repair_ranges(
+    manifest: &ManifestV2,
+    accept: &ManifestAcceptV2,
+    repairs: &[RepairBitmapV2],
+) -> Result<(), ManifestV2DataError> {
+    for map in repairs {
+        let index = map.entry_id as usize;
+        let entry = manifest
+            .entries
+            .get(index)
+            .ok_or(ManifestV2DataError::EntryOrder)?;
+        let blocks = entry.plaintext_size.div_ceil(crate::block_tree::BLOCK);
+        if entry.kind != ManifestEntryKindV2::RegularFile
+            || accept
+                .entry_plans
+                .get(index)
+                .is_none_or(|plan| plan.disposition != EntryDispositionV2::ReceivePayload)
+            || map.last_verified().is_none_or(|last| last >= blocks)
+        {
+            return Err(ManifestV2DataError::BlockOrder);
+        }
+    }
+    Ok(())
+}
+
+fn repair_for(repairs: &[RepairBitmapV2], entry_id: u32) -> Option<&RepairBitmapV2> {
+    repairs
+        .binary_search_by_key(&entry_id, |map| map.entry_id)
+        .ok()
+        .map(|index| &repairs[index])
+}
+
+// The contiguous boundary moves across previously credited blocks. Only count
+// verified bytes beyond it, including the exact length of a short final block.
+fn verified_suffix_bytes(entry: &ManifestEntryV2, from: u64, map: Option<&RepairBitmapV2>) -> u64 {
+    let Some(map) = map else {
+        return 0;
+    };
+    let Some(last) = map.last_verified() else {
+        return 0;
+    };
+    let block = crate::block_tree::BLOCK;
+    (from.max(map.first_block)..=last)
+        .filter(|&index| map.contains(index))
+        .map(|index| (entry.plaintext_size - index * block).min(block))
+        .sum()
+}
+
 fn resume_plaintext_bytes(
     manifest: &ManifestV2,
     status: &ResumeStatusV2,
+    repairs: &[RepairBitmapV2],
 ) -> Result<u64, ManifestV2DataError> {
     manifest
         .entries
@@ -1846,6 +1983,13 @@ fn resume_plaintext_bytes(
         .try_fold(0_u64, |total, (entry, checkpoint)| {
             total
                 .checked_add(resume_entry_plaintext_bytes(entry, checkpoint)?)
+                .and_then(|bytes| {
+                    bytes.checked_add(verified_suffix_bytes(
+                        entry,
+                        checkpoint.next_plaintext_block,
+                        repair_for(repairs, entry.entry_id),
+                    ))
+                })
                 .ok_or(ManifestV2DataError::ArithmeticOverflow)
         })
 }

@@ -260,3 +260,135 @@ fn single_buffer_matches_v2_header_and_payload_layout() {
         assert_eq!(encode_manifest_v2_frame(&frame).unwrap(), expected);
     }
 }
+
+fn repair_status() -> ResumeStatusV2 {
+    frames()
+        .into_iter()
+        .find_map(|frame| match frame {
+            ManifestV2Frame::ResumeStatus(status) => Some(status),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn repair_status_extends_only_the_negotiated_frame_and_numbers_bits_from_the_hole() {
+    let status = repair_status();
+    let base = encode_manifest_v2_frame(&ManifestV2Frame::ResumeStatus(status.clone())).unwrap();
+    let map = RepairBitmapV2 {
+        entry_id: 1,
+        first_block: 1,
+        verified: vec![0b1000_0010, 0b101],
+    };
+    for block in 0..20 {
+        assert_eq!(map.contains(block), [2, 8, 9, 11].contains(&block));
+    }
+    assert_eq!(map.last_verified(), Some(11));
+    let frame = ManifestV2Frame::ResumeRepair {
+        status,
+        bitmaps: vec![map],
+    };
+    let wire = encode_manifest_v2_frame(&frame).unwrap();
+    assert_eq!(wire[6..8], 14_u16.to_be_bytes());
+    assert_eq!(wire[HEADER_BYTES..base.len()], base[HEADER_BYTES..]);
+    assert_eq!(
+        wire[base.len()..],
+        [0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 2, 0x82, 5]
+    );
+    assert_eq!(decode_manifest_v2_frame(&wire).unwrap(), frame);
+    let mut invalid = wire.clone();
+    invalid[6..8].copy_from_slice(&11_u16.to_be_bytes());
+    assert!(matches!(
+        decode_manifest_v2_frame(&invalid),
+        Err(ManifestV2FrameCodecError::TrailingBytes)
+    ));
+    for (index, value) in [
+        (base.len() + 3, 3),
+        (base.len() + 7, 0),
+        (base.len() + 7, 2),
+        (base.len() + 8, 1),
+        (base.len() + 12, 1),
+        (base.len() + 13, 0),
+    ] {
+        let mut invalid = wire.clone();
+        invalid[index] = value;
+        assert!(
+            decode_manifest_v2_frame(&invalid).is_err(),
+            "accepted change at {index}"
+        );
+    }
+}
+
+#[test]
+fn repair_bitmaps_reject_noncanonical_boundaries_order_and_excessive_sizes() {
+    let mut status = repair_status();
+    let map = RepairBitmapV2 {
+        entry_id: 1,
+        first_block: 1,
+        verified: vec![2],
+    };
+    assert!(status.validate_bitmaps(&[]).is_err());
+    for verified in [
+        vec![],
+        vec![0],
+        vec![1],
+        vec![2, 0],
+        vec![2; MAX_REPAIR_BITMAP_BYTES + 1],
+    ] {
+        assert!(
+            status
+                .validate_bitmaps(&[RepairBitmapV2 { verified, ..map }])
+                .is_err()
+        );
+    }
+    assert!(
+        status
+            .validate_bitmaps(&[map.clone(), map.clone()])
+            .is_err()
+    );
+    assert!(
+        status
+            .validate_bitmaps(&[RepairBitmapV2 {
+                first_block: 0,
+                ..map.clone()
+            }])
+            .is_err()
+    );
+    status.entries[0].entry_result = None;
+    status.entries[0].arbiter = EntryArbiterV2::PayloadOpen;
+    let other = RepairBitmapV2 {
+        entry_id: 0,
+        first_block: 0,
+        verified: vec![2],
+    };
+    assert!(
+        status
+            .validate_bitmaps(&[other.clone(), map.clone()])
+            .is_ok()
+    );
+    assert!(
+        status
+            .validate_bitmaps(&[map.clone(), other.clone()])
+            .is_err()
+    );
+    assert!(
+        status
+            .validate_bitmaps(&[
+                other,
+                RepairBitmapV2 {
+                    verified: vec![2; MAX_REPAIR_BITMAP_BYTES],
+                    ..map.clone()
+                }
+            ])
+            .is_err()
+    );
+    status.entries[1].next_plaintext_block = u64::MAX;
+    assert!(
+        status
+            .validate_bitmaps(&[RepairBitmapV2 {
+                first_block: u64::MAX,
+                ..map
+            }])
+            .is_err()
+    );
+}

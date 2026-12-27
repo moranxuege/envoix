@@ -678,7 +678,7 @@ pub(crate) async fn build_manifest_v2_accept_endpoint(
     candidates: &CandidateFilter,
     window: u32,
 ) -> Result<Endpoint, SessionError> {
-    let accepted_alpns = [TransferProtocol::ManifestV2.alpn().to_vec()];
+    let accepted_alpns = TransferProtocol::ManifestV2.supported_alpns();
     build_endpoint(
         Some(listen_addrs),
         identity,
@@ -700,7 +700,7 @@ pub(crate) async fn build_manifest_v2_advertising_accept_endpoint(
     candidates: &CandidateFilter,
     window: u32,
 ) -> Result<Endpoint, SessionError> {
-    let accepted_alpns = [TransferProtocol::ManifestV2.alpn().to_vec()];
+    let accepted_alpns = TransferProtocol::ManifestV2.supported_alpns();
     build_endpoint(
         Some(listen_addrs),
         identity,
@@ -877,7 +877,7 @@ pub(crate) async fn build_manifest_v2_hybrid_endpoint(
     window: u32,
     custom_transport: Arc<dyn CustomTransport>,
 ) -> Result<Endpoint, SessionError> {
-    let accepted_alpns = [TransferProtocol::ManifestV2.alpn().to_vec()];
+    let accepted_alpns = TransferProtocol::ManifestV2.supported_alpns();
     build_endpoint_with_secret(
         local_listen_addrs,
         secret_key,
@@ -982,6 +982,72 @@ mod tests {
     use iroh_base::CustomAddr;
 
     use super::*;
+
+    #[tokio::test]
+    async fn quic_negotiates_repair_only_with_two_capable_peers() {
+        use envoix_protocol::ManifestV2FrameConnection;
+        let protocol = TransferProtocol::ManifestV2;
+        let filter = CandidateFilter::from_lists(&["127.0.0.1".into()], &[]).unwrap();
+        for (new_client, new_server) in [(true, true), (true, false), (false, true)] {
+            let accepted = if new_server {
+                protocol.supported_alpns()
+            } else {
+                vec![protocol.alpn().to_vec()]
+            };
+            let server = build_endpoint(
+                Some(BindAddrs::single("127.0.0.1:0".parse().unwrap())),
+                &IdentityConfig::Ephemeral,
+                &accepted,
+                false,
+                &None,
+                false,
+                &filter,
+                DEFAULT_DATA_STREAM_WINDOW,
+            )
+            .await
+            .unwrap();
+            let client = build_dial_endpoint(
+                &IdentityConfig::Ephemeral,
+                &None,
+                false,
+                &filter,
+                DEFAULT_DATA_STREAM_WINDOW,
+            )
+            .await
+            .unwrap();
+            let accept = async { server.accept().await.unwrap().await.unwrap() };
+            let dial = async {
+                if new_client {
+                    let conn =
+                        crate::dial_peer_addr_for_protocol(client.clone(), server.addr(), protocol)
+                            .await
+                            .unwrap();
+                    assert_eq!(conn.supports_repair(), new_server);
+                    conn.connection.clone()
+                } else {
+                    client
+                        .connect(server.addr(), protocol.alpn())
+                        .await
+                        .unwrap()
+                }
+            };
+            let (outgoing, incoming) =
+                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    tokio::join!(dial, accept)
+                })
+                .await
+                .unwrap();
+            let expected = if new_server && new_client {
+                envoix_protocol::manifest_v2::MANIFEST_V2_REPAIR_ALPN
+            } else {
+                protocol.alpn()
+            };
+            assert_eq!(outgoing.alpn(), expected);
+            assert_eq!(incoming.alpn(), expected);
+            outgoing.close(VarInt::from_u32(0), b"done");
+            tokio::join!(client.close(), server.close());
+        }
+    }
 
     #[test]
     fn explicit_loopback_filter_scopes_dual_stack_binds() {

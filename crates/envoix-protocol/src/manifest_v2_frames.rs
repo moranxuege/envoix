@@ -22,6 +22,7 @@ const COMMON_PREFIX_BYTES: usize = 20;
 const DIGEST_BYTES: usize = 32;
 const NONCE_BYTES: usize = 32;
 const MAX_CONTROL_FRAME_BYTES: usize = MAX_MANIFEST_V2_ENCODED_BYTES;
+pub const MAX_REPAIR_BITMAP_BYTES: usize = 1024 * 1024;
 const ENTRY_BLOCK_FIXED_PAYLOAD_BYTES: usize = COMMON_PREFIX_BYTES + 4 + 8 + 8 + 4 + 4;
 const RESUME_REQUEST_FIXED_PAYLOAD_BYTES: usize =
     COMMON_PREFIX_BYTES + 4 + DIGEST_BYTES * 2 + NONCE_BYTES;
@@ -271,6 +272,68 @@ pub struct ResumeStatusV2 {
     pub challenge_mac: [u8; DIGEST_BYTES],
 }
 
+/// Verified suffix blocks relative to the first missing block in ResumeStatus.
+/// Bits are least-significant first. Missing and out-of-window bits mean send.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RepairBitmapV2 {
+    pub entry_id: u32,
+    pub first_block: u64,
+    pub verified: Vec<u8>,
+}
+
+impl RepairBitmapV2 {
+    pub fn contains(&self, block: u64) -> bool {
+        let Some(relative) = block.checked_sub(self.first_block) else {
+            return false;
+        };
+        usize::try_from(relative / 8)
+            .ok()
+            .and_then(|index| self.verified.get(index))
+            .is_some_and(|byte| byte & (1 << (relative % 8)) != 0)
+    }
+
+    pub fn last_verified(&self) -> Option<u64> {
+        let &last = self.verified.last().filter(|&&value| value != 0)?;
+        let width = (self.verified.len() as u64).checked_mul(8)? - u64::from(last.leading_zeros());
+        self.first_block.checked_add(width - 1)
+    }
+}
+
+impl ResumeStatusV2 {
+    /// Validate before both encoding and acting on a decoded or in-process map.
+    pub fn validate_bitmaps(
+        &self,
+        bitmaps: &[RepairBitmapV2],
+    ) -> Result<(), ManifestV2FrameCodecError> {
+        if bitmaps.is_empty() || bitmaps.len() > self.entries.len().min(MAX_MANIFEST_V2_ENTRIES) {
+            return Err(ManifestV2FrameCodecError::CountTooLarge);
+        }
+        let mut remaining = MAX_REPAIR_BITMAP_BYTES;
+        let mut previous = None;
+        for map in bitmaps {
+            let entry = self
+                .entries
+                .get(map.entry_id as usize)
+                .filter(|entry| entry.entry_id == map.entry_id)
+                .ok_or(ManifestV2FrameCodecError::InvalidEntryId)?;
+            if previous.is_some_and(|id| id >= map.entry_id)
+                || entry.arbiter != EntryArbiterV2::PayloadOpen
+                || entry.entry_result.is_some()
+                || entry.next_plaintext_block != map.first_block
+                || map.contains(map.first_block)
+                || map.last_verified().is_none()
+            {
+                return Err(ManifestV2FrameCodecError::InvalidRepairBitmap);
+            }
+            remaining = remaining
+                .checked_sub(map.verified.len())
+                .ok_or(ManifestV2FrameCodecError::FrameTooLarge)?;
+            previous = Some(map.entry_id);
+        }
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct CancelV2 {
     pub identity: JobGenerationV2,
@@ -300,6 +363,10 @@ pub enum ManifestV2Frame {
     DeliveryProof(DeliveryProofV2),
     ResumeRequest(ResumeRequestV2),
     ResumeStatus(ResumeStatusV2),
+    ResumeRepair {
+        status: ResumeStatusV2,
+        bitmaps: Vec<RepairBitmapV2>,
+    },
     Cancel(CancelV2),
     Error(ManifestErrorV2),
 }
@@ -338,6 +405,8 @@ pub enum ManifestV2FrameCodecError {
     InvalidRootId,
     #[error("Manifest v2 block shape is invalid")]
     InvalidBlock,
+    #[error("Manifest v2 repair bitmap is inconsistent with the resume boundary")]
+    InvalidRepairBitmap,
     #[error("Manifest v2 optional field tag is invalid")]
     InvalidOptional,
     #[error("Manifest v2 Cancel scope and entry disagree")]
@@ -352,6 +421,11 @@ pub enum ManifestV2FrameCodecError {
 
 #[async_trait]
 pub trait ManifestV2FrameConnection: Send {
+    /// True only when both endpoints negotiated the repair ALPN.
+    fn supports_repair(&self) -> bool {
+        false
+    }
+
     async fn send_manifest_v2_frame(&mut self, frame: ManifestV2Frame)
     -> Result<(), ProtocolError>;
 
@@ -542,6 +616,7 @@ fn frame_type(value: u16) -> Result<ManifestV2FrameType, ManifestV2FrameCodecErr
         11 => Ok(ManifestV2FrameType::ResumeStatus),
         12 => Ok(ManifestV2FrameType::Cancel),
         13 => Ok(ManifestV2FrameType::Error),
+        14 => Ok(ManifestV2FrameType::ResumeRepair),
         other => Err(ManifestV2FrameCodecError::UnknownFrameType(other)),
     }
 }
@@ -680,7 +755,8 @@ fn encode_payload(
             output.extend_from_slice(&value.challenge_nonce);
             Ok(ManifestV2FrameType::ResumeRequest)
         }
-        ManifestV2Frame::ResumeStatus(value) => {
+        ManifestV2Frame::ResumeStatus(value)
+        | ManifestV2Frame::ResumeRepair { status: value, .. } => {
             identity(output, value.identity)?;
             if value.challenge_nonce == [0; NONCE_BYTES] || value.challenge_mac == [0; DIGEST_BYTES]
             {
@@ -707,7 +783,18 @@ fn encode_payload(
             }
             output.extend_from_slice(&value.challenge_nonce);
             output.extend_from_slice(&value.challenge_mac);
-            Ok(ManifestV2FrameType::ResumeStatus)
+            if let ManifestV2Frame::ResumeRepair { bitmaps, .. } = frame {
+                value.validate_bitmaps(bitmaps)?;
+                count(output, bitmaps.len(), MAX_MANIFEST_V2_ENTRIES)?;
+                for map in bitmaps {
+                    u32_value(output, map.entry_id);
+                    count(output, map.verified.len(), MAX_REPAIR_BITMAP_BYTES)?;
+                    output.extend_from_slice(&map.verified);
+                }
+                Ok(ManifestV2FrameType::ResumeRepair)
+            } else {
+                Ok(ManifestV2FrameType::ResumeStatus)
+            }
         }
         ManifestV2Frame::Cancel(value) => {
             identity(output, value.identity)?;
@@ -861,7 +948,7 @@ fn decode_payload(
             }
             ManifestV2Frame::ResumeRequest(request)
         }
-        ManifestV2FrameType::ResumeStatus => {
+        ManifestV2FrameType::ResumeStatus | ManifestV2FrameType::ResumeRepair => {
             let identity = reader.identity()?;
             let accept_body_digest = reader.digest()?;
             let plan_revision = reader.u32()?;
@@ -906,7 +993,30 @@ fn decode_payload(
             {
                 return Err(ManifestV2FrameCodecError::InvalidChallenge);
             }
-            ManifestV2Frame::ResumeStatus(status)
+            if frame_type == ManifestV2FrameType::ResumeRepair {
+                let count = reader.count(status.entries.len())?;
+                let mut bitmaps = Vec::with_capacity(count);
+                let mut remaining = MAX_REPAIR_BITMAP_BYTES;
+                for _ in 0..count {
+                    let entry_id = reader.entry_id()?;
+                    let first_block = status
+                        .entries
+                        .get(entry_id as usize)
+                        .ok_or(ManifestV2FrameCodecError::InvalidEntryId)?
+                        .next_plaintext_block;
+                    let verified = reader.bytes(remaining)?;
+                    remaining -= verified.len();
+                    bitmaps.push(RepairBitmapV2 {
+                        entry_id,
+                        first_block,
+                        verified,
+                    });
+                }
+                status.validate_bitmaps(&bitmaps)?;
+                ManifestV2Frame::ResumeRepair { status, bitmaps }
+            } else {
+                ManifestV2Frame::ResumeStatus(status)
+            }
         }
         ManifestV2FrameType::Cancel => {
             let identity = reader.identity()?;

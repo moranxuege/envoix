@@ -3,6 +3,8 @@ use super::{ContentDigestV2, DestinationPlanErrorV2, ManifestV2DataError, fs};
 use crate::ReceiverBlockCheckpointV2;
 use crate::block_tree::{BLOCK, BlockTree, subtree};
 use blake3::hazmat::ChainingValue;
+use envoix_protocol::manifest_v2_frames::RepairBitmapV2;
+use std::collections::VecDeque;
 use std::fs::Metadata;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -74,6 +76,8 @@ impl Revision {
 
 pub(super) struct VerifiedBlocks {
     tree: BlockTree,
+    // Only populated for verified blocks beyond a gap on this connection.
+    suffix: VecDeque<(u64, ChainingValue)>,
     prefix: ChainingValue,
     pub(super) last: Option<ReceiverBlockCheckpointV2>,
     pub(super) revision: Revision,
@@ -83,6 +87,7 @@ impl VerifiedBlocks {
     pub(super) fn new(metadata: &Metadata) -> Self {
         Self {
             tree: BlockTree::default(),
+            suffix: VecDeque::new(),
             prefix: [0; blake3::OUT_LEN],
             last: None,
             revision: Revision::of(metadata),
@@ -91,6 +96,25 @@ impl VerifiedBlocks {
 
     pub(super) fn len(&self) -> u64 {
         self.tree.blocks()
+    }
+
+    pub(super) fn repair_bitmap(&self, entry_id: u32) -> Option<RepairBitmapV2> {
+        let &(last, _) = self.suffix.back()?;
+        let first_block = self.len();
+        let mut verified = vec![0; ((last - first_block) / 8 + 1) as usize];
+        for &(index, _) in &self.suffix {
+            let bit = index - first_block;
+            verified[(bit / 8) as usize] |= 1 << (bit % 8);
+        }
+        Some(RepairBitmapV2 {
+            entry_id,
+            first_block,
+            verified,
+        })
+    }
+
+    pub(super) fn has_suffix(&self) -> bool {
+        !self.suffix.is_empty()
     }
 
     fn push(&mut self, cv: ChainingValue) {
@@ -125,6 +149,13 @@ impl VerifiedBlocks {
         let index = self.len();
         let cv = subtree(index * BLOCK, bytes);
         self.push(cv);
+        while let Some(&(next, verified)) = self.suffix.front() {
+            if next != self.len() {
+                break;
+            }
+            self.suffix.pop_front();
+            self.push(verified);
+        }
         self.revision = Revision::of(metadata);
         self.last = Some(ReceiverBlockCheckpointV2 {
             index,
@@ -136,6 +167,8 @@ impl VerifiedBlocks {
     pub(super) async fn recover(
         file: &mut fs::File,
         hashes: &[ChainingValue],
+        committed: u64,
+        repair_budget: usize,
         stamp: Option<ContentDigestV2>,
         manifest: ContentDigestV2,
         entry: u32,
@@ -145,7 +178,9 @@ impl VerifiedBlocks {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
         let mut verified = Self::new(&metadata);
-        if let Some(stamp) = stamp {
+        if let Some(stamp) = stamp
+            && committed == hashes.len() as u64
+        {
             let (&last, earlier) = hashes.split_last().expect("non-empty block index");
             for &cv in earlier {
                 verified.tree.merge(cv);
@@ -158,15 +193,23 @@ impl VerifiedBlocks {
         }
         file.rewind().await?;
         let mut buffer = vec![0; BLOCK as usize];
-        for &expected in hashes {
-            let offset = verified.len() * BLOCK;
+        for (index, &expected) in hashes.iter().enumerate() {
+            let index = index as u64;
+            if index > verified.len() && (index - verified.len()) / 8 >= repair_budget as u64 {
+                break;
+            }
+            let offset = index * BLOCK;
             let len = (metadata.len() - offset).min(BLOCK) as usize;
             file.read_exact(&mut buffer[..len]).await?;
             let actual = subtree(offset, &buffer[..len]);
-            if actual != expected {
-                break;
+            // Never advance past a write that did not reach its journal line.
+            if actual == expected && index != committed {
+                if index == verified.len() {
+                    verified.push(actual);
+                } else {
+                    verified.suffix.push_back((index, actual));
+                }
             }
-            verified.push(actual);
         }
         verified.check_revision(&file.metadata().await?)?;
         Ok(verified)
@@ -195,24 +238,48 @@ mod tests {
         let digest = Some(ContentDigestV2(*blake3::hash(&bytes).as_bytes()));
         assert_eq!(state.digest(), digest);
         let stamp = state.last.unwrap().stamp;
-        let restored = VerifiedBlocks::recover(&mut file, &hashes, stamp, manifest, 0)
-            .await
-            .unwrap();
+        let restored = VerifiedBlocks::recover(
+            &mut file,
+            &hashes,
+            hashes.len() as u64,
+            0,
+            stamp,
+            manifest,
+            0,
+        )
+        .await
+        .unwrap();
         assert_eq!(restored.digest(), digest);
         assert_eq!(
             file.stream_position().await.unwrap(),
             if stamp.is_some() { 0 } else { metadata.len() }
         );
         // Changing the binding invalidates the stamp, even with identical data.
-        let restored = VerifiedBlocks::recover(&mut file, &hashes, stamp, manifest, 1)
-            .await
-            .unwrap();
+        let restored = VerifiedBlocks::recover(
+            &mut file,
+            &hashes,
+            hashes.len() as u64,
+            0,
+            stamp,
+            manifest,
+            1,
+        )
+        .await
+        .unwrap();
         assert_eq!(restored.digest(), digest);
         assert_eq!(file.stream_position().await.unwrap(), metadata.len());
         hashes[1][0] ^= 1;
-        let restored = VerifiedBlocks::recover(&mut file, &hashes, stamp, manifest, 0)
-            .await
-            .unwrap();
+        let restored = VerifiedBlocks::recover(
+            &mut file,
+            &hashes,
+            hashes.len() as u64,
+            0,
+            stamp,
+            manifest,
+            0,
+        )
+        .await
+        .unwrap();
         assert_eq!(restored.len(), 1);
         assert_eq!(restored.digest(), None);
     }
