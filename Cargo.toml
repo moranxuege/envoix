@@ -43,7 +43,7 @@ async-trait = "0.1"
 anyhow = "1"
 if-addrs = "0.13"
 ipnet = "2"
-maxminddb = "0.29"
+maxminddb = "0.31"
 base64 = "0.22"
 qrcode = { version = "0.14", default-features = false }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
