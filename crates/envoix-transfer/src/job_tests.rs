@@ -589,10 +589,24 @@ async fn oversized_directory_stops_at_its_boundary_before_sorting_a_partial_list
     let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
     job.add_local_path(dir.path().to_owned()).await.unwrap();
     let selection = &job.selections[0];
-    let exact = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 4).await;
+    let exact = enumerate_local_selection(
+        selection,
+        job.job_id,
+        job.schema_version,
+        &mut HashSet::new(),
+        4,
+    )
+    .await;
     assert_eq!(exact.entries.len(), 4);
     assert!(exact.issues.is_empty());
-    let short = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 3).await;
+    let short = enumerate_local_selection(
+        selection,
+        job.job_id,
+        job.schema_version,
+        &mut HashSet::new(),
+        3,
+    )
+    .await;
     assert_eq!(
         short.entries.len(),
         1,
@@ -606,12 +620,136 @@ async fn oversized_directory_stops_at_its_boundary_before_sorting_a_partial_list
     let first = dir.path().join("a");
     fs::create_dir(&first).await.unwrap();
     fs::write(first.join("nested"), b"bytes").await.unwrap();
-    let queued = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 5).await;
+    let queued = enumerate_local_selection(
+        selection,
+        job.job_id,
+        job.schema_version,
+        &mut HashSet::new(),
+        5,
+    )
+    .await;
     assert_eq!(queued.entries.len(), 2);
     assert_eq!(queued.issues.len(), 1);
     assert_eq!(queued.issues[0].relative_components, ["a"]);
     assert_eq!(queued.issues[0].kind, SourceIssueKind::EntryLimit);
-    let none = enumerate_local_selection(selection, job.job_id, &mut HashSet::new(), 0).await;
+    let none = enumerate_local_selection(
+        selection,
+        job.job_id,
+        job.schema_version,
+        &mut HashSet::new(),
+        0,
+    )
+    .await;
     assert!(none.entries.is_empty());
     assert_eq!(none.issues[0].kind, SourceIssueKind::EntryLimit);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn same_size_same_mtime_replacement_is_rejected_by_every_source_reader() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("current");
+    let other = dir.path().join("replacement");
+    fs::write(&path, b"original").await.unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    job.add_local_path(path.clone()).await.unwrap();
+    job.prepare_all().await.unwrap();
+    let id = job.list_roots()[0].item_id;
+    let mut sealed = job.clone();
+    sealed.seal_for_send().unwrap();
+    let store = TransferJobStore::new(dir.path().join("jobs"));
+    store.save(&sealed).await.unwrap();
+    let source = sealed.source_for_sealed_entry(0).unwrap();
+    let opened = source.open().await.unwrap();
+
+    let modified = opened.metadata().await.unwrap().modified().unwrap();
+    fs::write(&other, b"replaced").await.unwrap();
+    std::fs::File::open(&other)
+        .unwrap()
+        .set_modified(modified)
+        .unwrap();
+    fs::rename(&other, &path).await.unwrap();
+    assert_eq!(
+        fs::metadata(&path).await.unwrap().modified().unwrap(),
+        modified
+    );
+    assert!(matches!(
+        source.verify_unchanged().await,
+        Err(TransferJobError::SourceChanged)
+    ));
+    let restored = store.load(sealed.job_id()).await.unwrap().unwrap();
+    let rebound = restored.source_for_sealed_entry(0).unwrap();
+    assert!(matches!(
+        rebound.open().await,
+        Err(TransferJobError::SourceChanged)
+    ));
+    assert!(matches!(
+        job.hash_entry(id).await,
+        Err(TransferJobError::SourceChanged)
+    ));
+    assert_eq!(job.content_digest_for_item(id), None);
+    let cache = dir.path().join("cache");
+    fs::create_dir(&cache).await.unwrap();
+    assert!(matches!(
+        job.snapshot_files(&cache).await,
+        Err(TransferJobError::SourceChanged)
+    ));
+    assert!(
+        fs::read_dir(cache)
+            .await
+            .unwrap()
+            .next_entry()
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(fs::read(path).await.unwrap(), b"replaced");
+}
+
+#[tokio::test]
+async fn existing_job_fingerprints_survive_reload_without_rewriting_the_offer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("original.txt");
+    let bytes = b"queued before the update";
+    fs::write(&path, bytes).await.unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    job.add_local_path(path).await.unwrap();
+    job.prepare_all().await.unwrap();
+    let sealed = job.seal_for_send().unwrap().clone();
+    job.schema_version = 1;
+    for binding in job.source_bindings.values_mut() {
+        binding.fingerprint.canonical_path_digest =
+            *blake3::hash(binding.path.as_os_str().as_encoded_bytes()).as_bytes();
+    }
+    let store = TransferJobStore::new(dir.path().join("jobs"));
+    store.save(&job).await.unwrap();
+    let mut restored = store.load(job.job_id()).await.unwrap().unwrap();
+    let digest = ContentDigestV2(*blake3::hash(bytes).as_bytes());
+    assert_eq!(
+        restored
+            .source_for_sealed_entry(0)
+            .unwrap()
+            .hash()
+            .await
+            .unwrap(),
+        digest
+    );
+    let cache = dir.path().join("cache");
+    fs::create_dir(&cache).await.unwrap();
+    restored.snapshot_files(&cache).await.unwrap();
+    assert_eq!(restored.manifest(), Some(&sealed));
+    assert_eq!(
+        restored
+            .source_for_sealed_entry(0)
+            .unwrap()
+            .hash()
+            .await
+            .unwrap(),
+        digest
+    );
+    restored.schema_version = u16::MAX;
+    assert!(matches!(
+        restored.validate_durable(),
+        Err(TransferJobError::UnsupportedSchema(_))
+    ));
 }

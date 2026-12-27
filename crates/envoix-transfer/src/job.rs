@@ -19,7 +19,8 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use unicode_normalization::UnicodeNormalization;
 
-const TRANSFER_JOB_SCHEMA_VERSION: u16 = 1;
+const LEGACY_JOB_SCHEMA_VERSION: u16 = 1;
+const TRANSFER_JOB_SCHEMA_VERSION: u16 = 2;
 const FIRST_SELECTION_REVISION: u64 = 1;
 const FIRST_GENERATION: u32 = 1;
 const FIRST_SOURCE_ITEM_ID: u64 = 1;
@@ -170,6 +171,7 @@ pub struct PreparedFileSource {
     pub(crate) bytes_read: std::sync::Arc<std::sync::atomic::AtomicU64>,
     #[cfg(test)]
     pub(crate) opens: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    schema_version: u16,
     path: PathBuf,
     fingerprint: SourceFingerprint,
 }
@@ -184,12 +186,44 @@ impl fmt::Debug for PreparedFileSource {
 }
 
 impl PreparedFileSource {
+    fn from_binding(
+        binding: &LocalSourceBinding,
+        schema_version: u16,
+        expected_digest: Option<ContentDigestV2>,
+    ) -> Self {
+        Self {
+            expected_digest,
+            #[cfg(test)]
+            bytes_read: Default::default(),
+            #[cfg(test)]
+            opens: Default::default(),
+            schema_version,
+            path: binding.path.clone(),
+            fingerprint: binding.fingerprint.clone(),
+        }
+    }
+
     pub async fn open(&self) -> Result<fs::File, TransferJobError> {
-        verify_source_fingerprint(&self.path, &self.fingerprint).await?;
+        self.open_with_metadata().await.map(|(file, _)| file)
+    }
+
+    pub(crate) async fn open_with_metadata(
+        &self,
+    ) -> Result<(fs::File, std::fs::Metadata), TransferJobError> {
+        // Check the handle that supplies the bytes. A path check followed by
+        // a separate open could read a different file after replacement.
+        let (file, metadata) = match crate::local_file::open_read_only(&self.path, false).await {
+            Ok(pair) => pair,
+            Err(error) => {
+                self.verify_unchanged().await?;
+                return Err(error.into());
+            }
+        };
+        self.check_metadata(&metadata)?;
         #[cfg(test)]
         self.opens
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        Ok(fs::File::open(&self.path).await?)
+        Ok((file, metadata))
     }
 
     pub async fn hash(&self) -> Result<ContentDigestV2, TransferJobError> {
@@ -203,12 +237,28 @@ impl PreparedFileSource {
             }
             hasher.update(&buffer[..read]);
         }
-        verify_source_fingerprint(&self.path, &self.fingerprint).await?;
-        Ok(ContentDigestV2(*hasher.finalize().as_bytes()))
+        self.verify_unchanged().await?;
+        let digest = ContentDigestV2(*hasher.finalize().as_bytes());
+        if self
+            .expected_digest
+            .is_some_and(|expected| expected != digest)
+        {
+            return Err(TransferJobError::SourceChanged);
+        }
+        Ok(digest)
     }
 
     pub async fn verify_unchanged(&self) -> Result<(), TransferJobError> {
-        verify_source_fingerprint(&self.path, &self.fingerprint).await
+        self.check_metadata(&fs::symlink_metadata(&self.path).await?)
+    }
+
+    fn check_metadata(&self, metadata: &std::fs::Metadata) -> Result<(), TransferJobError> {
+        if !metadata.is_file()
+            || fingerprint(&self.path, metadata, self.schema_version) != self.fingerprint
+        {
+            return Err(TransferJobError::SourceChanged);
+        }
+        Ok(())
     }
 }
 
@@ -749,6 +799,7 @@ impl CanonicalTransferJob {
             let outcome = enumerate_local_selection(
                 selection,
                 self.job_id,
+                self.schema_version,
                 &mut occupied_ids,
                 remaining_entries,
             )
@@ -881,7 +932,6 @@ impl CanonicalTransferJob {
         let binding = self
             .source_bindings
             .get(&item_id)
-            .cloned()
             .ok_or(TransferJobError::UnknownItem(item_id))?;
         let entry_index = self
             .inventory
@@ -891,19 +941,12 @@ impl CanonicalTransferJob {
         if self.inventory[entry_index].kind != ManifestEntryKindV2::RegularFile {
             return Err(TransferJobError::NotRegularFile);
         }
-        verify_fingerprint(&binding).await?;
-        let mut file = fs::File::open(&binding.path).await?;
-        let mut hasher = blake3::Hasher::new();
-        let mut buffer = vec![0_u8; HASH_READ_BUFFER_BYTES];
-        loop {
-            let read = file.read(&mut buffer).await?;
-            if read == 0 {
-                break;
-            }
-            hasher.update(&buffer[..read]);
-        }
-        verify_fingerprint(&binding).await?;
-        let digest = ContentDigestV2(*hasher.finalize().as_bytes());
+        let source = PreparedFileSource::from_binding(
+            binding,
+            self.schema_version,
+            self.inventory[entry_index].digest,
+        );
+        let digest = source.hash().await?;
         self.inventory[entry_index].digest = Some(digest);
         if self.lifecycle != JobLifecycle::Sealed {
             self.bump_revision()?;
@@ -931,10 +974,11 @@ impl CanonicalTransferJob {
             .source_bindings
             .get(&item_id)
             .ok_or(TransferJobError::UnknownItem(item_id))?;
-        verify_fingerprint(binding).await?;
-        let mut file = fs::File::open(&binding.path).await?;
+        let source = PreparedFileSource::from_binding(binding, self.schema_version, None);
+        let mut file = source.open().await?;
         let mut sample = vec![0_u8; limit];
         let read = file.read(&mut sample).await?;
+        source.verify_unchanged().await?;
         sample.truncate(read);
         Ok(sample)
     }
@@ -1034,12 +1078,9 @@ impl CanonicalTransferJob {
                 .source_bindings
                 .get(&entry.item_id)
                 .ok_or(TransferJobError::UnknownItem(entry.item_id))?;
-            verify_fingerprint(binding).await?;
-            let mut source = fs::File::open(&binding.path).await?;
-            let metadata = source.metadata().await?;
-            if !metadata.is_file() || fingerprint(&binding.path, &metadata) != binding.fingerprint {
-                return Err(TransferJobError::SourceChanged);
-            }
+            let original =
+                PreparedFileSource::from_binding(binding, self.schema_version, entry.digest);
+            let mut source = original.open().await?;
             let path = directory.join(entry.item_id.0.to_string());
             let mut target = fs::File::create_new(&path).await?;
             let mut remaining = entry.plaintext_size;
@@ -1057,9 +1098,13 @@ impl CanonicalTransferJob {
             if entry.digest.is_some_and(|expected| expected != digest) {
                 return Err(TransferJobError::SourceChanged);
             }
-            verify_fingerprint(binding).await?;
+            original.verify_unchanged().await?;
             drop(target);
-            let snapshot = fingerprint(&path, &fs::metadata(&path).await?);
+            let snapshot = fingerprint(
+                &path,
+                &fs::symlink_metadata(&path).await?,
+                self.schema_version,
+            );
             replacements.push((index, path, snapshot, digest));
         }
         if self.lifecycle == JobLifecycle::ReadyToSend && !replacements.is_empty() {
@@ -1123,15 +1168,11 @@ impl CanonicalTransferJob {
             .source_bindings
             .get(&entry.item_id)
             .ok_or(TransferJobError::UnknownItem(entry.item_id))?;
-        Ok(PreparedFileSource {
-            expected_digest: entry.digest,
-            #[cfg(test)]
-            bytes_read: Default::default(),
-            #[cfg(test)]
-            opens: Default::default(),
-            path: binding.path.clone(),
-            fingerprint: binding.fingerprint.clone(),
-        })
+        Ok(PreparedFileSource::from_binding(
+            binding,
+            self.schema_version,
+            entry.digest,
+        ))
     }
 
     pub fn seal_for_send(&mut self) -> Result<&ManifestV2, TransferJobError> {
@@ -1228,7 +1269,10 @@ impl CanonicalTransferJob {
     }
 
     pub fn validate_durable(&self) -> Result<(), TransferJobError> {
-        if self.schema_version != TRANSFER_JOB_SCHEMA_VERSION {
+        if !matches!(
+            self.schema_version,
+            LEGACY_JOB_SCHEMA_VERSION | TRANSFER_JOB_SCHEMA_VERSION
+        ) {
             return Err(TransferJobError::UnsupportedSchema(self.schema_version));
         }
         if self.job_id.0 == [0; 16]
@@ -1665,6 +1709,7 @@ struct EnumerationOutcome {
 async fn enumerate_local_selection(
     selection: &SourceSelection,
     job_id: JobIdV2,
+    schema_version: u16,
     occupied_ids: &mut HashSet<SourceItemId>,
     entry_budget: usize,
 ) -> EnumerationOutcome {
@@ -1746,7 +1791,7 @@ async fn enumerate_local_selection(
         let canonical_path = fs::canonicalize(&path)
             .await
             .unwrap_or_else(|_| path.clone());
-        let fingerprint = fingerprint(&canonical_path, &metadata);
+        let fingerprint = fingerprint(&canonical_path, &metadata, schema_version);
         let kind = if metadata.is_dir() {
             ManifestEntryKindV2::Directory
         } else {
@@ -1955,7 +2000,21 @@ fn modified_unix_nanos(metadata: &std::fs::Metadata) -> Option<u64> {
         .and_then(|duration| u64::try_from(duration.as_nanos()).ok())
 }
 
-fn fingerprint(path: &Path, metadata: &std::fs::Metadata) -> SourceFingerprint {
+fn fingerprint(
+    path: &Path,
+    metadata: &std::fs::Metadata,
+    schema_version: u16,
+) -> SourceFingerprint {
+    // A v1 record only bound the path. Keep its original comparison on
+    // reload instead of blessing a potentially changed object as the original.
+    let mut hash = if schema_version == LEGACY_JOB_SCHEMA_VERSION {
+        blake3::Hasher::new()
+    } else {
+        let mut hash = blake3::Hasher::new_derive_key("envoix/local-source/v2");
+        crate::local_file::bind_object_revision(&mut hash, metadata);
+        hash
+    };
+    hash.update(path.as_os_str().as_encoded_bytes());
     SourceFingerprint {
         plaintext_size: if metadata.is_file() {
             metadata.len()
@@ -1963,23 +2022,8 @@ fn fingerprint(path: &Path, metadata: &std::fs::Metadata) -> SourceFingerprint {
             0
         },
         modified_unix_nanos: modified_unix_nanos(metadata),
-        canonical_path_digest: *blake3::hash(path.as_os_str().as_encoded_bytes()).as_bytes(),
+        canonical_path_digest: *hash.finalize().as_bytes(),
     }
-}
-
-async fn verify_fingerprint(binding: &LocalSourceBinding) -> Result<(), TransferJobError> {
-    verify_source_fingerprint(&binding.path, &binding.fingerprint).await
-}
-
-async fn verify_source_fingerprint(
-    path: &Path,
-    expected: &SourceFingerprint,
-) -> Result<(), TransferJobError> {
-    let metadata = fs::symlink_metadata(path).await?;
-    if metadata.file_type().is_symlink() || fingerprint(path, &metadata) != *expected {
-        return Err(TransferJobError::SourceChanged);
-    }
-    Ok(())
 }
 
 fn issue_kind(error: &std::io::Error) -> SourceIssueKind {

@@ -36,19 +36,7 @@ pub(super) fn source_key(
         .update(&BLOCK.to_le_bytes())
         .update(&metadata.len().to_le_bytes())
         .update(&modified.as_nanos().to_le_bytes());
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        hash.update(&metadata.dev().to_le_bytes())
-            .update(&metadata.ino().to_le_bytes())
-            .update(&metadata.ctime().to_le_bytes())
-            .update(&metadata.ctime_nsec().to_le_bytes());
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        hash.update(&metadata.creation_time().to_le_bytes());
-    }
+    crate::local_file::bind_object_revision(&mut hash, metadata);
     Some(*hash.finalize().as_bytes())
 }
 

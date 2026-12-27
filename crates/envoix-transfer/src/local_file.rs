@@ -5,6 +5,26 @@ use std::io;
 use std::path::Path;
 use tokio::fs;
 
+/// Bind the local file version to a path fingerprint or disposable subtree
+/// cache key. Neither includes a handle or inode in the wire manifest.
+pub(crate) fn bind_object_revision(hash: &mut blake3::Hasher, metadata: &Metadata) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        hash.update(&metadata.dev().to_le_bytes())
+            .update(&metadata.ino().to_le_bytes())
+            .update(&metadata.ctime().to_le_bytes())
+            .update(&metadata.ctime_nsec().to_le_bytes());
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        hash.update(&metadata.creation_time().to_le_bytes());
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (hash, metadata);
+}
+
 pub(crate) async fn open_private(path: &Path, create: bool) -> io::Result<(fs::File, Metadata)> {
     let mut options = fs::OpenOptions::new();
     options.write(true).create(create).truncate(false);

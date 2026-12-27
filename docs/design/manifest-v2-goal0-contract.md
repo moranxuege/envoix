@@ -54,13 +54,18 @@ and verified.
 
 ## 3. Canonical durable model
 
-`CanonicalTransferJobV1` is version 1 of the new local durable schema. The `V1`
-suffix does not mean Manifest v1 and grants no legacy compatibility.
+New sender records use local schema 2. This version is independent of the
+Manifest wire protocol. The local path fingerprint also binds device, inode
+and change time on Unix or creation time on Windows. Readers check the opened
+regular file and recheck the path after reading. These checks detect common
+changes without locking the file or reading it twice. They cannot detect all
+changes on filesystems with coarse or reused metadata. Schema 1 jobs keep
+their original path, length and modification-time checks and sealed offers.
 
 Sender-owned record:
 
 ```text
-schema_version: u16 = 1
+schema_version: u16 = 2
 job_id: [u8; 16]                 // non-zero random identity
 selection_revision: u64
 compression_policy: Never | Always | Smart

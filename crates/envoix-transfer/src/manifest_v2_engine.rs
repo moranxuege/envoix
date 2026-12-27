@@ -1391,15 +1391,14 @@ where
         return Ok(completion);
     }
 
-    let mut file = source.open().await?;
+    let (mut file, metadata) = source.open_with_metadata().await?;
     // Always retain the final block for the BLAKE3 root operation, even
     // when the receiver committed every block before losing the connection.
     let non_final = entry.plaintext_size.saturating_sub(1) / u64::from(block_bytes);
     let mut prefix = sender_prefix::Prefix::empty();
     if non_final > 0
         && let Some((path, accept)) = progress.prefix_cache
-        && let Some(key) =
-            sender_prefix::source_key(accept, entry.entry_id, &file.metadata().await?)
+        && let Some(key) = sender_prefix::source_key(accept, entry.entry_id, &metadata)
     {
         let repair_end = progress
             .repair
