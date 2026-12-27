@@ -1576,3 +1576,32 @@ async fn resume_admission_never_credits_missing_or_damaged_blocks_and_remains_re
         0
     );
 }
+
+#[tokio::test]
+async fn finalization_rechecks_a_recovered_completion_before_publish() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let bytes = vec![0x35; 2 * block + 47];
+    let mut staged = StagedFile::interrupted(&bytes, 3, true).await;
+    let mut sink = staged.reopen_with_repair(true).await.unwrap();
+    let verified = [VerifiedEntryV2 {
+        entry_id: 0,
+        final_digest: staged.ledger.entries[0].content_digest,
+        completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+    }];
+    staged.damage(block as u64).await;
+    assert!(matches!(
+        sink.commit_job(&staged.offer.manifest, &verified).await,
+        Err(ManifestV2DataError::FinalMismatch)
+    ));
+    let target = staged.plan.target_path_for_root(0).unwrap();
+    assert!(!target.exists());
+    let sink = staged.reopen_with_repair(true).await.unwrap();
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 1);
+    assert_eq!(staged.ledger.repairs[0].last_verified(), Some(2));
+    staged.interrupt_after(sink, &bytes, 1..2, true).await;
+    let mut sink = staged.reopen().await.unwrap();
+    sink.commit_job(&staged.offer.manifest, &verified)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(target).await.unwrap(), bytes);
+}

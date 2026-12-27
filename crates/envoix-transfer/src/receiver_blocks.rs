@@ -41,10 +41,17 @@ impl Revision {
         }
     }
 
+    pub(super) fn check(&self, metadata: &Metadata) -> Result<(), ManifestV2DataError> {
+        if *self != Self::of(metadata) {
+            return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+        }
+        Ok(())
+    }
+
     // This is a local stale-cache detector. Only trust durable stamps where
     // both identity and a high-resolution change time are available.
     #[cfg(unix)]
-    fn stamp(
+    pub(super) fn stamp(
         &self,
         manifest: ContentDigestV2,
         entry: u32,
@@ -69,7 +76,12 @@ impl Revision {
     }
 
     #[cfg(not(unix))]
-    fn stamp(&self, _: ContentDigestV2, _: u32, _: ChainingValue) -> Option<ContentDigestV2> {
+    pub(super) fn stamp(
+        &self,
+        _: ContentDigestV2,
+        _: u32,
+        _: ChainingValue,
+    ) -> Option<ContentDigestV2> {
         None
     }
 }
@@ -130,13 +142,6 @@ impl VerifiedBlocks {
 
     pub(super) fn digest(&self) -> Option<ContentDigestV2> {
         (self.len() > 1).then_some(ContentDigestV2(self.prefix))
-    }
-
-    pub(super) fn check_revision(&self, metadata: &Metadata) -> Result<(), ManifestV2DataError> {
-        if self.revision != Revision::of(metadata) {
-            return Err(DestinationPlanErrorV2::InvalidEntryState.into());
-        }
-        Ok(())
     }
 
     pub(super) fn written(
@@ -211,7 +216,7 @@ impl VerifiedBlocks {
                 }
             }
         }
-        verified.check_revision(&file.metadata().await?)?;
+        verified.revision.check(&file.metadata().await?)?;
         Ok(verified)
     }
 }

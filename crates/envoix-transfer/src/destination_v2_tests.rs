@@ -75,55 +75,12 @@ async fn late_collision_fails_without_changing_the_accepted_name() {
     let mut destination = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
         .await
         .unwrap();
-    let entry = &offer.manifest.entries[0];
-    let digest = ContentDigestV2(*blake3::hash(FILE_BYTES).as_bytes());
-    destination
-        .begin_entry(
-            entry,
-            EntryStartV2 {
-                identity: JobGenerationV2 {
-                    job_id: offer.manifest.job_id,
-                    generation: offer.manifest.generation,
-                },
-                entry_id: entry.entry_id,
-                encoding: envoix_protocol::manifest_v2_frames::EntryEncodingV2::Identity,
-                plaintext_block_bytes: FILE_BYTES.len() as u32,
-            },
-            0,
-        )
-        .await
-        .unwrap();
-    destination
-        .write_block(
-            entry,
-            &EntryBlockV2 {
-                identity: JobGenerationV2 {
-                    job_id: offer.manifest.job_id,
-                    generation: offer.manifest.generation,
-                },
-                entry_id: entry.entry_id,
-                block_index: 0,
-                plaintext_offset: 0,
-                plaintext_length: FILE_BYTES.len() as u32,
-                encoded_bytes: FILE_BYTES.to_vec(),
-            },
-        )
-        .await
-        .unwrap();
-    destination.verify_payload(entry, digest).await.unwrap();
-
+    let verified = stage_test_file(&mut destination, &offer.manifest, 0).await;
     fs::write(target.join(&accepted_name), b"external")
         .await
         .unwrap();
     let error = destination
-        .commit_job(
-            &offer.manifest,
-            &[VerifiedEntryV2 {
-                entry_id: entry.entry_id,
-                final_digest: Some(digest),
-                completion_choice: EntryCompletionChoiceV2::PayloadComplete,
-            }],
-        )
+        .commit_job(&offer.manifest, &[verified])
         .await
         .unwrap_err();
 
@@ -282,5 +239,331 @@ fn resume_space_rejects_overcredit_and_checked_sum_overflow() {
             validate_space(&manifest, &budget, mode, true, 0),
             Err(DestinationPlanErrorV2::SpaceOverflow)
         ));
+    }
+}
+
+async fn stage_test_file(
+    destination: &mut LocalDestinationProviderV2,
+    manifest: &ManifestV2,
+    entry_id: u32,
+) -> VerifiedEntryV2 {
+    let verified = write_test_file(destination, manifest, entry_id).await;
+    destination
+        .verify_payload(
+            &manifest.entries[entry_id as usize],
+            verified.final_digest.unwrap(),
+        )
+        .await
+        .unwrap();
+    verified
+}
+
+async fn write_test_file(
+    destination: &mut LocalDestinationProviderV2,
+    manifest: &ManifestV2,
+    entry_id: u32,
+) -> VerifiedEntryV2 {
+    let entry = &manifest.entries[entry_id as usize];
+    let digest = ContentDigestV2(*blake3::hash(FILE_BYTES).as_bytes());
+    let identity = JobGenerationV2 {
+        job_id: manifest.job_id,
+        generation: manifest.generation,
+    };
+    destination
+        .begin_entry(
+            entry,
+            EntryStartV2 {
+                identity,
+                entry_id: entry.entry_id,
+                encoding: envoix_protocol::manifest_v2_frames::EntryEncodingV2::Identity,
+                plaintext_block_bytes: FILE_BYTES.len() as u32,
+            },
+            0,
+        )
+        .await
+        .unwrap();
+    destination
+        .write_block(
+            entry,
+            &EntryBlockV2 {
+                identity,
+                entry_id: entry.entry_id,
+                block_index: 0,
+                plaintext_offset: 0,
+                plaintext_length: FILE_BYTES.len() as u32,
+                encoded_bytes: FILE_BYTES.to_vec(),
+            },
+        )
+        .await
+        .unwrap();
+    VerifiedEntryV2 {
+        entry_id,
+        final_digest: Some(digest),
+        completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+    }
+}
+
+#[tokio::test]
+async fn finalization_rejects_same_length_change_after_verification() {
+    let directory = tempdir().unwrap();
+    let target = directory.path().join("received");
+    let offer = offer();
+    let plan = DestinationWritePlanV2::create(&offer, request(target.clone()))
+        .await
+        .unwrap();
+    let mut destination = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    let verified = stage_test_file(&mut destination, &offer.manifest, 0).await;
+    let path = destination.root_staging_path(0);
+    fs::write(&path, vec![0; FILE_BYTES.len()]).await.unwrap();
+    assert!(matches!(
+        destination.commit_job(&offer.manifest, &[verified]).await,
+        Err(ManifestV2DataError::FinalMismatch)
+    ));
+    assert!(!target.join("report.txt").exists());
+    assert!(path.is_file());
+}
+
+#[tokio::test]
+async fn finalization_rejects_replaced_reuse_path_even_when_original_handle_is_valid() {
+    let directory = tempdir().unwrap();
+    let target = directory.path().join("received");
+    fs::create_dir(&target).await.unwrap();
+    let path = target.join("report.txt");
+    fs::write(&path, FILE_BYTES).await.unwrap();
+    let offer = offer();
+    let plan = DestinationWritePlanV2::create(&offer, request(target.clone()))
+        .await
+        .unwrap();
+    let mut destination = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    let digest = ContentDigestV2(*blake3::hash(FILE_BYTES).as_bytes());
+    assert!(
+        destination
+            .try_choose_reuse(&offer.manifest.entries[0], digest)
+            .await
+            .unwrap()
+    );
+    let moved = target.join("moved.txt");
+    fs::rename(&path, &moved).await.unwrap();
+    let replacement = vec![0; FILE_BYTES.len()];
+    fs::write(&path, &replacement).await.unwrap();
+    let verified = VerifiedEntryV2 {
+        entry_id: 0,
+        final_digest: Some(digest),
+        completion_choice: EntryCompletionChoiceV2::ReuseChosen,
+    };
+    assert!(matches!(
+        destination.commit_job(&offer.manifest, &[verified]).await,
+        Err(ManifestV2DataError::Destination(
+            DestinationPlanErrorV2::ReusedObjectLost
+        ))
+    ));
+    assert_eq!(fs::read(path).await.unwrap(), replacement);
+    assert_eq!(fs::read(moved).await.unwrap(), FILE_BYTES);
+}
+
+#[tokio::test]
+async fn finalization_refuses_an_unlisted_child_then_accepts_the_exact_tree() {
+    use envoix_protocol::manifest_v2::CompressionPolicyV2;
+    let directory = tempdir().unwrap();
+    let folder = directory.path().join("folder");
+    fs::create_dir(&folder).await.unwrap();
+    fs::write(folder.join("report.txt"), FILE_BYTES)
+        .await
+        .unwrap();
+    let mut job = crate::CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+    job.add_local_path(folder).await.unwrap();
+    job.prepare_all().await.unwrap();
+    let offer = build_manifest_offer_v2(job.seal_for_send().unwrap().clone()).unwrap();
+    let target = directory.path().join("received");
+    let plan = DestinationWritePlanV2::create(&offer, request(target.clone()))
+        .await
+        .unwrap();
+    let mut destination = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    destination
+        .stage_directory(&offer.manifest.entries[0])
+        .await
+        .unwrap();
+    let verified = [
+        VerifiedEntryV2 {
+            entry_id: 0,
+            final_digest: None,
+            completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+        },
+        stage_test_file(&mut destination, &offer.manifest, 1).await,
+    ];
+    let extra = destination.root_staging_path(0).join("unlisted.txt");
+    fs::write(&extra, b"not in the job").await.unwrap();
+    assert!(matches!(
+        destination.commit_job(&offer.manifest, &verified).await,
+        Err(ManifestV2DataError::FinalMismatch)
+    ));
+    assert!(!target.join("folder").exists());
+    fs::remove_file(extra).await.unwrap();
+    destination
+        .commit_job(&offer.manifest, &verified)
+        .await
+        .unwrap();
+    assert_eq!(
+        fs::read(target.join("folder/report.txt")).await.unwrap(),
+        FILE_BYTES
+    );
+}
+
+#[tokio::test]
+async fn finalization_streaming_digest_does_not_bless_a_late_rewrite() {
+    let directory = tempdir().unwrap();
+    let offer = offer();
+    let plan = DestinationWritePlanV2::create(&offer, request(directory.path().join("received")))
+        .await
+        .unwrap();
+    let mut provider = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    let verified = write_test_file(&mut provider, &offer.manifest, 0).await;
+    let path = provider.root_staging_path(0);
+    fs::write(&path, vec![0; FILE_BYTES.len()]).await.unwrap();
+    let err = provider
+        .verify_payload(&offer.manifest.entries[0], verified.final_digest.unwrap())
+        .await;
+    assert!(
+        err.is_err()
+            || provider
+                .commit_job(&offer.manifest, &[verified])
+                .await
+                .is_err()
+    );
+    assert!(path.exists());
+}
+
+#[tokio::test]
+async fn finalization_adopts_only_unchanged_content_after_a_rename_crash() {
+    for direct in [true, false] {
+        let directory = tempdir().unwrap();
+        let target = directory.path().join("received");
+        let offer = offer();
+        let plan = finalization_plan(&offer, directory.path(), direct).await;
+        let mut provider = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
+            .await
+            .unwrap();
+        let verified = [stage_test_file(&mut provider, &offer.manifest, 0).await];
+        let source = provider
+            .prepare_finalization_source(0, &verified)
+            .await
+            .unwrap();
+        let digest = root_content_digest(&offer.manifest, &verified, 0).unwrap();
+        let identity = object_identity(&source, digest, true).await.unwrap();
+        provider.persist_new_save_intent(0, identity).await.unwrap();
+        provider.finalize_root_source(0, &source).await.unwrap();
+        drop(provider);
+        let path = target.join("report.txt");
+        fs::write(&path, vec![0; FILE_BYTES.len()]).await.unwrap();
+        let mut resumed = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+            .await
+            .unwrap();
+        assert!(matches!(
+            resumed.commit_job(&offer.manifest, &verified).await,
+            Err(ManifestV2DataError::Destination(
+                DestinationPlanErrorV2::DestinationContended
+            ))
+        ));
+        assert_eq!(fs::read(&path).await.unwrap(), vec![0; FILE_BYTES.len()]);
+        fs::write(&path, FILE_BYTES).await.unwrap();
+        resumed
+            .commit_job(&offer.manifest, &verified)
+            .await
+            .unwrap();
+        assert_eq!(fs::read(&path).await.unwrap(), FILE_BYTES);
+    }
+}
+
+async fn finalization_plan(
+    offer: &ManifestOfferV2,
+    directory: &Path,
+    direct: bool,
+) -> DestinationWritePlanV2 {
+    let mut req = request(directory.join("received"));
+    if !direct {
+        req.decision = DestinationDecisionV2::ContinueWithCopyAfterVerify;
+        req.copy_staging_directory = Some(directory.join("copy"));
+        req.staging_allocatable_bytes = req.target_allocatable_bytes;
+    }
+    DestinationWritePlanV2::create(offer, req).await.unwrap()
+}
+
+#[tokio::test]
+async fn finalization_recovers_a_repaired_staging_object_or_a_damaged_local_copy() {
+    for direct in [true, false] {
+        let directory = tempdir().unwrap();
+        let offer = offer();
+        let plan = finalization_plan(&offer, directory.path(), direct).await;
+        let mut provider = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
+            .await
+            .unwrap();
+        let verified = [stage_test_file(&mut provider, &offer.manifest, 0).await];
+        let source = provider
+            .prepare_finalization_source(0, &verified)
+            .await
+            .unwrap();
+        let digest = root_content_digest(&offer.manifest, &verified, 0).unwrap();
+        let identity = object_identity(&source, digest, true).await.unwrap();
+        provider.persist_new_save_intent(0, identity).await.unwrap();
+        drop(provider);
+        let mut resumed = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
+            .await
+            .unwrap();
+        if direct {
+            fs::rename(&source, directory.path().join("old-private-root"))
+                .await
+                .unwrap();
+            stage_test_file(&mut resumed, &offer.manifest, 0).await;
+        } else {
+            fs::write(&source, vec![0; FILE_BYTES.len()]).await.unwrap();
+        }
+        resumed
+            .commit_job(&offer.manifest, &verified)
+            .await
+            .unwrap();
+        let final_path = plan.target_path_for_root(0).unwrap();
+        assert_eq!(fs::read(final_path).await.unwrap(), FILE_BYTES);
+    }
+}
+
+#[tokio::test]
+async fn finalization_uses_only_a_current_stamp_for_direct_save() {
+    for stable in [true, false] {
+        let directory = tempdir().unwrap();
+        let offer = offer();
+        let mut req = request(directory.path().join("received"));
+        req.stable_object_identity = stable;
+        let plan = DestinationWritePlanV2::create(&offer, req).await.unwrap();
+        let mut provider = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+            .await
+            .unwrap();
+        let verified = [stage_test_file(&mut provider, &offer.manifest, 0).await];
+        let path = provider.root_staging_path(0);
+        let revision = Revision::of(&fs::metadata(&path).await.unwrap());
+        let reusable = stable
+            && revision
+                .stamp(
+                    offer.structural_digest,
+                    0,
+                    verified[0].final_digest.unwrap().0,
+                )
+                .is_some();
+        assert_eq!(provider.verified_stamps.contains_key(&0), reusable);
+        provider
+            .commit_job(&offer.manifest, &verified)
+            .await
+            .unwrap();
+        assert_eq!(
+            provider.finalization_rehash_bytes.load(Ordering::Relaxed),
+            if reusable { 0 } else { FILE_BYTES.len() as u64 }
+        );
     }
 }

@@ -3,7 +3,7 @@
 #[path = "receiver_blocks.rs"]
 mod receiver_blocks;
 
-use receiver_blocks::VerifiedBlocks;
+use receiver_blocks::{Revision, VerifiedBlocks};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -590,9 +590,25 @@ impl DestinationPlanStoreV2 {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum RootCheck {
+    Direct,
+    Copy,
+    Adoption,
+}
+
 enum PayloadHash {
-    Streaming(Box<blake3::Hasher>),
+    Streaming(Box<blake3::Hasher>, Revision),
     Indexed(Box<VerifiedBlocks>),
+}
+
+impl PayloadHash {
+    fn revision(&self) -> &Revision {
+        match self {
+            Self::Streaming(_, revision) => revision,
+            Self::Indexed(blocks) => &blocks.revision,
+        }
+    }
 }
 
 struct OpenPayload {
@@ -603,7 +619,6 @@ struct OpenPayload {
 
 struct ReuseObject {
     file: fs::File,
-    size: u64,
     digest: ContentDigestV2,
     final_name: String,
 }
@@ -653,6 +668,9 @@ pub struct LocalDestinationProviderV2 {
     entry_overrides: Vec<Option<String>>,
     payloads: HashMap<u32, OpenPayload>,
     resumed_blocks: HashMap<u32, VerifiedBlocks>,
+    verified_stamps: HashMap<u32, ContentDigestV2>,
+    #[cfg(test)]
+    finalization_rehash_bytes: AtomicU64,
     reuse_objects: HashMap<u32, ReuseObject>,
     save_ledger_path: PathBuf,
     save_ledger: LocalSaveLedgerV2,
@@ -783,6 +801,9 @@ impl LocalDestinationProviderV2 {
             entry_overrides,
             payloads: HashMap::new(),
             resumed_blocks: HashMap::new(),
+            verified_stamps: HashMap::new(),
+            #[cfg(test)]
+            finalization_rehash_bytes: AtomicU64::new(0),
             reuse_objects: HashMap::new(),
             save_ledger_path,
             save_ledger,
@@ -832,6 +853,7 @@ impl LocalDestinationProviderV2 {
     ) -> Result<(), ManifestV2DataError> {
         ledger.validate(&self.manifest)?;
         self.resumed_blocks.clear();
+        self.verified_stamps.clear();
         ledger.repairs.clear();
         let mut repair_budget = if supports_repair {
             envoix_protocol::manifest_v2_frames::MAX_REPAIR_BITMAP_BYTES
@@ -935,21 +957,30 @@ impl LocalDestinationProviderV2 {
                     keep
                 };
                 if retained != scanned_len {
-                    verified.check_revision(&file.metadata().await?)?;
+                    verified.revision.check(&file.metadata().await?)?;
                     file.set_len(retained).await?;
                     file.sync_all().await?;
                     verified.revision = receiver_blocks::Revision::of(&file.metadata().await?);
                 }
-                if retained > 0 && (pending.complete_digest.is_none() || keep != pending.bytes) {
+                if let Some(digest) = pending.complete_digest
+                    && keep == pending.bytes
+                {
+                    self.record_verified(entry_id, digest, &verified.revision);
+                } else if retained > 0 {
                     self.resumed_blocks.insert(entry_id, verified);
                 }
             } else if let Some(expected) = pending.complete_digest
                 && keep == pending.bytes
-                && hash_open_file(&mut file).await? != expected
             {
-                keep = 0;
-                file.set_len(0).await?;
-                file.sync_all().await?;
+                let revision = Revision::of(&file.metadata().await?);
+                if hash_open_file(&mut file).await? != expected {
+                    keep = 0;
+                    file.set_len(0).await?;
+                    file.sync_all().await?;
+                } else {
+                    revision.check(&file.metadata().await?)?;
+                    self.record_verified(entry_id, expected, &revision);
+                }
             }
             if keep != pending.bytes || has_suffix {
                 ledger.rewind_payload(entry_id, keep / block, repair)?;
@@ -960,6 +991,16 @@ impl LocalDestinationProviderV2 {
             store.save(ledger).await?;
         }
         Ok(())
+    }
+
+    fn record_verified(&mut self, id: u32, digest: ContentDigestV2, revision: &Revision) {
+        self.verified_stamps.remove(&id);
+        if self.plan.mode == DestinationModeV2::DirectSave
+            && self.plan.storage_domain.stable_object_identity
+            && let Some(stamp) = revision.stamp(self.save_ledger.manifest_digest, id, digest.0)
+        {
+            self.verified_stamps.insert(id, stamp);
+        }
     }
 
     async fn open_staged(
@@ -988,11 +1029,8 @@ impl LocalDestinationProviderV2 {
             .create(create)
             .truncate(false);
         #[cfg(unix)]
-        options.mode(0o600).custom_flags(
-            (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32,
-        );
-        #[cfg(windows)]
-        options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+        options.mode(0o600);
+        set_nofollow(&mut options);
         let file = match options.open(path).await {
             Ok(file) => file,
             Err(error) if !create && error.kind() == std::io::ErrorKind::NotFound => {
@@ -1012,30 +1050,12 @@ impl LocalDestinationProviderV2 {
             }
         }
         #[cfg(windows)]
-        {
-            use std::os::windows::io::AsRawHandle;
-            use windows_sys::Win32::Storage::FileSystem::{
-                BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT,
-                GetFileInformationByHandle,
-            };
-            let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
-            // SAFETY: stable std does not expose link count on Windows. The
-            // file owns this handle and the API initializes info on success.
-            let info = unsafe {
-                if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
-                    return Err(std::io::Error::last_os_error().into());
-                }
-                info.assume_init()
-            };
-            if info.nNumberOfLinks != 1 || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
-            {
-                return Err(DestinationPlanErrorV2::InvalidEntryState.into());
-            }
-        }
+        check_windows_file(&file, true)?;
         Ok(Some(file))
     }
 
     async fn retire_staged_file(&mut self, entry_id: u32) -> Result<(), ManifestV2DataError> {
+        self.verified_stamps.remove(&entry_id);
         self.payloads.remove(&entry_id);
         let path = &self.entry_paths[entry_id as usize];
         match fs::remove_file(path).await {
@@ -1060,7 +1080,7 @@ impl LocalDestinationProviderV2 {
         }
         let candidate_name = provider_safe_component(&root.requested_name);
         let candidate = self.plan.target_directory.join(&candidate_name);
-        let metadata = match fs::metadata(&candidate).await {
+        let metadata = match fs::symlink_metadata(&candidate).await {
             Ok(metadata) if metadata.is_file() && metadata.len() == entry.plaintext_size => {
                 metadata
             }
@@ -1068,18 +1088,107 @@ impl LocalDestinationProviderV2 {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
-        let mut file = fs::File::open(&candidate).await?;
-        let candidate_digest = hash_open_file(&mut file).await?;
-        if candidate_digest != digest {
+        let mut file = open_regular_file(&candidate, false).await?;
+        let revision = Revision::of(&metadata);
+        if revision != Revision::of(&file.metadata().await?)
+            || hash_open_file(&mut file).await? != digest
+            || revision != Revision::of(&fs::symlink_metadata(&candidate).await?)
+        {
             return Ok(None);
         }
-        file.seek(std::io::SeekFrom::Start(0)).await?;
         Ok(Some(ReuseObject {
             file,
-            size: metadata.len(),
             digest,
             final_name: candidate_name,
         }))
+    }
+
+    /// Walk the already planned paths in parent-first order. Check both the
+    /// expected children and the actual directory listings before publication.
+    async fn verify_root(
+        &self,
+        root_id: u32,
+        root_path: &Path,
+        verified_entries: &[VerifiedEntryV2],
+        check: RootCheck,
+    ) -> Result<(), DestinationPlanErrorV2> {
+        let staging_root = self.root_staging_path(root_id);
+        let mut directories = Vec::new();
+        let mut expected = HashSet::new();
+        for entry in self
+            .manifest
+            .entries
+            .iter()
+            .filter(|entry| entry.root_id == root_id)
+        {
+            let id = entry.entry_id;
+            let relative = self.entry_paths[id as usize]
+                .strip_prefix(&staging_root)
+                .map_err(|_| DestinationPlanErrorV2::InvalidEntryState)?;
+            let path = if relative.as_os_str().is_empty() {
+                root_path.to_owned()
+            } else {
+                root_path.join(relative)
+            };
+            let metadata = fs::symlink_metadata(&path).await?;
+            match entry.kind {
+                ManifestEntryKindV2::Directory if metadata.is_dir() => {
+                    directories.push(path.clone())
+                }
+                ManifestEntryKindV2::RegularFile
+                    if metadata.is_file() && metadata.len() == entry.plaintext_size =>
+                {
+                    let digest = verified_entries[id as usize]
+                        .final_digest
+                        .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
+                    let revision = Revision::of(&metadata);
+                    let unchanged = check == RootCheck::Direct
+                        && self.verified_stamps.get(&id).is_some_and(|stamp| {
+                            revision.stamp(self.save_ledger.manifest_digest, id, digest.0)
+                                == Some(*stamp)
+                        });
+                    if !unchanged {
+                        #[cfg(test)]
+                        self.finalization_rehash_bytes
+                            .fetch_add(metadata.len(), Ordering::Relaxed);
+                        let mut file =
+                            open_regular_file(&path, check != RootCheck::Adoption).await?;
+                        if revision != Revision::of(&file.metadata().await?)
+                            || hash_open_file(&mut file).await? != digest
+                            || revision != Revision::of(&fs::symlink_metadata(&path).await?)
+                        {
+                            return Err(DestinationPlanErrorV2::LateCollision);
+                        }
+                    }
+                    #[cfg(unix)]
+                    if check != RootCheck::Adoption
+                        && std::os::unix::fs::MetadataExt::nlink(&metadata) != 1
+                    {
+                        return Err(DestinationPlanErrorV2::LateCollision);
+                    }
+                }
+                _ => return Err(DestinationPlanErrorV2::LateCollision),
+            }
+            if path != root_path && !expected.insert(path) {
+                return Err(DestinationPlanErrorV2::InvalidEntryState);
+            }
+        }
+        for directory in directories.into_iter().rev() {
+            let mut children = fs::read_dir(&directory).await?;
+            while let Some(child) = children.next_entry().await? {
+                if !expected.remove(&child.path()) {
+                    return Err(DestinationPlanErrorV2::LateCollision);
+                }
+            }
+            #[cfg(unix)]
+            if check != RootCheck::Adoption {
+                fs::File::open(directory).await?.sync_all().await?;
+            }
+        }
+        if !expected.is_empty() {
+            return Err(DestinationPlanErrorV2::LateCollision);
+        }
+        Ok(())
     }
 
     async fn prepare_finalization_source(
@@ -1091,21 +1200,16 @@ impl LocalDestinationProviderV2 {
         if self.plan.mode != DestinationModeV2::CopyAfterVerify {
             return Ok(source);
         }
-        let destination_local = self
-            .plan
-            .target_directory
-            .join(".envoix-staging-v2")
-            .join(encode_job_id(self.plan.job_id))
-            .join(format!("copy-root-{root_id}"));
+        let destination_local = self.finalization_source_path(root_id);
         if fs::try_exists(&destination_local).await? {
-            match verify_exact_root(
-                &destination_local,
-                &self.manifest,
-                verified_entries,
-                root_id,
-                &self.entry_overrides,
-            )
-            .await
+            match self
+                .verify_root(
+                    root_id,
+                    &destination_local,
+                    verified_entries,
+                    RootCheck::Copy,
+                )
+                .await
             {
                 Ok(()) => return Ok(destination_local),
                 Err(DestinationPlanErrorV2::LateCollision) | Err(DestinationPlanErrorV2::Io(_)) => {
@@ -1118,15 +1222,8 @@ impl LocalDestinationProviderV2 {
         let partial = destination_local.with_extension("partial");
         remove_private_staging_path(&partial).await?;
         copy_tree(&source, &partial).await?;
-        sync_tree_directories(&partial).await?;
-        verify_exact_root(
-            &partial,
-            &self.manifest,
-            verified_entries,
-            root_id,
-            &self.entry_overrides,
-        )
-        .await?;
+        self.verify_root(root_id, &partial, verified_entries, RootCheck::Copy)
+            .await?;
         exclusive_rename(&partial, &destination_local)?;
         sync_rename_directories(&partial, &destination_local).await?;
         Ok(destination_local)
@@ -1142,6 +1239,73 @@ impl LocalDestinationProviderV2 {
         } else {
             self.root_staging_path(root_id)
         }
+    }
+
+    async fn finalize_verified_root(
+        &mut self,
+        root_id: u32,
+        verified: &[VerifiedEntryV2],
+    ) -> Result<(), ManifestV2DataError> {
+        let digest = root_content_digest(&self.manifest, verified, root_id)?;
+        let stable = self.plan.storage_domain.stable_object_identity;
+        let final_path = self
+            .plan
+            .target_path_for_root(root_id)
+            .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
+        let previous = match &self.save_ledger.roots[root_id as usize] {
+            RootSaveStateV2::Pending => None,
+            RootSaveStateV2::FinalizeIntent {
+                plan_revision,
+                expected_object,
+                ..
+            } if *plan_revision < self.plan.plan_revision => {
+                self.persist_new_save_intent(root_id, expected_object.clone())
+                    .await?;
+                Some(self.current_intent_object(root_id)?)
+            }
+            RootSaveStateV2::FinalizeIntent { .. } => Some(self.current_intent_object(root_id)?),
+            RootSaveStateV2::Saved { .. } => {
+                return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+            }
+        };
+
+        if fs::try_exists(&final_path).await? {
+            // Only adopt the result of our own interrupted no-overwrite rename.
+            // A surviving private source means someone else owns this name.
+            if previous.is_none()
+                || fs::try_exists(self.finalization_source_path(root_id)).await?
+                || Some(object_identity(&final_path, digest, stable).await?) != previous
+            {
+                return Err(DestinationPlanErrorV2::DestinationContended.into());
+            }
+            return self
+                .verify_root(root_id, &final_path, verified, RootCheck::Adoption)
+                .await
+                .map_err(final_name_error);
+        }
+
+        // A missing private root may have been received again. A damaged
+        // destination-local copy can be rebuilt from the original staging.
+        let source = self
+            .prepare_finalization_source(root_id, verified)
+            .await
+            .map_err(staging_error)?;
+        let current = object_identity(&source, digest, stable).await?;
+        if previous.as_ref() != Some(&current) {
+            self.persist_new_save_intent(root_id, current.clone())
+                .await?;
+        }
+        if self.plan.mode == DestinationModeV2::DirectSave {
+            self.verify_root(root_id, &source, verified, RootCheck::Direct)
+                .await
+                .map_err(staging_error)?;
+        }
+        if object_identity(&source, digest, stable).await? != current {
+            return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+        }
+        self.finalize_root_source(root_id, &source)
+            .await
+            .map_err(final_name_error)
     }
 
     async fn finalize_root_source(
@@ -1286,7 +1450,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
         let hasher = if let Some(blocks) = resumed {
-            blocks.check_revision(&metadata)?;
+            blocks.revision.check(&metadata)?;
             if blocks.len() != next_plaintext_block {
                 return Err(DestinationPlanErrorV2::InvalidEntryState.into());
             }
@@ -1310,7 +1474,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
                     remaining -= length as u64;
                 }
             }
-            PayloadHash::Streaming(hasher)
+            PayloadHash::Streaming(hasher, Revision::of(&metadata))
         };
         file.seek(std::io::SeekFrom::Start(expected_bytes)).await?;
         self.payloads.insert(
@@ -1338,24 +1502,29 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
-        if let PayloadHash::Indexed(blocks) = &payload.hasher {
-            if blocks.len() != block.block_index
+        if let PayloadHash::Indexed(blocks) = &payload.hasher
+            && (blocks.len() != block.block_index
                 || block.encoded_bytes.is_empty()
                 || block.plaintext_offset != blocks.len() * crate::block_tree::BLOCK
                 || u64::from(block.plaintext_length)
                     != entry
                         .plaintext_size
                         .saturating_sub(payload.bytes)
-                        .min(crate::block_tree::BLOCK)
-            {
-                return Err(ManifestV2DataError::BlockOrder);
-            }
-            blocks.check_revision(&payload.file.metadata().await?)?;
+                        .min(crate::block_tree::BLOCK))
+        {
+            return Err(ManifestV2DataError::BlockOrder);
+        }
+        if payload.bytes > 0 || matches!(payload.hasher, PayloadHash::Indexed(_)) {
+            payload
+                .hasher
+                .revision()
+                .check(&payload.file.metadata().await?)?;
         }
         payload.file.write_all(&block.encoded_bytes).await?;
         payload.file.sync_data().await?;
         match &mut payload.hasher {
-            PayloadHash::Streaming(hasher) => {
+            PayloadHash::Streaming(hasher, revision) => {
+                *revision = Revision::of(&payload.file.metadata().await?);
                 hasher.update(&block.encoded_bytes);
             }
             PayloadHash::Indexed(blocks) => blocks.written(
@@ -1381,7 +1550,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
 
     fn block_checkpoint(&self, entry_id: u32) -> Option<crate::ReceiverBlockCheckpointV2> {
         match &self.payloads.get(&entry_id)?.hasher {
-            PayloadHash::Streaming(_) => None,
+            PayloadHash::Streaming(..) => None,
             PayloadHash::Indexed(blocks) => blocks.last,
         }
     }
@@ -1394,13 +1563,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         let Some(reuse) = self.try_open_reuse(entry, digest).await? else {
             return Ok(false);
         };
-        self.payloads.remove(&entry.entry_id);
-        let staging_path = &self.entry_paths[entry.entry_id as usize];
-        match fs::remove_file(staging_path).await {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
+        self.retire_staged_file(entry.entry_id).await?;
         self.reuse_objects.insert(entry.entry_id, reuse);
         Ok(true)
     }
@@ -1416,12 +1579,12 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
         payload.file.sync_all().await?;
         let metadata = payload.file.metadata().await?;
+        payload.hasher.revision().check(&metadata)?;
         let digest = match &payload.hasher {
-            PayloadHash::Streaming(hasher) => Some(ContentDigestV2(*hasher.finalize().as_bytes())),
-            PayloadHash::Indexed(blocks) => {
-                blocks.check_revision(&metadata)?;
-                blocks.digest()
+            PayloadHash::Streaming(hasher, _) => {
+                Some(ContentDigestV2(*hasher.finalize().as_bytes()))
             }
+            PayloadHash::Indexed(blocks) => blocks.digest(),
         };
         if payload.bytes != entry.plaintext_size
             || metadata.len() != entry.plaintext_size
@@ -1429,6 +1592,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         {
             return Err(ManifestV2DataError::FinalMismatch);
         }
+        self.record_verified(entry.entry_id, final_digest, &Revision::of(&metadata));
         self.payloads.remove(&entry.entry_id);
         Ok(())
     }
@@ -1447,25 +1611,22 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         manifest: &ManifestV2,
         verified_entries: &[VerifiedEntryV2],
     ) -> Result<Vec<SavedEntryV2>, ManifestV2DataError> {
-        if manifest.job_id != self.manifest.job_id
+        if manifest != &self.manifest
             || verified_entries.len() != manifest.entries.len()
+            || manifest
+                .entries
+                .iter()
+                .zip(verified_entries)
+                .any(|(entry, verified)| {
+                    entry.entry_id != verified.entry_id
+                        || verified.final_digest.is_some()
+                            != (entry.kind == ManifestEntryKindV2::RegularFile)
+                        || verified.completion_choice == EntryCompletionChoiceV2::ReuseChosen
+                            && (entry.parent_entry_id.is_some()
+                                || entry.kind != ManifestEntryKindV2::RegularFile)
+                })
         {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
-        }
-        for verified in verified_entries {
-            if verified.completion_choice == EntryCompletionChoiceV2::ReuseChosen {
-                let reuse = self
-                    .reuse_objects
-                    .get_mut(&verified.entry_id)
-                    .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
-                let metadata = reuse.file.metadata().await?;
-                reuse.file.seek(std::io::SeekFrom::Start(0)).await?;
-                if metadata.len() != reuse.size
-                    || hash_open_file(&mut reuse.file).await? != reuse.digest
-                {
-                    return Err(DestinationPlanErrorV2::ReusedObjectLost.into());
-                }
-            }
         }
         self.payloads.clear();
         for root in &manifest.roots {
@@ -1475,6 +1636,19 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
                     .reuse_objects
                     .get(&root.root_entry_id)
                     .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
+                // The open handle may still be valid after its name has been
+                // replaced. Verify the live name against that handle and digest.
+                let live = self
+                    .try_open_reuse(&manifest.entries[root.root_entry_id as usize], reuse.digest)
+                    .await?
+                    .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
+                if root_verified.final_digest != Some(reuse.digest)
+                    || live.final_name != reuse.final_name
+                    || Revision::of(&live.file.metadata().await?)
+                        != Revision::of(&reuse.file.metadata().await?)
+                {
+                    return Err(DestinationPlanErrorV2::ReusedObjectLost.into());
+                }
                 if !matches!(
                     self.save_ledger.roots[root.root_id as usize],
                     RootSaveStateV2::Saved {
@@ -1499,95 +1673,8 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             ) {
                 continue;
             }
-            let expected_root_digest =
-                root_content_digest(manifest, verified_entries, root.root_id)?;
-            if matches!(
-                self.save_ledger.roots[root.root_id as usize],
-                RootSaveStateV2::Pending
-            ) {
-                let source = self
-                    .prepare_finalization_source(root.root_id, verified_entries)
-                    .await?;
-                sync_tree_directories(&source).await?;
-                let expected_object = object_identity(
-                    &source,
-                    expected_root_digest,
-                    self.plan.storage_domain.stable_object_identity,
-                )
+            self.finalize_verified_root(root.root_id, verified_entries)
                 .await?;
-                self.persist_new_save_intent(root.root_id, expected_object)
-                    .await?;
-            } else {
-                let refresh_object = match &self.save_ledger.roots[root.root_id as usize] {
-                    RootSaveStateV2::FinalizeIntent {
-                        expected_object,
-                        plan_revision,
-                        ..
-                    } if *plan_revision < self.plan.plan_revision => Some(expected_object.clone()),
-                    RootSaveStateV2::FinalizeIntent { .. } => {
-                        self.current_intent_object(root.root_id)?;
-                        None
-                    }
-                    _ => return Err(DestinationPlanErrorV2::InvalidEntryState.into()),
-                };
-                if let Some(expected_object) = refresh_object {
-                    self.persist_new_save_intent(root.root_id, expected_object)
-                        .await?;
-                }
-            }
-            let expected_object = self.current_intent_object(root.root_id)?;
-            let source = self.finalization_source_path(root.root_id);
-            let final_path = self
-                .plan
-                .target_path_for_root(root.root_id)
-                .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
-            let outcome = if fs::try_exists(&source).await? {
-                if object_identity(
-                    &source,
-                    expected_root_digest,
-                    self.plan.storage_domain.stable_object_identity,
-                )
-                .await?
-                    != expected_object
-                {
-                    return Err(DestinationPlanErrorV2::InvalidEntryState.into());
-                }
-                self.finalize_root_source(root.root_id, &source).await
-            } else if fs::try_exists(&final_path).await? {
-                verify_adopted_root(
-                    &final_path,
-                    &expected_object,
-                    manifest,
-                    verified_entries,
-                    root.root_id,
-                    &self.entry_overrides,
-                    self.plan.storage_domain.stable_object_identity,
-                )
-                .await
-            } else if self.plan.mode == DestinationModeV2::CopyAfterVerify {
-                let source = self
-                    .prepare_finalization_source(root.root_id, verified_entries)
-                    .await?;
-                sync_tree_directories(&source).await?;
-                let expected_object = object_identity(
-                    &source,
-                    expected_root_digest,
-                    self.plan.storage_domain.stable_object_identity,
-                )
-                .await?;
-                self.persist_new_save_intent(root.root_id, expected_object)
-                    .await?;
-                self.finalize_root_source(root.root_id, &source).await
-            } else {
-                return Err(DestinationPlanErrorV2::InvalidEntryState.into());
-            };
-            match outcome {
-                Ok(()) => {}
-                Err(DestinationPlanErrorV2::LateCollision) => {
-                    return Err(DestinationPlanErrorV2::DestinationContended.into());
-                }
-                Err(error) => return Err(error.into()),
-            }
             let final_name = self.plan.root_plans[root.root_id as usize]
                 .planned_name
                 .clone();
@@ -1633,6 +1720,22 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
 
     async fn retire_payload(&mut self, entry: &ManifestEntryV2) -> Result<(), ManifestV2DataError> {
         self.retire_staged_file(entry.entry_id).await
+    }
+}
+
+fn staging_error(error: DestinationPlanErrorV2) -> ManifestV2DataError {
+    match error {
+        DestinationPlanErrorV2::LateCollision => ManifestV2DataError::FinalMismatch,
+        other => other.into(),
+    }
+}
+
+fn final_name_error(error: DestinationPlanErrorV2) -> ManifestV2DataError {
+    match error {
+        DestinationPlanErrorV2::LateCollision => {
+            DestinationPlanErrorV2::DestinationContended.into()
+        }
+        other => other.into(),
     }
 }
 
@@ -1757,7 +1860,7 @@ async fn discover_known_reuse_entries(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(error) => return Err(error.into()),
         };
-        let mut file = fs::File::open(&path).await?;
+        let mut file = open_regular_file(&path, false).await?;
         if file.metadata().await?.len() == metadata.len()
             && hash_open_file(&mut file).await? == expected_digest
         {
@@ -1946,6 +2049,56 @@ fn name_equivalence_key(component: &str) -> String {
     }
 }
 
+#[cfg(windows)]
+fn check_windows_file(file: &fs::File, private: bool) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
+    };
+    let mut info = std::mem::MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::uninit();
+    // SAFETY: stable std does not expose link count on Windows. The
+    // file owns this handle and the API initializes info on success.
+    let info = unsafe {
+        if GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        info.assume_init()
+    };
+    if (private && info.nNumberOfLinks != 1)
+        || info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid link in receiver file",
+        ));
+    }
+    Ok(())
+}
+
+async fn open_regular_file(path: &Path, _private: bool) -> Result<fs::File, std::io::Error> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    set_nofollow(&mut options);
+    let file = options.open(path).await?;
+    #[cfg(windows)]
+    check_windows_file(&file, _private)?;
+    if !file.metadata().await?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected regular file",
+        ));
+    }
+    Ok(file)
+}
+
+fn set_nofollow(_options: &mut fs::OpenOptions) {
+    #[cfg(unix)]
+    _options
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
+    #[cfg(windows)]
+    _options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+}
+
 async fn hash_open_file(file: &mut fs::File) -> Result<ContentDigestV2, std::io::Error> {
     file.seek(std::io::SeekFrom::Start(0)).await?;
     let mut hasher = blake3::Hasher::new();
@@ -2031,121 +2184,8 @@ async fn object_identity(
     }
 }
 
-async fn verify_adopted_root(
-    final_path: &Path,
-    expected_object: &ObjectIdentityV2,
-    manifest: &ManifestV2,
-    verified_entries: &[VerifiedEntryV2],
-    root_id: u32,
-    entry_overrides: &[Option<String>],
-    stable_object_identity: bool,
-) -> Result<(), DestinationPlanErrorV2> {
-    match expected_object {
-        ObjectIdentityV2::Stable { .. } => {
-            if &object_identity(
-                final_path,
-                root_content_digest(manifest, verified_entries, root_id)?,
-                stable_object_identity,
-            )
-            .await?
-                != expected_object
-            {
-                return Err(DestinationPlanErrorV2::LateCollision);
-            }
-        }
-        ObjectIdentityV2::ExactContent { root_digest } => {
-            verify_exact_root(
-                final_path,
-                manifest,
-                verified_entries,
-                root_id,
-                entry_overrides,
-            )
-            .await?;
-            if &root_content_digest(manifest, verified_entries, root_id)? != root_digest {
-                return Err(DestinationPlanErrorV2::LateCollision);
-            }
-        }
-    }
-    Ok(())
-}
-
-async fn verify_exact_root(
-    final_root: &Path,
-    manifest: &ManifestV2,
-    verified_entries: &[VerifiedEntryV2],
-    root_id: u32,
-    entry_overrides: &[Option<String>],
-) -> Result<(), DestinationPlanErrorV2> {
-    let root = manifest
-        .roots
-        .get(root_id as usize)
-        .filter(|root| root.root_id == root_id)
-        .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
-    let mut physical_paths = vec![PathBuf::new(); manifest.entries.len()];
-    let mut expected_paths = HashSet::new();
-    physical_paths[root.root_entry_id as usize] = final_root.to_path_buf();
-    for entry in manifest
-        .entries
-        .iter()
-        .filter(|entry| entry.root_id == root_id)
-    {
-        let path = if entry.entry_id == root.root_entry_id {
-            final_root.to_path_buf()
-        } else {
-            let parent = entry
-                .parent_entry_id
-                .and_then(|parent| physical_paths.get(parent as usize))
-                .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
-            parent.join(
-                entry_overrides[entry.entry_id as usize]
-                    .as_deref()
-                    .unwrap_or(&entry.component),
-            )
-        };
-        let metadata = fs::symlink_metadata(&path).await?;
-        if metadata.file_type().is_symlink()
-            || entry.kind == ManifestEntryKindV2::Directory && !metadata.is_dir()
-            || entry.kind == ManifestEntryKindV2::RegularFile
-                && (!metadata.is_file() || metadata.len() != entry.plaintext_size)
-        {
-            return Err(DestinationPlanErrorV2::LateCollision);
-        }
-        if entry.kind == ManifestEntryKindV2::RegularFile {
-            let expected = verified_entries[entry.entry_id as usize]
-                .final_digest
-                .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
-            let mut file = fs::File::open(&path).await?;
-            if hash_open_file(&mut file).await? != expected {
-                return Err(DestinationPlanErrorV2::LateCollision);
-            }
-        }
-        expected_paths.insert(path.clone());
-        physical_paths[entry.entry_id as usize] = path;
-    }
-    if manifest.entries[root.root_entry_id as usize].kind == ManifestEntryKindV2::Directory {
-        let mut pending = vec![final_root.to_path_buf()];
-        while let Some(directory) = pending.pop() {
-            let mut children = fs::read_dir(&directory).await?;
-            while let Some(child) = children.next_entry().await? {
-                let path = child.path();
-                let metadata = fs::symlink_metadata(&path).await?;
-                if metadata.file_type().is_symlink() || !expected_paths.contains(&path) {
-                    return Err(DestinationPlanErrorV2::LateCollision);
-                }
-                if metadata.is_dir() {
-                    pending.push(path);
-                } else if !metadata.is_file() {
-                    return Err(DestinationPlanErrorV2::LateCollision);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 async fn copy_tree(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
-    let metadata = fs::metadata(source).await?;
+    let metadata = fs::symlink_metadata(source).await?;
     if metadata.is_file() {
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).await?;
@@ -2154,6 +2194,12 @@ async fn copy_tree(source: &Path, destination: &Path) -> Result<(), std::io::Err
         let file = fs::OpenOptions::new().write(true).open(destination).await?;
         file.sync_all().await?;
         return Ok(());
+    }
+    if !metadata.is_dir() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "expected regular staging root",
+        ));
     }
     fs::create_dir_all(destination).await?;
     let mut pending = vec![(source.to_path_buf(), destination.to_path_buf())];
@@ -2189,45 +2235,6 @@ async fn remove_private_staging_path(path: &Path) -> Result<(), std::io::Error> 
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
     }
-}
-
-async fn sync_tree_directories(path: &Path) -> Result<(), std::io::Error> {
-    #[cfg(unix)]
-    {
-        let metadata = fs::symlink_metadata(path).await?;
-        if metadata.file_type().is_symlink() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "staging root is a symbolic link",
-            ));
-        }
-        if metadata.is_dir() {
-            let mut pending = vec![path.to_path_buf()];
-            let mut directories = Vec::new();
-            while let Some(directory) = pending.pop() {
-                directories.push(directory.clone());
-                let mut children = fs::read_dir(&directory).await?;
-                while let Some(child) = children.next_entry().await? {
-                    let metadata = fs::symlink_metadata(child.path()).await?;
-                    if metadata.file_type().is_symlink() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            "staging tree contains a symbolic link",
-                        ));
-                    }
-                    if metadata.is_dir() {
-                        pending.push(child.path());
-                    }
-                }
-            }
-            for directory in directories.into_iter().rev() {
-                fs::File::open(directory).await?.sync_all().await?;
-            }
-        }
-    }
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
 }
 
 async fn sync_rename_directories(source: &Path, destination: &Path) -> Result<(), std::io::Error> {

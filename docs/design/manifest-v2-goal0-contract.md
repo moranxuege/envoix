@@ -529,7 +529,21 @@ Contiguous resume keeps only the verified prefix before the first discrepancy.
 Every file must still match its ordinary whole-file BLAKE3 digest.
 Repair preserves the original entry encoding and any committed digest.
 A missing or damaged payload cannot turn an authenticated resume into
-a fresh offer. Finalized roots follow the existing save-intent rules.
+a fresh offer.
+
+Between the last write and publication the receiver checks each staged file
+again. A direct save can use an in-memory revision stamp bound to the verified
+digest. An unavailable or changed stamp requires a local content check.
+Directory membership must match the accepted plan exactly. A reused file must
+still resolve at its original name and match the opened file and digest.
+
+An interrupted save can rebuild a damaged private copy or bind a repaired
+private root to a new save intent before an exclusive rename. If only the
+public name survives a rename, adoption requires the previous intent, a matching
+object identity when available, and exact content. An external collision never
+authorizes replacing the public file. These checks do not lock out concurrent
+edits by other processes or protect against silent changes that preserve all
+revision metadata.
 
 Desktop outbox snapshots compute digests during the copy. These normally enter
 the offer as known digests so the receiver can select reuse before payload.
