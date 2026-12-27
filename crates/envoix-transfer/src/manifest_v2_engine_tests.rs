@@ -686,7 +686,10 @@ async fn check_first_block_restart(in_directory: bool) {
             journal.append(parent).await.unwrap();
         }
         ledger.entries[file_index].start = Some(start);
-        journal.append(&ledger.entries[file_index]).await.unwrap();
+        journal
+            .append(&mut ledger.entries[file_index])
+            .await
+            .unwrap();
         sink.begin_entry(entry, start, 0).await.unwrap();
         sink.write_block(entry, &block).await.unwrap();
         // Crash after sync_data but before the first block checkpoint.
@@ -754,10 +757,10 @@ async fn receiver_journal_replays_complete_entries_and_compacts_on_restart() {
         encoding: EntryEncodingV2::Identity,
         plaintext_block_bytes: DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
     });
-    journal.append(&ledger.entries[0]).await.unwrap();
+    journal.append(&mut ledger.entries[0]).await.unwrap();
     ledger.entries[0].next_plaintext_block = 1;
     ledger.entries[0].plaintext_bytes = offer.manifest.entries[0].plaintext_size;
-    journal.append(&ledger.entries[0]).await.unwrap();
+    journal.append(&mut ledger.entries[0]).await.unwrap();
     drop(journal);
     let mut bytes = fs::read(&path).await.unwrap();
     bytes.extend_from_slice(br#"{"entry_id":0,"start":"#);
@@ -781,7 +784,7 @@ async fn receiver_journal_rejects_invalid_committed_records() {
     let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
     let mut journal = store.begin_journal(&ledger).await.unwrap();
     ledger.entries[0].entry_id = 1;
-    journal.append(&ledger.entries[0]).await.unwrap();
+    journal.append(&mut ledger.entries[0]).await.unwrap();
     drop(journal);
     assert!(matches!(
         store.load(id).await,
@@ -964,6 +967,85 @@ impl StagedFile {
         }
     }
 
+    async fn interrupted(bytes: &[u8], blocks: usize, complete: bool) -> Self {
+        use envoix_protocol::manifest_v2_frames::{CancelScopeV2, CancelV2};
+        let mut staged = Self::new(bytes, 0, false).await;
+        let mut sink = staged.reopen().await.unwrap();
+        let identity = staged.ledger.identity;
+        let (sender, mut receiver) = connection_pair();
+        let start = staged.ledger.entries[0].start.unwrap();
+        sender
+            .outgoing
+            .send(ManifestV2Frame::EntryStart(start))
+            .unwrap();
+        for (index, chunk) in bytes
+            .chunks(start.plaintext_block_bytes as usize)
+            .take(blocks)
+            .enumerate()
+        {
+            sender
+                .outgoing
+                .send(ManifestV2Frame::EntryBlock(EntryBlockV2 {
+                    identity,
+                    entry_id: 0,
+                    block_index: index as u64,
+                    plaintext_offset: index as u64 * u64::from(start.plaintext_block_bytes),
+                    plaintext_length: chunk.len() as u32,
+                    encoded_bytes: chunk.to_vec(),
+                }))
+                .unwrap();
+        }
+        if complete {
+            sender
+                .outgoing
+                .send(ManifestV2Frame::EntryComplete(EntryCompleteV2 {
+                    identity,
+                    entry_id: 0,
+                    final_size: bytes.len() as u64,
+                    final_digest: ContentDigestV2(*blake3::hash(bytes).as_bytes()),
+                    completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+                }))
+                .unwrap();
+        }
+        sender
+            .outgoing
+            .send(ManifestV2Frame::Cancel(CancelV2 {
+                identity,
+                scope: CancelScopeV2::Job,
+                entry_id: None,
+                failure_code: 1,
+            }))
+            .unwrap();
+        let err = ManifestV2DataPlane::receive(
+            &staged.offer,
+            &mut staged.ledger,
+            &staged.store,
+            &mut sink,
+            &mut receiver,
+            &RecordingProgress::default(),
+            &NoopManifestV2ResultGate,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(err, ManifestV2DataError::UnexpectedFrame(_)),
+            "{err}"
+        );
+        assert_eq!(staged.ledger.entries[0].completion.is_some(), complete);
+        staged
+    }
+
+    async fn damage(&self, offset: u64) {
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .await
+            .unwrap();
+        file.seek(std::io::SeekFrom::Start(offset)).await.unwrap();
+        file.write_all(&[0xff]).await.unwrap();
+        file.sync_all().await.unwrap();
+    }
+
     async fn reopen(&mut self) -> Result<LocalDestinationProviderV2, ManifestV2DataError> {
         self.ledger = self.store.load(self.ledger.identity).await?.unwrap();
         self.ledger.validate(&self.offer.manifest)?;
@@ -1056,4 +1138,93 @@ fn inconsistent_local_offsets_and_digests_cannot_authorize_a_resume() {
     ledger.entries[0].plaintext_bytes = 0;
     ledger.entries[0].content_digest = None;
     assert!(ledger.validate(&offer.manifest).is_err());
+}
+
+#[tokio::test]
+async fn indexed_resume_preserves_only_verified_prefix_for_legacy_peers() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let bytes = vec![7; 3 * block + 21];
+    for complete in [false, true] {
+        let mut staged =
+            StagedFile::interrupted(&bytes, if complete { 4 } else { 3 }, complete).await;
+        staged.damage(block as u64 + 11).await;
+        staged.reopen().await.unwrap();
+        assert_eq!(staged.ledger.entries[0].next_plaintext_block, 1);
+        assert_eq!(
+            fs::metadata(&staged.path).await.unwrap().len(),
+            block as u64
+        );
+        assert!(staged.ledger.entries[0].completion.is_none());
+        staged.reopen().await.unwrap();
+        assert_eq!(staged.ledger.entries[0].next_plaintext_block, 1);
+    }
+}
+
+#[tokio::test]
+async fn receiver_journal_logs_a_single_subtree_per_block_and_replays_the_last_partial_block() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    for tail in [0, 1, 1025] {
+        let mut bytes = vec![0; 3 * block + tail];
+        for (index, chunk) in bytes.chunks_mut(block).enumerate() {
+            chunk.fill(19 + index as u8);
+        }
+        let count = bytes.len().div_ceil(block);
+        let mut staged = StagedFile::interrupted(&bytes, count, false).await;
+        let path = staged.store.ledger_path(staged.ledger.identity);
+        let deltas = fs::read_to_string(&path).await.unwrap();
+        assert_eq!(deltas.lines().count(), 2 + count);
+        for line in deltas.lines().skip(2) {
+            let delta: serde_json::Value = serde_json::from_str(line).unwrap();
+            assert!(delta.get("block_hashes").is_none());
+            assert_eq!(
+                delta["last_block"]["cv"].as_array().unwrap().len(),
+                blake3::OUT_LEN
+            );
+        }
+        let mut sink = staged.reopen().await.unwrap();
+        assert_eq!(staged.ledger.entries[0].block_hashes.len(), count);
+        let entry = &staged.offer.manifest.entries[0];
+        let start = staged.ledger.entries[0].start.unwrap();
+        sink.begin_entry(entry, start, count as u64).await.unwrap();
+        sink.verify_payload(entry, ContentDigestV2(*blake3::hash(&bytes).as_bytes()))
+            .await
+            .unwrap();
+        staged.store.save(&staged.ledger).await.unwrap();
+        let compacted = staged
+            .store
+            .load(staged.ledger.identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(compacted.entries, staged.ledger.entries);
+        staged.damage(bytes.len() as u64 - 1).await;
+        staged.reopen().await.unwrap();
+        assert_eq!(
+            staged.ledger.entries[0].next_plaintext_block,
+            count as u64 - 1
+        );
+        assert_eq!(staged.ledger.entries[0].block_hashes.len(), count - 1);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn changed_file_after_resume_cannot_inherit_the_validated_tree() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let mut staged = StagedFile::interrupted(&vec![2; 2 * block + 7], 2, false).await;
+    let mut sink = staged.reopen().await.unwrap();
+    let replacement = staged.path.with_extension("new");
+    fs::write(&replacement, vec![3; 2 * block]).await.unwrap();
+    fs::rename(replacement, &staged.path).await.unwrap();
+    assert!(
+        sink.begin_entry(
+            &staged.offer.manifest.entries[0],
+            staged.ledger.entries[0].start.unwrap(),
+            2
+        )
+        .await
+        .is_err()
+    );
+    staged.reopen().await.unwrap();
+    assert_eq!(staged.ledger.entries[0].next_plaintext_block, 0);
 }

@@ -471,9 +471,23 @@ the sender rebuilds the tree from consecutive valid records up to the receiver's
 confirmed boundary and seeks to the first uncached block. Missing or invalid
 records require local rehashing, never retransmission of confirmed blocks.
 The final block always participates in the root operation, even for exact
-multiples. The receiver rehashes its own staging file independently.
-It trims unjournaled writes, rolls back a torn block to the last full
-boundary, and rechecks completed files still in staging before resuming.
+multiples.
+
+The receiver computes its own subtrees from decoded plaintext. For multi-block
+files with the default geometry (up to 4 TiB), each durable journal delta adds
+one 32-byte chaining value and an optional local revision stamp. A compacted
+snapshot includes the full index. Saved, retired or reused payloads drop it.
+The stamp binds manifest, entry, file identity, length, modification and change
+times, and the reconstructed prefix. It only avoids rereading private staging
+when the provider supports stable identity and Unix timestamps have subsecond
+values. It cannot detect silent storage corruption that preserves all metadata.
+Other providers or changed stamps trigger local block checks. Short files,
+older ledgers and non-default block sizes retain streaming verification.
+
+Before reporting a resume boundary the receiver trims unjournaled writes,
+rolls back torn blocks, and checks unfinished and completed indexed staging.
+Contiguous resume keeps only the verified prefix before the first discrepancy.
+Every file must still match its ordinary whole-file BLAKE3 digest.
 Repair preserves the original entry encoding and any committed digest.
 A missing or damaged payload cannot turn an authenticated resume into
 a fresh offer. Finalized roots follow the existing save-intent rules.

@@ -1,5 +1,9 @@
 //! Receiver-owned local destination planning and same-storage staging.
 
+#[path = "receiver_blocks.rs"]
+mod receiver_blocks;
+
+use receiver_blocks::VerifiedBlocks;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -565,9 +569,14 @@ impl DestinationPlanStoreV2 {
     }
 }
 
+enum PayloadHash {
+    Streaming(Box<blake3::Hasher>),
+    Indexed(VerifiedBlocks),
+}
+
 struct OpenPayload {
     file: fs::File,
-    hasher: blake3::Hasher,
+    hasher: PayloadHash,
     bytes: u64,
 }
 
@@ -622,6 +631,7 @@ pub struct LocalDestinationProviderV2 {
     entry_paths: Vec<PathBuf>,
     entry_overrides: Vec<Option<String>>,
     payloads: HashMap<u32, OpenPayload>,
+    resumed_blocks: HashMap<u32, VerifiedBlocks>,
     reuse_objects: HashMap<u32, ReuseObject>,
     save_ledger_path: PathBuf,
     save_ledger: LocalSaveLedgerV2,
@@ -751,6 +761,7 @@ impl LocalDestinationProviderV2 {
             entry_paths,
             entry_overrides,
             payloads: HashMap::new(),
+            resumed_blocks: HashMap::new(),
             reuse_objects: HashMap::new(),
             save_ledger_path,
             save_ledger,
@@ -769,6 +780,7 @@ impl LocalDestinationProviderV2 {
         store: &crate::ReceiverDataPlaneStoreV2,
     ) -> Result<(), ManifestV2DataError> {
         ledger.validate(&self.manifest)?;
+        self.resumed_blocks.clear();
         for (entry_id, digest) in ledger.pending_reuse_entries() {
             let entry = &self.manifest.entries[entry_id as usize];
             let reuse = self
@@ -819,7 +831,44 @@ impl LocalDestinationProviderV2 {
                 file.set_len(keep).await?;
                 file.sync_all().await?;
             }
-            if let Some(expected) = pending.complete_digest
+            let (hashes, stamp) = ledger.block_index(entry_id);
+            let count = keep.div_ceil(block);
+            if receiver_blocks::supported(entry.plaintext_size, block)
+                && count > 0
+                && hashes.len() as u64 >= count
+            {
+                let stamp = stamp.filter(|_| {
+                    self.plan.storage_domain.stable_object_identity
+                        && keep == pending.bytes
+                        && count == hashes.len() as u64
+                });
+                let mut verified = VerifiedBlocks::recover(
+                    &mut file,
+                    &hashes[..count as usize],
+                    stamp,
+                    self.save_ledger.manifest_digest,
+                    entry_id,
+                )
+                .await?;
+                let scanned_len = keep;
+                if verified.len() < count {
+                    keep = verified.len() * block;
+                } else if keep == pending.bytes
+                    && pending.complete_digest.is_some()
+                    && verified.digest() != pending.complete_digest
+                {
+                    keep = 0;
+                }
+                if keep != scanned_len {
+                    verified.check_revision(&file.metadata().await?)?;
+                    file.set_len(keep).await?;
+                    file.sync_all().await?;
+                    verified.revision = receiver_blocks::Revision::of(&file.metadata().await?);
+                }
+                if keep > 0 && (pending.complete_digest.is_none() || keep != pending.bytes) {
+                    self.resumed_blocks.insert(entry_id, verified);
+                }
+            } else if let Some(expected) = pending.complete_digest
                 && keep == pending.bytes
                 && hash_open_file(&mut file).await? != expected
             {
@@ -1134,7 +1183,15 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         start: EntryStartV2,
         next_plaintext_block: u64,
     ) -> Result<(), ManifestV2DataError> {
-        if entry.kind != ManifestEntryKindV2::RegularFile {
+        if entry.kind != ManifestEntryKindV2::RegularFile
+            || self.manifest.entries.get(entry.entry_id as usize) != Some(entry)
+            || start.entry_id != entry.entry_id
+            || start.plaintext_block_bytes == 0
+            || next_plaintext_block
+                > entry
+                    .plaintext_size
+                    .div_ceil(u64::from(start.plaintext_block_bytes))
+        {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
         let path = self.entry_paths[entry.entry_id as usize].clone();
@@ -1150,16 +1207,33 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         if metadata.len() != expected_bytes {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
-        let mut hasher = blake3::Hasher::new();
-        let mut remaining = expected_bytes;
-        let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
-        file.seek(std::io::SeekFrom::Start(0)).await?;
-        while remaining > 0 {
-            let length = remaining.min(buffer.len() as u64) as usize;
-            file.read_exact(&mut buffer[..length]).await?;
-            hasher.update(&buffer[..length]);
-            remaining -= length as u64;
-        }
+        let hasher = if let Some(blocks) = self.resumed_blocks.remove(&entry.entry_id) {
+            blocks.check_revision(&metadata)?;
+            if blocks.len() != next_plaintext_block {
+                return Err(DestinationPlanErrorV2::InvalidEntryState.into());
+            }
+            PayloadHash::Indexed(blocks)
+        } else if expected_bytes == 0
+            && receiver_blocks::supported(
+                entry.plaintext_size,
+                u64::from(start.plaintext_block_bytes),
+            )
+        {
+            PayloadHash::Indexed(VerifiedBlocks::new(&metadata))
+        } else {
+            let mut hasher = Box::new(blake3::Hasher::new());
+            if expected_bytes > 0 {
+                let mut remaining = expected_bytes;
+                let mut buffer = vec![0_u8; COPY_BUFFER_BYTES];
+                while remaining > 0 {
+                    let length = remaining.min(buffer.len() as u64) as usize;
+                    file.read_exact(&mut buffer[..length]).await?;
+                    hasher.update(&buffer[..length]);
+                    remaining -= length as u64;
+                }
+            }
+            PayloadHash::Streaming(hasher)
+        };
         file.seek(std::io::SeekFrom::Start(expected_bytes)).await?;
         self.payloads.insert(
             entry.entry_id,
@@ -1186,14 +1260,45 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
+        if let PayloadHash::Indexed(blocks) = &payload.hasher {
+            if blocks.len() != block.block_index
+                || block.encoded_bytes.is_empty()
+                || block.plaintext_offset != blocks.len() * crate::block_tree::BLOCK
+                || u64::from(block.plaintext_length)
+                    != entry
+                        .plaintext_size
+                        .saturating_sub(payload.bytes)
+                        .min(crate::block_tree::BLOCK)
+            {
+                return Err(ManifestV2DataError::BlockOrder);
+            }
+            blocks.check_revision(&payload.file.metadata().await?)?;
+        }
         payload.file.write_all(&block.encoded_bytes).await?;
         payload.file.sync_data().await?;
-        payload.hasher.update(&block.encoded_bytes);
+        match &mut payload.hasher {
+            PayloadHash::Streaming(hasher) => {
+                hasher.update(&block.encoded_bytes);
+            }
+            PayloadHash::Indexed(blocks) => blocks.written(
+                &block.encoded_bytes,
+                &payload.file.metadata().await?,
+                self.save_ledger.manifest_digest,
+                entry.entry_id,
+            ),
+        }
         payload.bytes = payload
             .bytes
             .checked_add(block.plaintext_length as u64)
             .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
         Ok(())
+    }
+
+    fn block_checkpoint(&self, entry_id: u32) -> Option<crate::ReceiverBlockCheckpointV2> {
+        match &self.payloads.get(&entry_id)?.hasher {
+            PayloadHash::Streaming(_) => None,
+            PayloadHash::Indexed(blocks) => blocks.last,
+        }
     }
 
     async fn try_choose_reuse(
@@ -1225,9 +1330,17 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             .get_mut(&entry.entry_id)
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
         payload.file.sync_all().await?;
+        let metadata = payload.file.metadata().await?;
+        let digest = match &payload.hasher {
+            PayloadHash::Streaming(hasher) => Some(ContentDigestV2(*hasher.finalize().as_bytes())),
+            PayloadHash::Indexed(blocks) => {
+                blocks.check_revision(&metadata)?;
+                blocks.digest()
+            }
+        };
         if payload.bytes != entry.plaintext_size
-            || payload.file.metadata().await?.len() != entry.plaintext_size
-            || ContentDigestV2(*payload.hasher.clone().finalize().as_bytes()) != final_digest
+            || metadata.len() != entry.plaintext_size
+            || digest != Some(final_digest)
         {
             return Err(ManifestV2DataError::FinalMismatch);
         }

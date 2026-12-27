@@ -1,21 +1,17 @@
 //! Sender-only acceleration. The receiver's authenticated block boundary
 //! remains authoritative. Each full non-final block is a BLAKE3 subtree.
-use blake3::hazmat::{
-    ChainingValue, HasherExt, Mode, merge_subtrees_non_root, merge_subtrees_root,
-};
-use envoix_protocol::manifest_v2::{ContentDigestV2, DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES};
+use crate::block_tree::{BLOCK, BlockTree, subtree};
+use blake3::hazmat::ChainingValue;
+use envoix_protocol::manifest_v2::ContentDigestV2;
 use std::io::{self, SeekFrom};
 use std::path::Path;
 use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
 
-const BLOCK: u64 = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as u64;
 const RECORD: usize = 2 * blake3::OUT_LEN;
-const _: () = assert!(BLOCK.is_power_of_two() && BLOCK >= blake3::CHUNK_LEN as u64);
 
 pub(super) struct Prefix {
-    blocks: u64,
-    stack: Vec<ChainingValue>,
+    tree: BlockTree,
     journal: Option<fs::File>,
     key: [u8; 32],
 }
@@ -64,8 +60,7 @@ async fn write_record(file: &mut fs::File, record: &[u8; RECORD]) -> io::Result<
 impl Prefix {
     pub(super) fn empty() -> Self {
         Self {
-            blocks: 0,
-            stack: Vec::new(),
+            tree: BlockTree::default(),
             journal: None,
             key: [0; 32],
         }
@@ -105,7 +100,7 @@ impl Prefix {
         }
         let mut reader = BufReader::new(file);
         let mut record = [0; RECORD];
-        while self.blocks < confirmed {
+        while self.tree.blocks() < confirmed {
             match reader.read_exact(&mut record).await {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -116,10 +111,10 @@ impl Prefix {
             if record != self.record(cv) {
                 break;
             }
-            self.merge(cv);
+            self.tree.merge(cv);
         }
         let mut file = reader.into_inner();
-        let end = self.blocks * RECORD as u64;
+        let end = self.tree.blocks() * RECORD as u64;
         file.set_len(end).await?;
         file.seek(SeekFrom::Start(end)).await?;
         Ok(file)
@@ -127,7 +122,7 @@ impl Prefix {
 
     fn record(&self, cv: ChainingValue) -> [u8; RECORD] {
         let mut hash = blake3::Hasher::new_keyed(&self.key);
-        hash.update(&self.blocks.to_le_bytes()).update(&cv);
+        hash.update(&self.tree.blocks().to_le_bytes()).update(&cv);
         let mut record = [0; RECORD];
         record[..blake3::OUT_LEN].copy_from_slice(&cv);
         record[blake3::OUT_LEN..].copy_from_slice(hash.finalize().as_bytes());
@@ -135,19 +130,12 @@ impl Prefix {
     }
 
     pub(super) fn offset(&self) -> u64 {
-        self.blocks * BLOCK
-    }
-
-    fn subtree(&self, bytes: &[u8]) -> ChainingValue {
-        blake3::Hasher::new()
-            .set_input_offset(self.offset())
-            .update(bytes)
-            .finalize_non_root()
+        self.tree.blocks() * BLOCK
     }
 
     pub(super) async fn push(&mut self, bytes: &[u8]) {
         debug_assert_eq!(bytes.len() as u64, BLOCK);
-        let cv = self.subtree(bytes);
+        let cv = subtree(self.offset(), bytes);
         let record = self.record(cv);
         if let Some(file) = &mut self.journal
             && let Err(error) = write_record(file, &record).await
@@ -155,28 +143,14 @@ impl Prefix {
             tracing::debug!(%error, "sender prefix cache write failed");
             self.journal = None;
         }
-        self.merge(cv);
-    }
-
-    // One left subtree per set bit in the number of complete blocks.
-    fn merge(&mut self, mut cv: ChainingValue) {
-        for _ in 0..self.blocks.trailing_ones() {
-            let left = self.stack.pop().expect("one subtree per occupied level");
-            cv = merge_subtrees_non_root(&left, &cv, Mode::Hash);
-        }
-        self.stack.push(cv);
-        self.blocks += 1;
+        self.tree.merge(cv);
     }
 
     pub(super) fn finish(&self, last: &[u8]) -> blake3::Hash {
-        let Some((left, rest)) = self.stack.split_first() else {
+        if self.tree.blocks() == 0 {
             return blake3::hash(last);
-        };
-        let mut right = self.subtree(last);
-        for cv in rest.iter().rev() {
-            right = merge_subtrees_non_root(cv, &right, Mode::Hash);
         }
-        merge_subtrees_root(left, &right, Mode::Hash)
+        self.tree.finish(subtree(self.offset(), last))
     }
 }
 

@@ -1,5 +1,6 @@
 //! Canonical Manifest v2 transfer preparation, data plane, and persistence.
 
+mod block_tree;
 mod delivery_v2;
 mod destination_v2;
 mod job;
@@ -29,8 +30,9 @@ pub use job::{
 pub use manifest_v2_engine::{
     ManifestV2DataError, ManifestV2DataPlane, ManifestV2PayloadSink, ManifestV2ProgressPhase,
     ManifestV2ProgressSink, ManifestV2ResultGate, NoopManifestV2ResultGate,
-    ReceiverDataPlaneLedgerV2, ReceiverDataPlaneStoreV2, ReceiverDataPlaneSummaryV2, SavedEntryV2,
-    SenderDataPlaneSummaryV2, SenderResumeIntentV2, VerifiedEntryV2, sender_resume_intent,
+    ReceiverBlockCheckpointV2, ReceiverDataPlaneLedgerV2, ReceiverDataPlaneStoreV2,
+    ReceiverDataPlaneSummaryV2, SavedEntryV2, SenderDataPlaneSummaryV2, SenderResumeIntentV2,
+    VerifiedEntryV2, sender_resume_intent,
 };
 
 use std::collections::VecDeque;
