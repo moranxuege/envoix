@@ -19,6 +19,7 @@ use crate::{
 struct ChannelConnection {
     smart: bool,
     sent_lengths: Vec<usize>,
+    digest_proposals: Vec<u32>,
     repair: bool,
     outgoing: UnboundedSender<ManifestV2Frame>,
     incoming: UnboundedReceiver<ManifestV2Frame>,
@@ -31,6 +32,7 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
         ChannelConnection {
             smart: false,
             sent_lengths: Vec::new(),
+            digest_proposals: Vec::new(),
             repair: false,
             outgoing: left_to_right,
             incoming: left_incoming,
@@ -38,6 +40,7 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
         ChannelConnection {
             smart: false,
             sent_lengths: Vec::new(),
+            digest_proposals: Vec::new(),
             repair: false,
             outgoing: right_to_left,
             incoming: right_incoming,
@@ -64,6 +67,11 @@ impl ManifestV2FrameConnection for ChannelConnection {
     ) -> Result<(), ProtocolError> {
         if let ManifestV2Frame::EntryBlock(ref block) = frame {
             self.sent_lengths.push(block.encoded_bytes.len());
+        }
+        if let ManifestV2Frame::EntryContentDigest(ref digest) = frame
+            && digest.decision == EntryDigestDecisionV2::Proposed
+        {
+            self.digest_proposals.push(digest.entry_id);
         }
         self.outgoing.send(frame).expect("peer remains open");
         Ok(())
@@ -589,14 +597,67 @@ async fn transfer_and_measure(
         let file_id = job.list_roots()[0].item_id;
         job.hash_entry(file_id).await.unwrap();
     }
+    let (sent, _) = transfer_prepared_job(temporary.path(), job, smart).await;
+    assert_eq!(
+        fs::read(temporary.path().join("received").join(name))
+            .await
+            .unwrap(),
+        source_bytes
+    );
+    sent.sent_lengths
+}
+
+#[tokio::test]
+async fn deferred_folder_entries_complete_without_round_trips_and_root_reuse_still_works() {
+    let temporary = tempdir().unwrap();
+    let base = temporary.path();
+    let folder = base.join("folder");
+    let target = base.join("received");
+    fs::create_dir_all(folder.join("sub")).await.unwrap();
+    fs::create_dir(&target).await.unwrap();
+    let nested = [("note", "one"), ("sub/note", "two"), ("sub/empty", "")];
+    for (name, bytes) in nested {
+        fs::write(folder.join(name), bytes).await.unwrap();
+    }
+    let existing = base.join("existing.txt");
+    fs::write(&existing, b"same content").await.unwrap();
+    fs::copy(&existing, target.join("existing.txt"))
+        .await
+        .unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    job.add_local_path(folder).await.unwrap();
+    job.add_local_path(existing).await.unwrap();
+    job.prepare_all().await.unwrap();
+    let (sent, results) = transfer_prepared_job(base, job, false).await;
+    let existing = results.last().unwrap();
+    assert_eq!(sent.digest_proposals, [existing.entry_id]);
+    assert_eq!(sent.sent_lengths.len(), 2);
+    assert_eq!(existing.result, EntryResultKindV2::ReusedExisting);
+    assert_eq!(
+        fs::read(target.join("existing.txt")).await.unwrap(),
+        b"same content"
+    );
+    for (name, bytes) in nested {
+        assert_eq!(
+            fs::read(target.join("folder").join(name)).await.unwrap(),
+            bytes.as_bytes()
+        );
+    }
+}
+
+async fn transfer_prepared_job(
+    base: &Path,
+    mut job: CanonicalTransferJob,
+    smart: bool,
+) -> (ChannelConnection, Vec<EntryResultV2>) {
     let manifest = job.seal_for_send().unwrap().clone();
     let offer = build_manifest_offer_v2(manifest).unwrap();
 
-    let target = temporary.path().join("received");
+    let target = base.join("received");
     let plan = DestinationWritePlanV2::create(
         &offer,
         DestinationRequestV2 {
-            target_directory: target.clone(),
+            target_directory: target,
             copy_staging_directory: None,
             decision: DestinationDecisionV2::UseDirectSave,
             target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES * 4),
@@ -608,14 +669,13 @@ async fn transfer_and_measure(
     )
     .await
     .unwrap();
-    let final_path = plan.target_path_for_root(0).unwrap();
     let accept = plan.create_initial_accept(&offer).unwrap();
     let mut destination = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
         .await
         .unwrap();
     let mut receiver_ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept.clone()).unwrap();
-    let receiver_store = ReceiverDataPlaneStoreV2::new(temporary.path().join("receiver-state"));
-    let sender_store = SenderDeliveryStoreV2::new(temporary.path().join("sender-state"));
+    let receiver_store = ReceiverDataPlaneStoreV2::new(base.join("receiver-state"));
+    let sender_store = SenderDeliveryStoreV2::new(base.join("sender-state"));
     let mut sender_record = SenderDeliveryRecordV2::new(&offer);
     let sender_progress = RecordingProgress::default();
     let receiver_progress = RecordingProgress::default();
@@ -655,7 +715,6 @@ async fn transfer_and_measure(
     let receiver_result = receiver_result.unwrap();
 
     assert_eq!(sender_result.entry_results, receiver_result.entry_results);
-    assert_eq!(fs::read(final_path).await.unwrap(), source_bytes);
     assert_eq!(
         sender_record.phase(),
         SenderTransferPhaseV2::WaitingForReceiverSave
@@ -671,7 +730,7 @@ async fn transfer_and_measure(
         receiver_progress.phases.lock().unwrap().last(),
         Some(&ManifestV2ProgressPhase::FinalizingDelivery)
     );
-    sender_connection.sent_lengths
+    (sender_connection, sender_result.entry_results)
 }
 
 #[test]
@@ -1153,6 +1212,62 @@ impl StagedFile {
         assert_eq!(self.ledger.entries[0].completion.is_some(), complete);
     }
 
+    async fn propose_and_interrupt(
+        &mut self,
+        digest: ContentDigestV2,
+    ) -> Result<EntryDigestDecisionV2, ManifestV2DataError> {
+        use envoix_protocol::manifest_v2_frames::{CancelScopeV2, CancelV2};
+        let mut sink = self.reopen().await.unwrap();
+        let (mut sender, mut receiver) = connection_pair();
+        sender
+            .outgoing
+            .send(ManifestV2Frame::EntryStart(
+                self.ledger.entries[0].start.unwrap(),
+            ))
+            .unwrap();
+        sender
+            .outgoing
+            .send(ManifestV2Frame::EntryContentDigest(
+                EntryContentDigestFrameV2 {
+                    identity: self.ledger.identity,
+                    entry_id: 0,
+                    digest,
+                    decision: EntryDigestDecisionV2::Proposed,
+                },
+            ))
+            .unwrap();
+        sender
+            .outgoing
+            .send(ManifestV2Frame::Cancel(CancelV2 {
+                identity: self.ledger.identity,
+                scope: CancelScopeV2::Job,
+                entry_id: None,
+                failure_code: 1,
+            }))
+            .unwrap();
+        let result = ManifestV2DataPlane::receive(
+            &self.offer,
+            &mut self.ledger,
+            &self.store,
+            &mut sink,
+            &mut receiver,
+            &RecordingProgress::default(),
+            &NoopManifestV2ResultGate,
+        )
+        .await;
+
+        match result {
+            Err(ManifestV2DataError::UnexpectedFrame("peer canceled entry")) => {}
+            Err(error) => return Err(error),
+            Ok(_) => panic!("interrupted before payload"),
+        }
+        let ManifestV2Frame::EntryContentDigest(reply) = sender.incoming.try_recv().unwrap() else {
+            panic!("expected digest response");
+        };
+        assert_eq!(reply.digest, digest);
+        Ok(reply.decision)
+    }
+
     async fn damage(&self, offset: u64) {
         let mut file = fs::OpenOptions::new()
             .write(true)
@@ -1568,40 +1683,39 @@ async fn compressed_repair_sends_only_holes_but_hashes_the_complete_stream() {
 }
 
 #[tokio::test]
+async fn deferred_replay_keeps_continue_payload_when_a_matching_file_appears() {
+    let bytes = b"unchanged";
+    let digest = ContentDigestV2(*blake3::hash(bytes).as_bytes());
+    let mut staged = StagedFile::new(bytes, 0, false).await;
+    assert_eq!(
+        staged.propose_and_interrupt(digest).await.unwrap(),
+        EntryDigestDecisionV2::ContinuePayload
+    );
+    let path = staged.plan.target_path_for_root(0).unwrap();
+    fs::write(&path, bytes).await.unwrap();
+    assert_eq!(
+        staged.propose_and_interrupt(digest).await.unwrap(),
+        EntryDigestDecisionV2::ContinuePayload
+    );
+    let restored = staged
+        .store
+        .load(staged.ledger.identity)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(restored.entries[0].arbiter, EntryArbiterV2::PayloadOpen);
+    assert_eq!(fs::read(path).await.unwrap(), bytes);
+}
+
+#[tokio::test]
 async fn repair_conflict_does_not_reset_an_already_committed_deferred_digest() {
     let bytes = b"original";
     let mut staged = StagedFile::new(bytes, bytes.len(), true).await;
     let digest = staged.ledger.entries[0].content_digest;
     staged.damage(0).await;
-    let mut sink = staged.reopen().await.unwrap();
-    let (sender, mut receiver) = connection_pair();
-    sender
-        .outgoing
-        .send(ManifestV2Frame::EntryStart(
-            staged.ledger.entries[0].start.unwrap(),
-        ))
-        .unwrap();
-    sender
-        .outgoing
-        .send(ManifestV2Frame::EntryContentDigest(
-            EntryContentDigestFrameV2 {
-                identity: staged.ledger.identity,
-                entry_id: 0,
-                digest: ContentDigestV2([42; 32]),
-                decision: EntryDigestDecisionV2::Proposed,
-            },
-        ))
-        .unwrap();
-    let result = ManifestV2DataPlane::receive(
-        &staged.offer,
-        &mut staged.ledger,
-        &staged.store,
-        &mut sink,
-        &mut receiver,
-        &RecordingProgress::default(),
-        &NoopManifestV2ResultGate,
-    )
-    .await;
+    let result = staged
+        .propose_and_interrupt(ContentDigestV2([42; 32]))
+        .await;
     assert!(matches!(result, Err(ManifestV2DataError::DigestConflict)));
     staged.reopen().await.unwrap();
     assert_eq!(staged.ledger.entries[0].content_digest, digest);

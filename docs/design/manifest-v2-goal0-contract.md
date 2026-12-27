@@ -494,10 +494,13 @@ Evidence sources:
 ## 9. T3 late digest, reuse, checkpoints, and crash ordering
 
 The sequential sender feeds BLAKE3 from the same plaintext buffers used for
-encoding. For a deferred digest it proposes the result before sending the last
-block, including when that block is the entire file. A successful reuse decision
-saves at most that block. Empty files still negotiate their digest. The authenticated
-next block number describes the entire contiguous prefix.
+encoding. Only a standalone file can reuse an existing destination object.
+For a deferred standalone file, including an empty file, the sender proposes
+the digest before the last block. Reuse saves at most that block. Directory
+members send their deferred digest in `EntryComplete`, avoiding a round trip
+and a journal sync per file. The receiver commits that digest only after
+verifying the payload. The authenticated next block number describes the
+entire contiguous prefix.
 
 The sender keeps a disposable `sender-delivery/job-<hex>.b3` journal for
 the current multi-block file. Each non-final 4 MiB plaintext block contributes
@@ -570,10 +573,11 @@ Rules:
 
 1. `Known` digest may choose `ReuseExisting` before payload only when the
    destination holds a stable opened object identity.
-2. `Deferred` starts payload immediately. The sender proposes the first
-   `EntryContentDigest`; the receiver commits it set-or-equal and replies with
-   the same frame carrying `ContinuePayload` or `ReuseExisting`. Exact duplicate
-   proposals replay the committed decision; a different value fails.
+2. `Deferred` permits payload before the digest. When the sender proposes
+   `EntryContentDigest`, the receiver commits the digest and replies with
+   the same frame carrying `ContinuePayload` or `ReuseExisting`. Exact duplicates
+   replay that decision even after reconnect. A different digest fails.
+   Receivers still accept proposals for directory members from older senders.
 3. Receiver comparison and payload may race. Reuse wins only while the arbiter
    is `PayloadOpen`; sender stops at the next complete compression-block boundary.
 4. A complete block is decode-verified, BLAKE3-fed, flushed according to the

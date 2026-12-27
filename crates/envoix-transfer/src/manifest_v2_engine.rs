@@ -1419,8 +1419,8 @@ where
     let mut smart = progress.smart;
     let mut preference = encoding;
     let mut reuse_chosen = false;
-    // Hash exactly the plaintext we feed to the encoder. Hold the last block
-    // until the receiver decides whether to reuse its existing object.
+    // Only standalone files are reuse candidates. Directory members bind
+    // their digest in EntryComplete without a per-file round trip.
     let final_digest = loop {
         if let Some(map) = progress.repair
             && let Some(offset) = prefix.skip_verified(map).await
@@ -1449,13 +1449,15 @@ where
             }
             if known_digest.is_none() {
                 source.verify_unchanged().await?;
-                reuse_chosen = send_late_digest_and_receive_status(
-                    connection,
-                    identity,
-                    entry.entry_id,
-                    digest,
-                )
-                .await?;
+                if entry.parent_entry_id.is_none() {
+                    reuse_chosen = send_late_digest_and_receive_status(
+                        connection,
+                        identity,
+                        entry.entry_id,
+                        digest,
+                    )
+                    .await?;
+                }
             }
             Some(digest)
         } else {
@@ -1669,37 +1671,39 @@ where
                         "receiver expected a proposed content digest",
                     ));
                 }
-                if set_or_equal_digest(&mut ledger.entries[checkpoint_index], digest_frame.digest)
-                    .is_err()
-                {
-                    retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
-                    return Err(ManifestV2DataError::DigestConflict);
+                let checkpoint = &mut ledger.entries[checkpoint_index];
+                // A committed response survives retransmission and reconnect,
+                // even when another matching file has appeared in the meantime.
+                if let Some(existing) = checkpoint.content_digest {
+                    if existing != digest_frame.digest {
+                        retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
+                        return Err(ManifestV2DataError::DigestConflict);
+                    }
+                } else {
+                    if checkpoint.arbiter == EntryArbiterV2::PayloadOpen
+                        && !checkpoint.repairing_completed
+                        && sink.try_choose_reuse(entry, digest_frame.digest).await?
+                    {
+                        let received_plaintext = checkpoint
+                            .plaintext_bytes
+                            .checked_add(verified_suffix_bytes(
+                                entry,
+                                checkpoint.next_plaintext_block,
+                                repair_for(&ledger.repairs, entry.entry_id),
+                            ))
+                            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
+                        checkpoint.arbiter = EntryArbiterV2::ReuseChosen;
+                        checkpoint.next_plaintext_block = 0;
+                        checkpoint.plaintext_bytes = 0;
+                        checkpoint.record_block(None);
+                        *completed_plaintext_bytes = completed_plaintext_bytes
+                            .checked_add(entry.plaintext_size.saturating_sub(received_plaintext))
+                            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
+                        progress.on_progress(*completed_plaintext_bytes, total_plaintext_bytes);
+                    }
+                    checkpoint.content_digest = Some(digest_frame.digest);
+                    journal.append(checkpoint).await?;
                 }
-                if ledger.entries[checkpoint_index].arbiter == EntryArbiterV2::PayloadOpen
-                    && !ledger.entries[checkpoint_index].repairing_completed
-                    && sink.try_choose_reuse(entry, digest_frame.digest).await?
-                {
-                    let checkpoint = &ledger.entries[checkpoint_index];
-                    let received_plaintext = checkpoint
-                        .plaintext_bytes
-                        .checked_add(verified_suffix_bytes(
-                            entry,
-                            checkpoint.next_plaintext_block,
-                            repair_for(&ledger.repairs, entry.entry_id),
-                        ))
-                        .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-                    ledger.entries[checkpoint_index].arbiter = EntryArbiterV2::ReuseChosen;
-                    ledger.entries[checkpoint_index].next_plaintext_block = 0;
-                    ledger.entries[checkpoint_index].plaintext_bytes = 0;
-                    ledger.entries[checkpoint_index].record_block(None);
-                    *completed_plaintext_bytes = completed_plaintext_bytes
-                        .checked_add(entry.plaintext_size.saturating_sub(received_plaintext))
-                        .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-                    progress.on_progress(*completed_plaintext_bytes, total_plaintext_bytes);
-                }
-                journal
-                    .append(&mut ledger.entries[checkpoint_index])
-                    .await?;
                 let decision =
                     if ledger.entries[checkpoint_index].arbiter == EntryArbiterV2::ReuseChosen {
                         EntryDigestDecisionV2::ReuseExisting
@@ -2350,20 +2354,6 @@ fn decode_block(
         return Err(ManifestV2DataError::InvalidCompressedBlock);
     }
     Ok(block)
-}
-
-fn set_or_equal_digest(
-    checkpoint: &mut ReceiverEntryCheckpointV2,
-    digest: ContentDigestV2,
-) -> Result<(), ManifestV2DataError> {
-    match checkpoint.content_digest {
-        Some(existing) if existing != digest => Err(ManifestV2DataError::DigestConflict),
-        Some(_) => Ok(()),
-        None => {
-            checkpoint.content_digest = Some(digest);
-            Ok(())
-        }
-    }
 }
 
 async fn recv_entry_result<C>(
