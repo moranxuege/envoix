@@ -537,6 +537,15 @@ digest. An unavailable or changed stamp requires a local content check.
 Directory membership must match the accepted plan exactly. A reused file must
 still resolve at its original name and match the opened file and digest.
 
+For small independently selected files, direct save groups up to 64 roots
+and up to 4 MiB of plaintext per batch. The receiver first durably records
+the pending save intents together. It then publishes each name exclusively,
+syncs the shared parent directories and replaces the save ledger with the
+completed states. A crash or collision partway through can leave a visible
+prefix. On restart the same intents drive exact adoption of that prefix.
+No result is acknowledged early. Larger roots, directories and explicit
+copies retain individual save barriers. The on-disk schema is unchanged.
+
 An interrupted save can rebuild a damaged private copy or bind a repaired
 private root to a new save intent before an exclusive rename. If only the
 public name survives a rename, adoption requires the previous intent, a matching

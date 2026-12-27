@@ -459,7 +459,7 @@ async fn finalization_adopts_only_unchanged_content_after_a_rename_crash() {
         let digest = root_content_digest(&offer.manifest, &verified, 0).unwrap();
         let identity = object_identity(&source, digest, true).await.unwrap();
         provider.persist_new_save_intent(0, identity).await.unwrap();
-        provider.finalize_root_source(0, &source).await.unwrap();
+        provider.rename_reserved_root(0, &source).await.unwrap();
         drop(provider);
         let path = target.join("report.txt");
         fs::write(&path, vec![0; FILE_BYTES.len()]).await.unwrap();
@@ -566,4 +566,163 @@ async fn finalization_uses_only_a_current_stamp_for_direct_save() {
             if reusable { 0 } else { FILE_BYTES.len() as u64 }
         );
     }
+}
+
+async fn staged_small_roots(
+    directory: &Path,
+    count: u32,
+) -> (ManifestV2, LocalDestinationProviderV2, Vec<VerifiedEntryV2>) {
+    let mut manifest = offer().manifest;
+    let root = manifest.roots.pop().unwrap();
+    let entry = manifest.entries.pop().unwrap();
+    for id in 0..count {
+        let name = format!("file-{id}.txt");
+        let mut root = root.clone();
+        root.root_id = id;
+        root.root_entry_id = id;
+        root.requested_name.clone_from(&name);
+        manifest.roots.push(root);
+        manifest.entries.push(ManifestEntryV2 {
+            entry_id: id,
+            root_id: id,
+            component: name,
+            ..entry.clone()
+        });
+    }
+    manifest.totals.file_count = count;
+    manifest.totals.total_plaintext_bytes = u64::from(count) * FILE_BYTES.len() as u64;
+    let offer = build_manifest_offer_v2(manifest).unwrap();
+    let plan = finalization_plan(&offer, directory, true).await;
+    let mut provider = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    let mut verified = Vec::new();
+    for id in 0..count {
+        verified.push(stage_test_file(&mut provider, &offer.manifest, id).await);
+    }
+    (offer.manifest, provider, verified)
+}
+
+#[tokio::test]
+async fn save_batch_bounds_ledger_writes_for_many_small_roots() {
+    const COUNT: u32 = 128;
+    let directory = tempdir().unwrap();
+    let (manifest, mut provider, verified) = staged_small_roots(directory.path(), COUNT).await;
+    let results = provider.commit_job(&manifest, &verified).await.unwrap();
+    let writes = provider.save_ledger_writes.load(Ordering::Relaxed);
+    let bytes = provider.save_ledger_bytes.load(Ordering::Relaxed);
+    assert_eq!(results.len(), COUNT as usize);
+    for id in 0..COUNT {
+        let path = provider.plan.target_path_for_root(id).unwrap();
+        assert_eq!(fs::read(path).await.unwrap(), FILE_BYTES);
+    }
+    let batches = u64::from(COUNT).div_ceil(MAX_SAVE_BATCH_ROOTS as u64);
+    assert_eq!(writes, batches * 2);
+    const MAX_BYTES_PER_ROOT: u64 = 2 * 1024;
+    assert!(
+        bytes < u64::from(COUNT) * MAX_BYTES_PER_ROOT,
+        "wrote {bytes} bytes"
+    );
+}
+
+#[tokio::test]
+async fn save_batch_recovers_the_renamed_prefix_after_a_late_collision() {
+    let directory = tempdir().unwrap();
+    let (manifest, mut provider, verified) = staged_small_roots(directory.path(), 4).await;
+    let plan = provider.plan().clone();
+    let collision = plan.target_path_for_root(2).unwrap();
+    fs::write(&collision, b"existing").await.unwrap();
+    assert!(matches!(
+        provider.commit_job(&manifest, &verified).await,
+        Err(ManifestV2DataError::Destination(
+            DestinationPlanErrorV2::DestinationContended
+        ))
+    ));
+    assert_eq!(fs::read(&collision).await.unwrap(), b"existing");
+    assert!(plan.target_path_for_root(0).unwrap().is_file());
+    assert!(!plan.target_path_for_root(3).unwrap().exists());
+    let durable: LocalSaveLedgerV2 =
+        serde_json::from_slice(&fs::read(&provider.save_ledger_path).await.unwrap()).unwrap();
+    assert!(
+        durable
+            .roots
+            .iter()
+            .all(|state| matches!(state, RootSaveStateV2::FinalizeIntent { .. }))
+    );
+    drop(provider);
+    fs::remove_file(collision).await.unwrap();
+    let mut recovered = LocalDestinationProviderV2::new(plan, manifest.clone())
+        .await
+        .unwrap();
+    recovered.commit_job(&manifest, &verified).await.unwrap();
+    for root in &manifest.roots {
+        let path = recovered.plan.target_path_for_root(root.root_id).unwrap();
+        assert_eq!(fs::read(path).await.unwrap(), FILE_BYTES);
+    }
+    let repeated = recovered.commit_job(&manifest, &verified).await.unwrap();
+    assert_eq!(repeated.len(), manifest.roots.len());
+}
+
+#[tokio::test]
+async fn save_batch_failed_intent_cannot_authorize_a_rename_on_retry() {
+    for count in [1, 3] {
+        let directory = tempdir().unwrap();
+        let (manifest, mut provider, verified) = staged_small_roots(directory.path(), count).await;
+        let blocked = provider.save_ledger_path.with_extension("tmp");
+        fs::create_dir(&blocked).await.unwrap();
+        for _ in 0..2 {
+            assert!(provider.commit_job(&manifest, &verified).await.is_err());
+            assert!(
+                provider
+                    .save_ledger
+                    .roots
+                    .iter()
+                    .all(|state| matches!(state, RootSaveStateV2::Pending))
+            );
+            assert!(!provider.plan.target_path_for_root(0).unwrap().exists());
+        }
+        fs::remove_dir(blocked).await.unwrap();
+        provider.commit_job(&manifest, &verified).await.unwrap();
+        assert_eq!(provider.save_ledger_writes.load(Ordering::Relaxed), 2);
+    }
+}
+
+#[tokio::test]
+async fn save_batch_mixes_reuse_with_direct_files_and_is_idempotent() {
+    let directory = tempdir().unwrap();
+    let (manifest, mut provider, mut verified) = staged_small_roots(directory.path(), 3).await;
+    let path = provider.plan.target_path_for_root(1).unwrap();
+    fs::write(&path, FILE_BYTES).await.unwrap();
+    assert!(
+        provider
+            .try_choose_reuse(&manifest.entries[1], verified[1].final_digest.unwrap())
+            .await
+            .unwrap()
+    );
+    verified[1].completion_choice = EntryCompletionChoiceV2::ReuseChosen;
+    let results = provider.commit_job(&manifest, &verified).await.unwrap();
+    assert_eq!(results[1].result, EntryResultKindV2::ReusedExisting);
+    assert_eq!(results[0].result, EntryResultKindV2::Saved);
+    let writes = provider.save_ledger_writes.load(Ordering::Relaxed);
+    provider.commit_job(&manifest, &verified).await.unwrap();
+    assert_eq!(provider.save_ledger_writes.load(Ordering::Relaxed), writes);
+    assert_eq!(fs::read(path).await.unwrap(), FILE_BYTES);
+}
+
+#[tokio::test]
+async fn save_batch_keeps_large_files_directories_and_explicit_copies_separate() {
+    let directory = tempdir().unwrap();
+    let (manifest, mut provider, _) = staged_small_roots(directory.path(), 3).await;
+    let first = provider.manifest.entries[0].plaintext_size;
+    provider.manifest.entries[1].plaintext_size = MAX_SAVE_BATCH_BYTES - first;
+    assert_eq!(provider.save_batch_len(&manifest.roots), 2);
+    provider.manifest.entries[1].plaintext_size += 1;
+    assert_eq!(provider.save_batch_len(&manifest.roots), 1);
+    provider.manifest.entries[1].plaintext_size = first;
+    provider.manifest.entries[1].kind = ManifestEntryKindV2::Directory;
+    assert_eq!(provider.save_batch_len(&manifest.roots), 1);
+    assert_eq!(provider.save_batch_len(&manifest.roots[1..]), 1);
+    provider.manifest.entries[1].kind = ManifestEntryKindV2::RegularFile;
+    provider.plan.mode = DestinationModeV2::CopyAfterVerify;
+    assert_eq!(provider.save_batch_len(&manifest.roots), 1);
 }

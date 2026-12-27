@@ -14,8 +14,8 @@ use std::ffi::CString;
 
 use async_trait::async_trait;
 use envoix_protocol::manifest_v2::{
-    ContentDigestV2, JobIdV2, ManifestEntryKindV2, ManifestEntryV2, ManifestOfferV2, ManifestV2,
-    build_manifest_offer_v2,
+    ContentDigestV2, JobIdV2, ManifestEntryKindV2, ManifestEntryV2, ManifestOfferV2,
+    ManifestRootV2, ManifestV2, build_manifest_offer_v2,
 };
 use envoix_protocol::manifest_v2_frames::{
     EntryBlockV2, EntryCompletionChoiceV2, EntryDispositionV2, EntryPlanV2, EntryResultKindV2,
@@ -32,6 +32,10 @@ pub const POST_SAVE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 pub const AUTO_RECEIVE_PLAINTEXT_LIMIT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const LOCAL_SAVE_LEDGER_SCHEMA_VERSION: u16 = 1;
+// Limit crash-time adoption to at most one block of small direct files.
+// Directories, large files and explicit copies keep individual save barriers.
+const MAX_SAVE_BATCH_ROOTS: usize = 64;
+const MAX_SAVE_BATCH_BYTES: u64 = crate::block_tree::BLOCK;
 static NEXT_RENAME_PROBE: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -671,6 +675,10 @@ pub struct LocalDestinationProviderV2 {
     verified_stamps: HashMap<u32, ContentDigestV2>,
     #[cfg(test)]
     finalization_rehash_bytes: AtomicU64,
+    #[cfg(test)]
+    save_ledger_writes: AtomicU64,
+    #[cfg(test)]
+    save_ledger_bytes: AtomicU64,
     reuse_objects: HashMap<u32, ReuseObject>,
     save_ledger_path: PathBuf,
     save_ledger: LocalSaveLedgerV2,
@@ -804,6 +812,10 @@ impl LocalDestinationProviderV2 {
             verified_stamps: HashMap::new(),
             #[cfg(test)]
             finalization_rehash_bytes: AtomicU64::new(0),
+            #[cfg(test)]
+            save_ledger_writes: AtomicU64::new(0),
+            #[cfg(test)]
+            save_ledger_bytes: AtomicU64::new(0),
             reuse_objects: HashMap::new(),
             save_ledger_path,
             save_ledger,
@@ -1115,12 +1127,7 @@ impl LocalDestinationProviderV2 {
         let staging_root = self.root_staging_path(root_id);
         let mut directories = Vec::new();
         let mut expected = HashSet::new();
-        for entry in self
-            .manifest
-            .entries
-            .iter()
-            .filter(|entry| entry.root_id == root_id)
-        {
+        for entry in root_entries(&self.manifest, root_id) {
             let id = entry.entry_id;
             let relative = self.entry_paths[id as usize]
                 .strip_prefix(&staging_root)
@@ -1241,6 +1248,108 @@ impl LocalDestinationProviderV2 {
         }
     }
 
+    fn save_batch_len(&self, roots: &[ManifestRootV2]) -> usize {
+        if self.plan.mode != DestinationModeV2::DirectSave {
+            return 1;
+        }
+        let mut budget = MAX_SAVE_BATCH_BYTES;
+        let mut count = 0;
+        for root in roots.iter().take(MAX_SAVE_BATCH_ROOTS) {
+            let entry = &self.manifest.entries[root.root_entry_id as usize];
+            if entry.kind != ManifestEntryKindV2::RegularFile || entry.plaintext_size > budget {
+                break;
+            }
+            budget -= entry.plaintext_size;
+            count += 1;
+        }
+        count.max(1)
+    }
+
+    async fn commit_batch(
+        &mut self,
+        roots: &[ManifestRootV2],
+        verified: &[VerifiedEntryV2],
+    ) -> Result<(), ManifestV2DataError> {
+        // All fresh direct intents must be durable before the first rename.
+        // Interrupted batches use the same exact-adoption path as single roots.
+        if roots.len() > 1 {
+            let mut intents = self.save_ledger.clone();
+            for root in roots {
+                let state = &mut intents.roots[root.root_id as usize];
+                if matches!(state, RootSaveStateV2::Pending)
+                    && verified[root.root_entry_id as usize].completion_choice
+                        == EntryCompletionChoiceV2::PayloadComplete
+                {
+                    let digest = root_content_digest(&self.manifest, verified, root.root_id)?;
+                    let identity = object_identity(
+                        &self.root_staging_path(root.root_id),
+                        digest,
+                        self.plan.storage_domain.stable_object_identity,
+                    )
+                    .await?;
+                    *state = self.save_intent(root.root_id, identity)?;
+                }
+            }
+            self.save_effect_ledger(intents).await?;
+        }
+
+        let mut completed = self.save_ledger.clone();
+        let mut published_root = None;
+        for root in roots {
+            let index = root.root_id as usize;
+            let entry = verified[root.root_entry_id as usize];
+            if entry.completion_choice == EntryCompletionChoiceV2::ReuseChosen {
+                let reuse = self
+                    .reuse_objects
+                    .get(&root.root_entry_id)
+                    .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
+                // An old handle can outlive its name. Check the live path too.
+                let live = self
+                    .try_open_reuse(
+                        &self.manifest.entries[root.root_entry_id as usize],
+                        reuse.digest,
+                    )
+                    .await?
+                    .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
+                if entry.final_digest != Some(reuse.digest)
+                    || live.final_name != reuse.final_name
+                    || Revision::of(&live.file.metadata().await?)
+                        != Revision::of(&reuse.file.metadata().await?)
+                {
+                    return Err(DestinationPlanErrorV2::ReusedObjectLost.into());
+                }
+                completed.roots[index] = RootSaveStateV2::Saved {
+                    result: SavedRootResultV2::ReusedExisting,
+                    final_name: reuse.final_name.clone(),
+                };
+            } else if !matches!(
+                completed.roots[index],
+                RootSaveStateV2::Saved {
+                    result: SavedRootResultV2::Saved,
+                    ..
+                }
+            ) {
+                self.finalize_verified_root(root.root_id, verified).await?;
+                published_root = Some(root.root_id);
+                completed.roots[index] = RootSaveStateV2::Saved {
+                    result: SavedRootResultV2::Saved,
+                    final_name: self.plan.root_plans[index].planned_name.clone(),
+                };
+            }
+        }
+        if let Some(root_id) = published_root {
+            // A batch shares both parent directories. Flush them once, including
+            // on adoption, before the ledger can report any successful rename.
+            let final_path = self
+                .plan
+                .target_path_for_root(root_id)
+                .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
+            sync_rename_directories(&self.finalization_source_path(root_id), &final_path).await?;
+        }
+        self.save_effect_ledger(completed).await?;
+        Ok(())
+    }
+
     async fn finalize_verified_root(
         &mut self,
         root_id: u32,
@@ -1303,12 +1412,12 @@ impl LocalDestinationProviderV2 {
         if object_identity(&source, digest, stable).await? != current {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
-        self.finalize_root_source(root_id, &source)
+        self.rename_reserved_root(root_id, &source)
             .await
             .map_err(final_name_error)
     }
 
-    async fn finalize_root_source(
+    async fn rename_reserved_root(
         &self,
         root_id: u32,
         source: &Path,
@@ -1321,10 +1430,7 @@ impl LocalDestinationProviderV2 {
             return Err(DestinationPlanErrorV2::ReservationLost);
         }
         match exclusive_rename(source, &final_path) {
-            Ok(()) => {
-                sync_rename_directories(source, &final_path).await?;
-                Ok(())
-            }
+            Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                 Err(DestinationPlanErrorV2::LateCollision)
             }
@@ -1341,6 +1447,16 @@ impl LocalDestinationProviderV2 {
         root_id: u32,
         expected_object: ObjectIdentityV2,
     ) -> Result<(), DestinationPlanErrorV2> {
+        let mut next = self.save_ledger.clone();
+        next.roots[root_id as usize] = self.save_intent(root_id, expected_object)?;
+        self.save_effect_ledger(next).await
+    }
+
+    fn save_intent(
+        &self,
+        root_id: u32,
+        expected_object: ObjectIdentityV2,
+    ) -> Result<RootSaveStateV2, DestinationPlanErrorV2> {
         let index = root_id as usize;
         let root_plan = self
             .plan
@@ -1357,14 +1473,13 @@ impl LocalDestinationProviderV2 {
         let mut idempotency_key = [0_u8; 16];
         getrandom::fill(&mut idempotency_key)
             .map_err(|_| std::io::Error::other("receiver entropy unavailable"))?;
-        self.save_ledger.roots[index] = RootSaveStateV2::FinalizeIntent {
+        Ok(RootSaveStateV2::FinalizeIntent {
             expected_object,
             plan_revision: self.plan.plan_revision,
             planned_name: root_plan.planned_name.clone(),
             reservation,
             idempotency_key,
-        };
-        self.save_effect_ledger().await
+        })
     }
 
     fn current_intent_object(
@@ -1390,7 +1505,13 @@ impl LocalDestinationProviderV2 {
         }
     }
 
-    async fn save_effect_ledger(&self) -> Result<(), DestinationPlanErrorV2> {
+    async fn save_effect_ledger(
+        &mut self,
+        next: LocalSaveLedgerV2,
+    ) -> Result<(), DestinationPlanErrorV2> {
+        if next == self.save_ledger {
+            return Ok(());
+        }
         let parent = self
             .save_ledger_path
             .parent()
@@ -1398,7 +1519,7 @@ impl LocalDestinationProviderV2 {
         fs::create_dir_all(parent).await?;
         restrict_private_directory(parent).await?;
         let temporary = self.save_ledger_path.with_extension("tmp");
-        let bytes = serde_json::to_vec(&self.save_ledger)
+        let bytes = serde_json::to_vec(&next)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         let mut file = fs::OpenOptions::new()
             .create(true)
@@ -1410,6 +1531,14 @@ impl LocalDestinationProviderV2 {
         file.sync_all().await?;
         drop(file);
         crate::persistence_v2::replace_file(temporary, self.save_ledger_path.clone()).await?;
+        // Never let a failed disk write authorize a later in-process retry.
+        self.save_ledger = next;
+        #[cfg(test)]
+        {
+            self.save_ledger_writes.fetch_add(1, Ordering::Relaxed);
+            self.save_ledger_bytes
+                .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        }
         Ok(())
     }
 }
@@ -1629,60 +1758,11 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             return Err(DestinationPlanErrorV2::InvalidEntryState.into());
         }
         self.payloads.clear();
-        for root in &manifest.roots {
-            let root_verified = verified_entries[root.root_entry_id as usize];
-            if root_verified.completion_choice == EntryCompletionChoiceV2::ReuseChosen {
-                let reuse = self
-                    .reuse_objects
-                    .get(&root.root_entry_id)
-                    .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
-                // The open handle may still be valid after its name has been
-                // replaced. Verify the live name against that handle and digest.
-                let live = self
-                    .try_open_reuse(&manifest.entries[root.root_entry_id as usize], reuse.digest)
-                    .await?
-                    .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
-                if root_verified.final_digest != Some(reuse.digest)
-                    || live.final_name != reuse.final_name
-                    || Revision::of(&live.file.metadata().await?)
-                        != Revision::of(&reuse.file.metadata().await?)
-                {
-                    return Err(DestinationPlanErrorV2::ReusedObjectLost.into());
-                }
-                if !matches!(
-                    self.save_ledger.roots[root.root_id as usize],
-                    RootSaveStateV2::Saved {
-                        result: SavedRootResultV2::ReusedExisting,
-                        ..
-                    }
-                ) {
-                    self.save_ledger.roots[root.root_id as usize] = RootSaveStateV2::Saved {
-                        result: SavedRootResultV2::ReusedExisting,
-                        final_name: reuse.final_name.clone(),
-                    };
-                    self.save_effect_ledger().await?;
-                }
-                continue;
-            }
-            if matches!(
-                self.save_ledger.roots[root.root_id as usize],
-                RootSaveStateV2::Saved {
-                    result: SavedRootResultV2::Saved,
-                    ..
-                }
-            ) {
-                continue;
-            }
-            self.finalize_verified_root(root.root_id, verified_entries)
-                .await?;
-            let final_name = self.plan.root_plans[root.root_id as usize]
-                .planned_name
-                .clone();
-            self.save_ledger.roots[root.root_id as usize] = RootSaveStateV2::Saved {
-                result: SavedRootResultV2::Saved,
-                final_name,
-            };
-            self.save_effect_ledger().await?;
+        let mut roots = manifest.roots.as_slice();
+        while !roots.is_empty() {
+            let (batch, remaining) = roots.split_at(self.save_batch_len(roots));
+            self.commit_batch(batch, verified_entries).await?;
+            roots = remaining;
         }
         let mut results = Vec::with_capacity(manifest.entries.len());
         for (entry, verified) in manifest.entries.iter().zip(verified_entries) {
@@ -2113,17 +2193,24 @@ async fn hash_open_file(file: &mut fs::File) -> Result<ContentDigestV2, std::io:
     Ok(ContentDigestV2(*hasher.finalize().as_bytes()))
 }
 
+// Manifest validation guarantees a dense depth-first traversal per root.
+fn root_entries(manifest: &ManifestV2, root_id: u32) -> &[ManifestEntryV2] {
+    let index = root_id as usize;
+    let start = manifest.roots[index].root_entry_id as usize;
+    let end = manifest
+        .roots
+        .get(index + 1)
+        .map_or(manifest.entries.len(), |root| root.root_entry_id as usize);
+    &manifest.entries[start..end]
+}
+
 fn root_content_digest(
     manifest: &ManifestV2,
     verified_entries: &[VerifiedEntryV2],
     root_id: u32,
 ) -> Result<ContentDigestV2, DestinationPlanErrorV2> {
     let mut hasher = blake3::Hasher::new_derive_key("envoix/manifest/v2/root-content");
-    for entry in manifest
-        .entries
-        .iter()
-        .filter(|entry| entry.root_id == root_id)
-    {
+    for entry in root_entries(manifest, root_id) {
         let verified = verified_entries
             .get(entry.entry_id as usize)
             .filter(|verified| verified.entry_id == entry.entry_id)
