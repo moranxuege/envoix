@@ -30,6 +30,7 @@ import dev.envoix.app.discovery.DiscoveryPermissions
 import dev.envoix.app.discovery.DiscoverySource
 import dev.envoix.app.discovery.DiscoveryViewModel
 import dev.envoix.app.discovery.NearbyVisibility
+import dev.envoix.app.discovery.needsBluetoothRequest
 import dev.envoix.app.ffi.FfiRoomControlInvite
 import dev.envoix.app.ffi.parseRoomControlInvite
 import dev.envoix.app.ui.ConnectionHubScreen
@@ -773,17 +774,21 @@ class MainActivity : ComponentActivity() {
     private fun toggleNearbyDiscovery(active: Boolean) {
         if (active) {
             discoveryVm.stop()
-        } else if (DiscoveryPermissions.hasBluetoothPermissions(this)) {
-            discoveryVm.start()
         } else {
             requestNearbyPermission()
         }
     }
 
     private fun requestNearbyPermission() {
-        requestNearbyPermissions.launch(
-            DiscoveryPermissions.bluetoothRuntimePermissions(),
-        )
+        val requestBluetooth =
+            SettingsStore.settings.value.needsBluetoothRequest {
+                DiscoveryPermissions.hasBluetoothPermissions(this)
+            }
+        if (requestBluetooth) {
+            requestNearbyPermissions.launch(DiscoveryPermissions.bluetoothRuntimePermissions())
+        } else {
+            discoveryVm.start()
+        }
     }
 
     private fun setExternalActivityActive(active: Boolean) {

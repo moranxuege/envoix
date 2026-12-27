@@ -25,6 +25,17 @@ class NearbyRendezvousRoutingTest {
     }
 
     @Test
+    fun `opening nearby with Bluetooth discovery off never checks runtime permissions`() {
+        val defaults = Settings(broker = "https://broker.example", relay = RELAY_URL, nearbyDisplayName = "Test device")
+        val lanOnly = defaults.copy(devMode = true, discoverBluetooth = false)
+        assertFalse(lanOnly.needsBluetoothRequest { error("Bluetooth is disabled") })
+        assertFalse(lanOnly.copy(discoverMdns = false).needsBluetoothRequest { error("Bluetooth is disabled") })
+        assertTrue(lanOnly.copy(devMode = false).needsBluetoothRequest { false })
+        assertTrue(defaults.needsBluetoothRequest { false })
+        assertFalse(defaults.needsBluetoothRequest { true })
+    }
+
+    @Test
     fun `secure local-network inbox is preferred when both carriers are visible`() {
         assertEquals(
             DiscoverySource.Mdns,

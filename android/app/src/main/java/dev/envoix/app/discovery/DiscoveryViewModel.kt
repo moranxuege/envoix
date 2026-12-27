@@ -115,12 +115,15 @@ internal class DiscoveryViewModel(
     }
 
     fun start() {
+        // A permission result can arrive after onStop. Only the Activity owns foreground state.
+        val retryBluetooth =
+            started &&
+                _uiState.value.statuses[DiscoverySource.Bluetooth]?.availability == ProviderAvailability.PermissionRequired
         setMode(DiscoveryMode.BrowseNearby)
-        setForeground(true)
+        if (retryBluetooth) restart()
     }
 
     fun stop() {
-        setForeground(false)
         setMode(DiscoveryMode.Off)
     }
 
@@ -411,6 +414,9 @@ internal fun Settings.enabledDiscoverySources(): Set<DiscoverySource> =
         if (!devMode || discoverMdns) add(DiscoverySource.Mdns)
         add(DiscoverySource.WifiAware)
     }
+
+internal fun Settings.needsBluetoothRequest(hasPermissions: () -> Boolean): Boolean =
+    DiscoverySource.Bluetooth in enabledDiscoverySources() && !hasPermissions()
 
 internal fun preferredRendezvousSource(
     selection: NearbyPairingSelection,

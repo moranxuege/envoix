@@ -247,7 +247,7 @@
     <string name="hub_nfc_scanning_start_failed">无法启动 NFC 扫描</string>
     <string name="hub_wifi_aware_active">Wi-Fi Aware 发现已启用。Envoix 仍会为每次传输自动选择数据路径。</string>
     <string name="hub_wifi_aware_starting">Wi-Fi Aware 发现正在启动。</string>
-    <string name="hub_wifi_aware_unavailable">此 Android 版本尚未接入 Wi-Fi Aware 发现。附近发现仍会通过蓝牙和局域网继续工作。</string>
+    <string name="hub_wifi_aware_unavailable">此 Android 版本可在开发者设置中测试 Wi-Fi Aware。附近发现仅使用已开启的蓝牙和局域网选项。</string>
     <string name="hub_discovery_source_local_network">局域网</string>
     <string name="hub_discovery_source_nearby">附近</string>
     <string name="hub_tap_to_verify">轻触验证</string>

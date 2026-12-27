@@ -262,7 +262,7 @@
     <string name="hub_nfc_scanning_start_failed">NFC scanning could not start</string>
     <string name="hub_wifi_aware_active">Wi-Fi Aware discovery is active. Envoix still chooses the data path automatically for each transfer.</string>
     <string name="hub_wifi_aware_starting">Wi-Fi Aware discovery is starting.</string>
-    <string name="hub_wifi_aware_unavailable">Wi-Fi Aware discovery is not connected in this Android build yet. Nearby continues over Bluetooth and local-network discovery.</string>
+    <string name="hub_wifi_aware_unavailable">This Android build supports Wi-Fi Aware probes in developer settings. Nearby discovery uses the enabled Bluetooth and local network options.</string>
     <string name="hub_discovery_source_ble" translatable="false">BLE</string>
     <string name="hub_discovery_source_local_network">Local network</string>
     <string name="hub_discovery_source_nearby">Nearby</string>
