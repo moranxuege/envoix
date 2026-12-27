@@ -76,6 +76,7 @@ impl TransferProtocol {
     pub fn supported_alpns(self) -> Vec<Vec<u8>> {
         match self {
             Self::ManifestV2 => vec![
+                manifest_v2::MANIFEST_V2_SMART_ALPN.to_vec(),
                 manifest_v2::MANIFEST_V2_REPAIR_ALPN.to_vec(),
                 self.alpn().to_vec(),
             ],
@@ -85,7 +86,9 @@ impl TransferProtocol {
     pub fn from_alpn(alpn: &[u8]) -> Option<Self> {
         matches!(
             alpn,
-            manifest_v2::MANIFEST_V2_ALPN | manifest_v2::MANIFEST_V2_REPAIR_ALPN
+            manifest_v2::MANIFEST_V2_ALPN
+                | manifest_v2::MANIFEST_V2_REPAIR_ALPN
+                | manifest_v2::MANIFEST_V2_SMART_ALPN
         )
         .then_some(Self::ManifestV2)
     }

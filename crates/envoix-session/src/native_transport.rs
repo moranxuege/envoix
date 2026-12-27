@@ -218,9 +218,8 @@ impl FrameConnection for NativeFrameConnection {
 
 #[async_trait]
 impl ManifestV2FrameConnection for NativeFrameConnection {
-    fn supports_repair(&self) -> bool {
+    fn negotiated_manifest_alpn(&self) -> Option<&[u8]> {
         self.stream.get_ref().1.alpn_protocol()
-            == Some(envoix_protocol::manifest_v2::MANIFEST_V2_REPAIR_ALPN)
     }
 
     async fn send_manifest_v2_frame(
@@ -633,16 +632,25 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn native_tls_preserves_legacy_peers_without_alpn_in_both_directions() {
+    async fn native_tls_preserves_legacy_and_repair_only_peers_in_both_directions() {
+        use envoix_protocol::manifest_v2::{
+            MANIFEST_V2_ALPN as BASE, MANIFEST_V2_REPAIR_ALPN as REPAIR,
+        };
         let new = envoix_protocol::TransferProtocol::ManifestV2.supported_alpns();
-        for (dial, accept) in [(new.clone(), Vec::new()), (Vec::new(), new)] {
+        let old = vec![REPAIR.to_vec(), BASE.to_vec()];
+        for (dial, accept, expected) in [
+            (new.clone(), Vec::new(), None),
+            (Vec::new(), new.clone(), None),
+            (new.clone(), old.clone(), Some(REPAIR)),
+            (old, new, Some(REPAIR)),
+        ] {
             let (client, server) = tokio::io::duplex(NATIVE_TRANSPORT_BRIDGE_BYTES);
             let (client, server) = tokio::join!(
                 connect_tls_client(client, dial),
                 accept_tls_server(server, accept)
             );
-            assert!(client.unwrap().get_ref().1.alpn_protocol().is_none());
-            assert!(server.unwrap().get_ref().1.alpn_protocol().is_none());
+            assert_eq!(client.unwrap().get_ref().1.alpn_protocol(), expected);
+            assert_eq!(server.unwrap().get_ref().1.alpn_protocol(), expected);
         }
     }
 
@@ -666,6 +674,7 @@ mod tests {
         let mut client = client.unwrap();
         let mut server = server.unwrap();
         assert!(client.supports_repair() && server.supports_repair());
+        assert!(client.supports_smart_blocks() && server.supports_smart_blocks());
         let label = b"envoix-native-test";
         let context = b"wifi-aware";
         assert_eq!(
@@ -780,12 +789,25 @@ mod tests {
 
     #[tokio::test]
     async fn native_repair_resumes_after_pause_with_one_corruption_and_a_missing_tail() {
-        tokio::time::timeout(Duration::from_secs(30), run_native_repair())
-            .await
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_native_repair(CompressionPolicyV2::Never),
+        )
+        .await
+        .unwrap();
     }
 
-    async fn run_native_repair() {
+    #[tokio::test]
+    async fn native_smart_repair_interleaves_raw_and_compressed_blocks_after_reconnect() {
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            run_native_repair(CompressionPolicyV2::Smart),
+        )
+        .await
+        .unwrap();
+    }
+
+    async fn run_native_repair(policy: CompressionPolicyV2) {
         use tokio::io::AsyncSeekExt;
         let temporary = tempdir().unwrap();
         let block =
@@ -794,9 +816,14 @@ mod tests {
         for (index, chunk) in bytes.chunks_mut(block).enumerate() {
             chunk.fill(index as u8 + 1);
         }
+        // The damaged second block compresses well. The fourth block does
+        // not. Hold the source constant across both policy tests.
+        blake3::Hasher::new()
+            .finalize_xof()
+            .fill(&mut bytes[3 * block..4 * block]);
         let source = temporary.path().join("repair.bin");
         fs::write(&source, &bytes).await.unwrap();
-        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+        let mut job = CanonicalTransferJob::new(policy).unwrap();
         job.add_local_path(source).await.unwrap();
         job.prepare_all().await.unwrap();
         job.seal_for_send().unwrap();
@@ -909,10 +936,16 @@ mod tests {
                 bytes
             );
             let wire_bytes = dial.sent.load(Ordering::Relaxed);
-            // Two full blocks plus a short tail and TLS/control framing. Three
-            // full blocks would mean the intact third block was retransmitted.
+            // Include control and TLS overhead. Smart has one raw block,
+            // one compressed block and a short raw tail.
+            let raw_blocks = if policy == CompressionPolicyV2::Smart {
+                1
+            } else {
+                2
+            };
+            let minimum = raw_blocks * block + 43;
             assert!(
-                (2 * block + 43..3 * block).contains(&wire_bytes),
+                (minimum..minimum + block / 4).contains(&wire_bytes),
                 "{wire_bytes} bytes"
             );
             for events in [sent, received] {

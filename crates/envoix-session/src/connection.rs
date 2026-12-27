@@ -185,8 +185,8 @@ impl FrameConnection for IrohFrameConnection {
 
 #[async_trait::async_trait]
 impl ManifestV2FrameConnection for IrohFrameConnection {
-    fn supports_repair(&self) -> bool {
-        self.connection.alpn() == envoix_protocol::manifest_v2::MANIFEST_V2_REPAIR_ALPN
+    fn negotiated_manifest_alpn(&self) -> Option<&[u8]> {
+        Some(self.connection.alpn())
     }
 
     async fn send_manifest_v2_frame(

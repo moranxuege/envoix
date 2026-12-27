@@ -8,6 +8,8 @@ use thiserror::Error;
 pub const MANIFEST_V2_ALPN: &[u8] = b"envoix/manifest/2";
 /// Negotiated opt-in to ResumeRepair. Base v2 framing stays unchanged.
 pub const MANIFEST_V2_REPAIR_ALPN: &[u8] = b"envoix/manifest/2+repair1";
+/// Adds per-block Smart decisions to the repair-capable profile.
+pub const MANIFEST_V2_SMART_ALPN: &[u8] = b"envoix/manifest/2+repair1+smart1";
 pub const MANIFEST_V2_PROTOCOL_VERSION: u16 = 2;
 
 pub const MAX_MANIFEST_V2_ENCODED_BYTES: usize = 4 * 1024 * 1024;

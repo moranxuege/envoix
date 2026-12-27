@@ -2,6 +2,10 @@
 
 #[path = "sender_prefix.rs"]
 mod sender_prefix;
+#[path = "smart_compression.rs"]
+mod smart_compression;
+
+use smart_compression::SmartCompression;
 
 use std::path::{Path, PathBuf};
 use tokio::io::AsyncSeekExt;
@@ -946,6 +950,10 @@ impl ManifestV2DataPlane {
             .unwrap_or(0);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
         let mut completion_hasher = blake3::Hasher::new();
+        let mut smart = (connection.supports_smart_blocks()
+            && manifest.compression_policy == CompressionPolicyV2::Smart)
+            .then(SmartCompression::new)
+            .transpose()?;
         let prefix_path = delivery_store.prefix_cache_path(identity.job_id);
         let mut completions = Vec::with_capacity(manifest.entries.len());
         for entry in &manifest.entries {
@@ -999,6 +1007,7 @@ impl ManifestV2DataPlane {
                         total_plaintext_bytes,
                         sink: progress,
                         resumed_entry_bytes,
+                        smart: smart.as_mut(),
                         repair: repair_for(&repairs, entry.entry_id),
                         prefix_cache: Some((&prefix_path, accept_body_digest)),
                     },
@@ -1066,6 +1075,8 @@ impl ManifestV2DataPlane {
                 "repair not negotiated",
             ));
         }
+        let smart_blocks = connection.supports_smart_blocks()
+            && offer.manifest.compression_policy == CompressionPolicyV2::Smart;
         let mut completed_plaintext_bytes = ledger.local_progress(&offer.manifest)?;
         progress.on_phase(ManifestV2ProgressPhase::Transferring);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
@@ -1154,6 +1165,7 @@ impl ManifestV2DataPlane {
                 receive_file(
                     entry,
                     plan,
+                    smart_blocks,
                     checkpoint_index,
                     ledger,
                     &mut journal,
@@ -1323,6 +1335,7 @@ struct FileTransferProgress<'a> {
     resumed_entry_bytes: u64,
     repair: Option<&'a RepairBitmapV2>,
     prefix_cache: Option<(&'a Path, ContentDigestV2)>,
+    smart: Option<&'a mut SmartCompression>,
 }
 
 async fn send_file<C>(
@@ -1403,6 +1416,8 @@ where
     if prefix.offset() != 0 {
         file.seek(std::io::SeekFrom::Start(prefix.offset())).await?;
     }
+    let mut smart = progress.smart;
+    let mut preference = encoding;
     let mut reuse_chosen = false;
     // Hash exactly the plaintext we feed to the encoder. Hold the last block
     // until the receiver decides whether to reuse its existing object.
@@ -1452,6 +1467,12 @@ where
             && !progress.repair.is_some_and(|map| map.contains(block_index))
         {
             if !reuse_chosen {
+                let encoded_bytes = match smart.as_deref_mut() {
+                    Some(model) => model.encode(&mut preference, bytes)?,
+                    None => encode_block(encoding, bytes)?,
+                };
+                let encoded_len = encoded_bytes.len();
+                let started = smart.as_ref().map(|_| std::time::Instant::now());
                 let response = connection
                     .send_entry_block_or_recv_frame(EntryBlockV2 {
                         identity,
@@ -1459,9 +1480,12 @@ where
                         block_index,
                         plaintext_offset,
                         plaintext_length: length as u32,
-                        encoded_bytes: encode_block(encoding, bytes)?,
+                        encoded_bytes,
                     })
                     .await?;
+                if let Some((model, start)) = smart.as_deref_mut().zip(started) {
+                    model.record_write(encoded_len, start.elapsed());
+                }
                 if let Some(frame) = response {
                     handle_sender_control(frame, identity)?;
                 }
@@ -1599,6 +1623,7 @@ where
 async fn receive_file<C, S>(
     entry: &ManifestEntryV2,
     plan: envoix_protocol::manifest_v2_frames::EntryPlanV2,
+    smart_blocks: bool,
     checkpoint_index: usize,
     ledger: &mut ReceiverDataPlaneLedgerV2,
     journal: &mut ReceiverJournal,
@@ -1693,14 +1718,16 @@ where
                     .await?;
             }
             ManifestV2Frame::EntryBlock(block) => {
-                validate_block(entry, &ledger.entries[checkpoint_index], &block)?;
+                let encoding = validate_block(
+                    entry,
+                    &ledger.entries[checkpoint_index],
+                    &block,
+                    smart_blocks,
+                )?;
                 if ledger.entries[checkpoint_index].arbiter != EntryArbiterV2::PayloadOpen {
                     return Err(ManifestV2DataError::BlockOrder);
                 }
-                let start = ledger.entries[checkpoint_index].start.ok_or_else(|| {
-                    ManifestV2DataError::InvalidLedger("entry start is missing".into())
-                })?;
-                let block = decode_block(start.encoding, block)?;
+                let block = decode_block(encoding, block)?;
                 sink.write_block(entry, &block).await?;
                 let checkpoint = &mut ledger.entries[checkpoint_index];
                 checkpoint.record_block(sink.block_checkpoint(entry.entry_id));
@@ -2174,7 +2201,8 @@ fn validate_block(
     entry: &ManifestEntryV2,
     checkpoint: &ReceiverEntryCheckpointV2,
     block: &EntryBlockV2,
-) -> Result<(), ManifestV2DataError> {
+    smart_blocks: bool,
+) -> Result<EntryEncodingV2, ManifestV2DataError> {
     let start = checkpoint
         .start
         .ok_or_else(|| ManifestV2DataError::InvalidLedger("entry start is missing".into()))?;
@@ -2195,13 +2223,26 @@ fn validate_block(
         || block.plaintext_length > start.plaintext_block_bytes
         || block.encoded_bytes.is_empty()
         || block.encoded_bytes.len() > MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES as usize
-        || start.encoding == EntryEncodingV2::Identity
-            && block.plaintext_length as usize != block.encoded_bytes.len()
         || end < entry.plaintext_size && block.plaintext_length != start.plaintext_block_bytes
     {
         return Err(ManifestV2DataError::BlockOrder);
     }
-    Ok(())
+
+    // Only negotiated Smart uses the existing lengths as an unambiguous
+    // discriminator. The frozen entry encoding remains valid on older paths.
+    let plain = block.plaintext_length as usize;
+    let encoded = block.encoded_bytes.len();
+    if smart_blocks {
+        match encoded.cmp(&plain) {
+            std::cmp::Ordering::Less => Ok(EntryEncodingV2::Zstd),
+            std::cmp::Ordering::Equal => Ok(EntryEncodingV2::Identity),
+            std::cmp::Ordering::Greater => Err(ManifestV2DataError::BlockOrder),
+        }
+    } else if start.encoding == EntryEncodingV2::Identity && plain != encoded {
+        Err(ManifestV2DataError::BlockOrder)
+    } else {
+        Ok(start.encoding)
+    }
 }
 
 #[cfg(test)]

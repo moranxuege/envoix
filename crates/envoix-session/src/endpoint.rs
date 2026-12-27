@@ -984,16 +984,21 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn quic_negotiates_repair_only_with_two_capable_peers() {
+    async fn quic_negotiates_only_the_shared_transfer_capabilities() {
         use envoix_protocol::ManifestV2FrameConnection;
+        use envoix_protocol::manifest_v2::{
+            MANIFEST_V2_ALPN as BASE, MANIFEST_V2_REPAIR_ALPN as REPAIR,
+            MANIFEST_V2_SMART_ALPN as SMART,
+        };
         let protocol = TransferProtocol::ManifestV2;
         let filter = CandidateFilter::from_lists(&["127.0.0.1".into()], &[]).unwrap();
-        for (new_client, new_server) in [(true, true), (true, false), (false, true)] {
-            let accepted = if new_server {
-                protocol.supported_alpns()
-            } else {
-                vec![protocol.alpn().to_vec()]
-            };
+        for (client_preference, accepted, expected) in [
+            (SMART, protocol.supported_alpns(), SMART),
+            (SMART, vec![REPAIR.to_vec(), BASE.to_vec()], REPAIR),
+            (SMART, vec![BASE.to_vec()], BASE),
+            (REPAIR, protocol.supported_alpns(), REPAIR),
+            (BASE, protocol.supported_alpns(), BASE),
+        ] {
             let server = build_endpoint(
                 Some(BindAddrs::single("127.0.0.1:0".parse().unwrap())),
                 &IdentityConfig::Ephemeral,
@@ -1017,16 +1022,17 @@ mod tests {
             .unwrap();
             let accept = async { server.accept().await.unwrap().await.unwrap() };
             let dial = async {
-                if new_client {
+                if client_preference == SMART {
                     let conn =
                         crate::dial_peer_addr_for_protocol(client.clone(), server.addr(), protocol)
                             .await
                             .unwrap();
-                    assert_eq!(conn.supports_repair(), new_server);
+                    assert_eq!(conn.supports_repair(), expected != BASE);
+                    assert_eq!(conn.supports_smart_blocks(), expected == SMART);
                     conn.connection.clone()
                 } else {
                     client
-                        .connect(server.addr(), protocol.alpn())
+                        .connect(server.addr(), client_preference)
                         .await
                         .unwrap()
                 }
@@ -1037,11 +1043,6 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let expected = if new_server && new_client {
-                envoix_protocol::manifest_v2::MANIFEST_V2_REPAIR_ALPN
-            } else {
-                protocol.alpn()
-            };
             assert_eq!(outgoing.alpn(), expected);
             assert_eq!(incoming.alpn(), expected);
             outgoing.close(VarInt::from_u32(0), b"done");

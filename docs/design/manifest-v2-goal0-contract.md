@@ -175,10 +175,11 @@ mutate or collapse sender entries.
 
 ## 5. Frozen frame family
 
-Peers prefer `envoix/manifest/2+repair1` and also advertise the original
-`envoix/manifest/2` on QUIC and native TLS. A native TLS peer without ALPN
-uses base v2. The negotiated extension permits one alternate response for
-data resume. Initial offers and delivery-only replays retain their framing.
+QUIC and native TLS prefer `envoix/manifest/2+repair1+smart1`, then
+`envoix/manifest/2+repair1`, then `envoix/manifest/2`. Native TLS without
+ALPN uses base v2. Both extensions support sparse repair. Only the first
+supports per-block Smart decisions. Offers, entry starts, checkpoints and
+delivery-only replays retain their framing across all three profiles.
 
 | Tag | Frame | Direction and canonical payload |
 |---:|---|---|
@@ -592,9 +593,33 @@ Rules:
    effect. An unknown provider result is probed for exact identity/adoption only
    under Issue #56 policy.
 
-Encoding is `Identity=0` or independent `Zstd=1` frames. `Never`, `Always`, and
-`Smart` are sealed user policy; the authenticated `EntryStart` freezes the
-effective encoding. Network readiness never waits for whole-job precompression.
+Encoding is `Identity=0` or independent `Zstd=1` frames. `Never` and `Always`
+keep their fixed codec on every connection. The sealed `Smart` policy keeps
+the same `EntryStart` encoding across reconnects. This is the fixed codec on
+older connections and the initial preference for each file on `smart1`.
+
+Only for `smart1` with `Smart`, a block with equal encoded and plaintext
+lengths is raw. A shorter block is an independent Zstd frame that must decode
+to exactly the declared length. A larger block is invalid. The sender never
+uses a compressed frame with equal or greater length. Decoding precedes
+BLAKE3, staging and checkpoint updates. A reconnect can change profiles
+without reinterpreting any bytes already stored.
+
+The sender starts with the extension hint and observed compression ratio.
+Blocks under 4 KiB go raw. When raw is preferred and a block exceeds
+128 KiB, four 16 KiB spans from that same plaintext buffer estimate the
+benefit before trying a full encode. The sender checks the actual output
+before sending. This requires no extra source read, preflight traffic or
+round trip.
+
+The cost model uses measured seconds per byte for encoding (`c`) and transport
+writes (`w`). Write observations accumulate at least 128 KiB and 2 ms. They
+include transport buffering and backpressure, so they estimate the local
+cost of sending data. Samples update an exponential moving average with
+weight 0.25. For compression ratio `r` the relative cost is `r + c/w`, or
+`r` alone until a write estimate is available. A switch requires more than
+15% predicted time savings over the current preference. Expansion always
+falls back to raw. Timing estimates reset on a new connection.
 
 ## 10. Inventory and destination naming
 

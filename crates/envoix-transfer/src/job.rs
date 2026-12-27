@@ -905,11 +905,9 @@ impl CanonicalTransferJob {
     /// Reads a bounded prefix for callers that still implement the pre-schema-3
     /// Smart compression heuristic.
     ///
-    /// New transfers freeze their encoding from the final file extension and
-    /// must not use this sampling API.
-    #[deprecated(
-        note = "new Smart compression decisions use the final file extension; retained for compatibility"
-    )]
+    /// New transfers use the extension as a hint and sample resident blocks
+    /// when supported. They never reopen a file just to sample it.
+    #[deprecated(note = "retained for legacy Smart transfers that used a separate prefix read")]
     pub async fn read_compression_sample(
         &self,
         item_id: SourceItemId,

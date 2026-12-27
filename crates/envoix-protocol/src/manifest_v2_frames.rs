@@ -454,9 +454,23 @@ pub enum ManifestV2FrameCodecError {
 
 #[async_trait]
 pub trait ManifestV2FrameConnection: Send {
-    /// True only when both endpoints negotiated the repair ALPN.
+    /// Older native TLS peers can complete a handshake without ALPN.
+    fn negotiated_manifest_alpn(&self) -> Option<&[u8]> {
+        None
+    }
+
     fn supports_repair(&self) -> bool {
-        false
+        matches!(
+            self.negotiated_manifest_alpn(),
+            Some(
+                crate::manifest_v2::MANIFEST_V2_REPAIR_ALPN
+                    | crate::manifest_v2::MANIFEST_V2_SMART_ALPN
+            )
+        )
+    }
+
+    fn supports_smart_blocks(&self) -> bool {
+        self.negotiated_manifest_alpn() == Some(crate::manifest_v2::MANIFEST_V2_SMART_ALPN)
     }
 
     async fn send_manifest_v2_frame(&mut self, frame: ManifestV2Frame)

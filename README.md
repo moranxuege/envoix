@@ -188,6 +188,8 @@ cargo run -p envoix-cli -- send \
 
 The sender accepts additional positional files/folders as roots of the same
 job. `--compression never|always|smart` selects the sealed compression policy.
+With two compatible peers, Smart adapts each block to compression ratio, CPU
+time and observed transfer speed. Older peers keep a fixed encoding per file.
 The receiver defaults to direct save; `--save-mode copy-after-verify` explicitly
 accepts an additional verified copy and its peak-space cost. Exceptionally
 large offers require `--approve-large-transfer`.

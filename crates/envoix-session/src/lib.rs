@@ -449,12 +449,15 @@ pub(crate) async fn dial_peer_addr_for_protocol(
     peer_addr: EndpointAddr,
     protocol: TransferProtocol,
 ) -> Result<IrohFrameConnection, SessionError> {
+    let mut alpns = protocol.supported_alpns().into_iter();
+    let preferred = alpns
+        .next()
+        .ok_or_else(|| CoreError::Protocol("missing transfer ALPN".into()))?;
     let connection = local_endpoint
         .connect_with_opts(
             peer_addr,
-            envoix_protocol::manifest_v2::MANIFEST_V2_REPAIR_ALPN,
-            iroh::endpoint::ConnectOptions::new()
-                .with_additional_alpns(vec![protocol.alpn().to_vec()]),
+            &preferred,
+            iroh::endpoint::ConnectOptions::new().with_additional_alpns(alpns.collect()),
         )
         .await
         .map_err(|error| CoreError::Transport(error.to_string()))?

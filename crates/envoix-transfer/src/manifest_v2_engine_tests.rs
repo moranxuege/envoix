@@ -17,6 +17,8 @@ use crate::{
 };
 
 struct ChannelConnection {
+    smart: bool,
+    sent_lengths: Vec<usize>,
     repair: bool,
     outgoing: UnboundedSender<ManifestV2Frame>,
     incoming: UnboundedReceiver<ManifestV2Frame>,
@@ -27,11 +29,15 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
     let (right_to_left, left_incoming) = unbounded_channel();
     (
         ChannelConnection {
+            smart: false,
+            sent_lengths: Vec::new(),
             repair: false,
             outgoing: left_to_right,
             incoming: left_incoming,
         },
         ChannelConnection {
+            smart: false,
+            sent_lengths: Vec::new(),
             repair: false,
             outgoing: right_to_left,
             incoming: right_incoming,
@@ -41,14 +47,24 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
 
 #[async_trait]
 impl ManifestV2FrameConnection for ChannelConnection {
-    fn supports_repair(&self) -> bool {
-        self.repair
+    fn negotiated_manifest_alpn(&self) -> Option<&[u8]> {
+        use envoix_protocol::manifest_v2::{MANIFEST_V2_REPAIR_ALPN, MANIFEST_V2_SMART_ALPN};
+        if self.smart {
+            Some(MANIFEST_V2_SMART_ALPN)
+        } else if self.repair {
+            Some(MANIFEST_V2_REPAIR_ALPN)
+        } else {
+            None
+        }
     }
 
     async fn send_manifest_v2_frame(
         &mut self,
         frame: ManifestV2Frame,
     ) -> Result<(), ProtocolError> {
+        if let ManifestV2Frame::EntryBlock(ref block) = frame {
+            self.sent_lengths.push(block.encoded_bytes.len());
+        }
         self.outgoing.send(frame).expect("peer remains open");
         Ok(())
     }
@@ -84,7 +100,7 @@ impl ManifestV2ProgressSink for RecordingProgress {
 }
 
 #[test]
-fn smart_compression_uses_only_the_case_insensitive_final_extension() {
+fn smart_initial_hint_uses_only_the_case_insensitive_final_extension() {
     for component in [
         "report.txt",
         "REPORT.JSON",
@@ -250,6 +266,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
         job.source_for_sealed_entry(entry.entry_id).unwrap(),
         frozen,
         FileTransferProgress {
+            smart: None,
             repair: None,
             prefix_cache: Some((&checkpoint, offer.structural_digest)),
             completed_plaintext_bytes: &mut first_completed,
@@ -280,6 +297,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
         source,
         frozen,
         FileTransferProgress {
+            smart: Some(&mut SmartCompression::new().unwrap()),
             repair: None,
             prefix_cache: Some((&checkpoint, offer.structural_digest)),
             completed_plaintext_bytes: &mut resumed_completed,
@@ -298,6 +316,17 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
     assert_eq!(resumed_completed, entry.plaintext_size);
     assert_eq!(entry_start_encoding(&first_connection.sent), Some(frozen));
     assert_eq!(entry_start_encoding(&resumed_connection.sent), Some(frozen));
+    // Changing profiles on reconnect must not change the stored start frame.
+    let tail_len = |connection: &CapturingConnection| {
+        connection.sent.iter().find_map(|frame| match frame {
+            ManifestV2Frame::EntryBlock(block) if block.block_index == 2 => {
+                Some(block.encoded_bytes.len())
+            }
+            _ => None,
+        })
+    };
+    assert!(tail_len(&first_connection).unwrap() > 7);
+    assert_eq!(tail_len(&resumed_connection), Some(7));
     assert!(resumed_connection.sent.iter().any(|frame| matches!(
         frame,
         ManifestV2Frame::EntryBlock(block) if block.block_index == 1
@@ -480,22 +509,86 @@ fn block_validation_rejects_offsets_and_partial_nonterminal_blocks() {
         encoded_bytes: vec![0; 4],
     };
     assert!(matches!(
-        validate_block(entry, &ledger.entries[0], &wrong_offset),
+        validate_block(entry, &ledger.entries[0], &wrong_offset, false),
         Err(ManifestV2DataError::BlockOrder)
     ));
+    let mut block = EntryBlockV2 {
+        plaintext_offset: 0,
+        ..wrong_offset
+    };
+    let valid =
+        |block: &EntryBlockV2, smart| validate_block(entry, &ledger.entries[0], block, smart);
+    assert_eq!(valid(&block, true).unwrap(), EntryEncodingV2::Identity);
+    block.encoded_bytes.push(1);
+    assert!(valid(&block, true).is_err());
+    block.encoded_bytes.truncate(3);
+    assert!(valid(&block, false).is_err());
+    assert_eq!(valid(&block, true).unwrap(), EntryEncodingV2::Zstd);
+    assert!(decode_block(EntryEncodingV2::Zstd, block.clone()).is_err());
+    block.plaintext_length = 3;
+    assert!(valid(&block, true).is_err());
 }
 
 #[tokio::test]
 async fn compressed_data_plane_saves_before_returning_results() {
+    let bytes = vec![b'x'; 128 * 1024];
+    let lengths =
+        transfer_and_measure("report.txt", &bytes, CompressionPolicyV2::Always, false).await;
+    assert!(lengths[0] < bytes.len());
+}
+
+#[tokio::test]
+async fn smart_blocks_mix_storage_modes_without_changing_the_plaintext_digest() {
+    let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
+    let mut bytes = vec![b'y'; 2 * block + 43];
+    blake3::Hasher::new()
+        .finalize_xof()
+        .fill(&mut bytes[block..2 * block]);
+    let lengths = transfer_and_measure("mixed.bin", &bytes, CompressionPolicyV2::Smart, true).await;
+    assert_eq!(lengths.len(), 3);
+    assert!(
+        lengths[0] < block / 4,
+        "initial binary hint should yield to actual data"
+    );
+    assert_eq!(&lengths[1..], &[block, 43]);
+}
+
+#[tokio::test]
+async fn explicit_modes_and_legacy_smart_keep_their_wire_encoding() {
+    let bytes = vec![b'z'; 128 * 1024];
+    for (name, policy, smart, compressed) in [
+        ("backup.bin", CompressionPolicyV2::Smart, false, false),
+        ("report.txt", CompressionPolicyV2::Smart, false, true),
+        ("backup.bin", CompressionPolicyV2::Always, true, true),
+        ("report.txt", CompressionPolicyV2::Never, true, false),
+    ] {
+        let lengths = transfer_and_measure(name, &bytes, policy, smart).await;
+        assert_eq!(lengths.len(), 1);
+        assert_eq!(lengths[0] < bytes.len(), compressed);
+    }
+    let tiny = b"hello";
+    let forced = transfer_and_measure("tiny.bin", tiny, CompressionPolicyV2::Always, true).await;
+    assert!(forced[0] > tiny.len());
+    let smart = transfer_and_measure("tiny.txt", tiny, CompressionPolicyV2::Smart, true).await;
+    assert_eq!(smart, [tiny.len()]);
+}
+
+async fn transfer_and_measure(
+    name: &str,
+    source_bytes: &[u8],
+    policy: CompressionPolicyV2,
+    smart: bool,
+) -> Vec<usize> {
     let temporary = tempdir().unwrap();
-    let source = temporary.path().join("report.txt");
-    let source_bytes = vec![b'x'; 128 * 1024];
-    fs::write(&source, &source_bytes).await.unwrap();
-    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Always).unwrap();
+    let source = temporary.path().join(name);
+    fs::write(&source, source_bytes).await.unwrap();
+    let mut job = CanonicalTransferJob::new(policy).unwrap();
     job.add_local_path(source).await.unwrap();
     job.prepare_all().await.unwrap();
-    let file_id = job.list_roots()[0].item_id;
-    job.hash_entry(file_id).await.unwrap();
+    if !smart {
+        let file_id = job.list_roots()[0].item_id;
+        job.hash_entry(file_id).await.unwrap();
+    }
     let manifest = job.seal_for_send().unwrap().clone();
     let offer = build_manifest_offer_v2(manifest).unwrap();
 
@@ -527,6 +620,8 @@ async fn compressed_data_plane_saves_before_returning_results() {
     let sender_progress = RecordingProgress::default();
     let receiver_progress = RecordingProgress::default();
     let (mut sender_connection, mut receiver_connection) = connection_pair();
+    sender_connection.smart = smart;
+    receiver_connection.smart = smart;
 
     let sender = ManifestV2DataPlane::send(
         &job,
@@ -576,6 +671,7 @@ async fn compressed_data_plane_saves_before_returning_results() {
         receiver_progress.phases.lock().unwrap().last(),
         Some(&ManifestV2ProgressPhase::FinalizingDelivery)
     );
+    sender_connection.sent_lengths
 }
 
 #[test]
@@ -854,6 +950,7 @@ async fn deferred_digest_reads_one_source_stream_and_preserves_resume_and_reuse(
             source,
             EntryEncodingV2::Zstd,
             FileTransferProgress {
+                smart: None,
                 repair: None,
                 prefix_cache: None,
                 completed_plaintext_bytes: &mut completed,
@@ -1437,6 +1534,7 @@ async fn compressed_repair_sends_only_holes_but_hashes_the_complete_stream() {
             source,
             EntryEncodingV2::Zstd,
             FileTransferProgress {
+                smart: None,
                 prefix_cache: Some((&cache, offer.structural_digest)),
                 repair: Some(&map),
                 completed_plaintext_bytes: &mut completed,
