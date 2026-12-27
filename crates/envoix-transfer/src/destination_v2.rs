@@ -249,7 +249,7 @@ impl DestinationWritePlanV2 {
         } else {
             false
         };
-        validate_space(&offer.manifest, &request, mode, copy_staging_same_domain)?;
+        validate_space(&offer.manifest, &request, mode, copy_staging_same_domain, 0)?;
         let job_hex = encode_job_id(offer.manifest.job_id);
         let staging_directory = match mode {
             DestinationModeV2::DirectSave => request
@@ -342,6 +342,17 @@ impl DestinationWritePlanV2 {
         offer: &ManifestOfferV2,
         request: &DestinationRequestV2,
     ) -> Result<(), DestinationPlanErrorV2> {
+        self.validate_resume_location(offer, request).await?;
+        self.validate_capacity(&offer.manifest, request, 0).await
+    }
+
+    /// Check the saved location and consent before touching any staged files.
+    /// Data reconnects additionally check capacity after reconciliation.
+    pub async fn validate_resume_location(
+        &self,
+        offer: &ManifestOfferV2,
+        request: &DestinationRequestV2,
+    ) -> Result<(), DestinationPlanErrorV2> {
         self.validate_shape()?;
         let target = fs::canonicalize(&request.target_directory).await?;
         let mode_matches = matches!(
@@ -389,6 +400,15 @@ impl DestinationWritePlanV2 {
         if current_domain != self.storage_domain {
             return Err(DestinationPlanErrorV2::InvalidEntryState);
         }
+        Ok(())
+    }
+
+    async fn validate_capacity(
+        &self,
+        manifest: &ManifestV2,
+        request: &DestinationRequestV2,
+        retained: u64,
+    ) -> Result<(), DestinationPlanErrorV2> {
         let copy_staging_same_domain = if self.mode == DestinationModeV2::CopyAfterVerify {
             same_storage_domain(
                 &self.target_directory,
@@ -402,10 +422,11 @@ impl DestinationWritePlanV2 {
             false
         };
         validate_space(
-            &offer.manifest,
+            manifest,
             request,
             self.mode,
             copy_staging_same_domain,
+            retained,
         )
     }
 
@@ -781,6 +802,26 @@ impl LocalDestinationProviderV2 {
     ) -> Result<(), ManifestV2DataError> {
         self.reconcile_resume_with_repair(ledger, store, false)
             .await
+    }
+
+    /// Only reconciled, locally available bytes offset the staging budget.
+    /// The sender must not see a boundary until this check succeeds.
+    pub async fn reconcile_and_admit_resume(
+        &mut self,
+        ledger: &mut crate::ReceiverDataPlaneLedgerV2,
+        store: &crate::ReceiverDataPlaneStoreV2,
+        request: &DestinationRequestV2,
+        supports_repair: bool,
+    ) -> Result<(), ManifestV2DataError> {
+        self.reconcile_resume_with_repair(ledger, store, supports_repair)
+            .await?;
+        if !ledger.has_committed_results() {
+            let retained = ledger.local_progress(&self.manifest)?;
+            self.plan
+                .validate_capacity(&self.manifest, request, retained)
+                .await?;
+        }
+        Ok(())
     }
 
     pub async fn reconcile_resume_with_repair(
@@ -1600,37 +1641,36 @@ fn validate_space(
     request: &DestinationRequestV2,
     mode: DestinationModeV2,
     copy_staging_same_domain: bool,
+    retained: u64,
 ) -> Result<(), DestinationPlanErrorV2> {
     let plaintext = manifest.totals.total_plaintext_bytes;
-    let target_payload = if mode == DestinationModeV2::CopyAfterVerify && copy_staging_same_domain {
-        plaintext
-            .checked_mul(2)
-            .ok_or(DestinationPlanErrorV2::SpaceOverflow)?
-    } else {
-        plaintext
+    let remaining = plaintext
+        .checked_sub(retained)
+        .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
+    let target = match mode {
+        DestinationModeV2::DirectSave => remaining,
+        DestinationModeV2::CopyAfterVerify if copy_staging_same_domain => plaintext
+            .checked_add(remaining)
+            .ok_or(DestinationPlanErrorV2::SpaceOverflow)?,
+        DestinationModeV2::CopyAfterVerify => plaintext,
     };
-    let target_required = target_payload
+    require_capacity(request.target_allocatable_bytes, target)?;
+    if mode == DestinationModeV2::CopyAfterVerify && !copy_staging_same_domain {
+        require_capacity(request.staging_allocatable_bytes, remaining)?;
+    }
+    Ok(())
+}
+
+fn require_capacity(available: Option<u64>, allocation: u64) -> Result<(), DestinationPlanErrorV2> {
+    let required = allocation
         .checked_add(POST_SAVE_RESERVE_BYTES)
         .ok_or(DestinationPlanErrorV2::SpaceOverflow)?;
-    let target_available = request
-        .target_allocatable_bytes
-        .ok_or(DestinationPlanErrorV2::UnknownCapacity)?;
-    if target_available < target_required {
+    let available = available.ok_or(DestinationPlanErrorV2::UnknownCapacity)?;
+    if available < required {
         return Err(DestinationPlanErrorV2::InsufficientSpace {
-            required: target_required,
-            available: target_available,
+            required,
+            available,
         });
-    }
-    if mode == DestinationModeV2::CopyAfterVerify && !copy_staging_same_domain {
-        let staging_available = request
-            .staging_allocatable_bytes
-            .ok_or(DestinationPlanErrorV2::UnknownCapacity)?;
-        if staging_available < target_required {
-            return Err(DestinationPlanErrorV2::InsufficientSpace {
-                required: target_required,
-                available: staging_available,
-            });
-        }
     }
     Ok(())
 }

@@ -216,3 +216,71 @@ fn keep_both_suffix_preserves_file_extensions_but_not_directory_dots() {
     );
     assert!(component_with_suffix(&"界".repeat(85), 9, false).len() <= 255);
 }
+
+#[test]
+fn resume_space_credits_only_retained_staging_and_reserves_the_final_copy() {
+    const GIB: u64 = 1024 * 1024 * 1024;
+    let mut manifest = offer().manifest;
+    manifest.totals.total_plaintext_bytes = 100 * GIB;
+    let retained = 90 * GIB;
+    let reserve = POST_SAVE_RESERVE_BYTES;
+    let mut budget = request("unused".into());
+    for (mode, same, target, staging) in [
+        (DestinationModeV2::DirectSave, false, 10 * GIB, None),
+        (DestinationModeV2::CopyAfterVerify, true, 110 * GIB, None),
+        (
+            DestinationModeV2::CopyAfterVerify,
+            false,
+            100 * GIB,
+            Some(10 * GIB),
+        ),
+    ] {
+        budget.target_allocatable_bytes = Some(target + reserve);
+        budget.staging_allocatable_bytes = staging.map(|bytes| bytes + reserve);
+        validate_space(&manifest, &budget, mode, same, retained).unwrap();
+        budget.target_allocatable_bytes = Some(target + reserve - 1);
+        assert!(
+            matches!(validate_space(&manifest, &budget, mode, same, retained),
+            Err(DestinationPlanErrorV2::InsufficientSpace { required, .. }) if required == target + reserve)
+        );
+        if let Some(staging) = staging {
+            budget.target_allocatable_bytes = Some(target + reserve);
+            budget.staging_allocatable_bytes = Some(staging + reserve - 1);
+            assert!(
+                matches!(validate_space(&manifest, &budget, mode, same, retained),
+                Err(DestinationPlanErrorV2::InsufficientSpace { required, .. }) if required == staging + reserve)
+            );
+            budget.staging_allocatable_bytes = None;
+            assert!(matches!(
+                validate_space(&manifest, &budget, mode, same, retained),
+                Err(DestinationPlanErrorV2::UnknownCapacity)
+            ));
+        }
+    }
+}
+
+#[test]
+fn resume_space_rejects_overcredit_and_checked_sum_overflow() {
+    let mut manifest = offer().manifest;
+    let budget = request("unused".into());
+    assert!(matches!(
+        validate_space(
+            &manifest,
+            &budget,
+            DestinationModeV2::DirectSave,
+            false,
+            manifest.totals.total_plaintext_bytes + 1
+        ),
+        Err(DestinationPlanErrorV2::InvalidEntryState)
+    ));
+    manifest.totals.total_plaintext_bytes = u64::MAX;
+    for mode in [
+        DestinationModeV2::DirectSave,
+        DestinationModeV2::CopyAfterVerify,
+    ] {
+        assert!(matches!(
+            validate_space(&manifest, &budget, mode, true, 0),
+            Err(DestinationPlanErrorV2::SpaceOverflow)
+        ));
+    }
+}

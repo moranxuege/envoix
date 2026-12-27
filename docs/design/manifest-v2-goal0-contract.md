@@ -417,6 +417,12 @@ if staging domain == target domain:
 
 Every sum is checked `u64`. Unknown capacity cannot auto-accept a Copy plan.
 Compression never reduces the plaintext destination reservation.
+On data reconnect the receiver checks the original location and consent,
+then reconciles staging before projecting the remaining allocation. Credit
+only retained complete blocks, verified suffixes, and already satisfied
+entries. Missing files, damaged blocks, and unjournaled writes receive no
+credit. The final copy still requires its own budget. Replaying committed
+results or a delivery proof needs no new payload allocation.
 
 An otherwise valid offer requires explicit exceptional-transfer confirmation
 when plaintext exceeds 64 GiB or consumes more than half of the currently

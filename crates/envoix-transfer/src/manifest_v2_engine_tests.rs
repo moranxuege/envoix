@@ -1476,3 +1476,73 @@ async fn repair_conflict_does_not_reset_an_already_committed_deferred_digest() {
     assert_eq!(staged.ledger.entries[0].content_digest, digest);
     assert!(staged.ledger.entries[0].repairing_completed);
 }
+
+#[tokio::test]
+async fn resume_admission_never_credits_missing_or_damaged_blocks_and_remains_retryable() {
+    let block = u64::from(DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES);
+    let bytes = vec![7; (4 * block + 23) as usize];
+    let mut staged = StagedFile::interrupted(&bytes, 3, false).await;
+    staged.damage(block + 17).await;
+    let mut budget = DestinationRequestV2 {
+        target_directory: staged
+            .plan
+            .target_path_for_root(0)
+            .unwrap()
+            .parent()
+            .unwrap()
+            .to_owned(),
+        copy_staging_directory: None,
+        decision: DestinationDecisionV2::UseDirectSave,
+        target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES + 2 * block + 22),
+        staging_allocatable_bytes: None,
+        stable_object_identity: true,
+        exceptional_transfer_approved: false,
+        preplanned_root_names: None,
+    };
+    let mut sink =
+        LocalDestinationProviderV2::new(staged.plan.clone(), staged.offer.manifest.clone())
+            .await
+            .unwrap();
+    let err = sink
+        .reconcile_and_admit_resume(&mut staged.ledger, &staged.store, &budget, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ManifestV2DataError::Destination(DestinationPlanErrorV2::InsufficientSpace {required,..})
+        if required == POST_SAVE_RESERVE_BYTES + 2 * block + 23)
+    );
+    budget.target_allocatable_bytes = Some(POST_SAVE_RESERVE_BYTES + 2 * block + 23);
+    staged.ledger = staged
+        .store
+        .load(staged.ledger.identity)
+        .await
+        .unwrap()
+        .unwrap();
+    sink.reconcile_and_admit_resume(&mut staged.ledger, &staged.store, &budget, true)
+        .await
+        .unwrap();
+    assert_eq!(
+        staged
+            .ledger
+            .local_progress(&staged.offer.manifest)
+            .unwrap(),
+        2 * block
+    );
+    fs::remove_file(&staged.path).await.unwrap();
+    let err = sink
+        .reconcile_and_admit_resume(&mut staged.ledger, &staged.store, &budget, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ManifestV2DataError::Destination(DestinationPlanErrorV2::InsufficientSpace {required,..})
+        if required == POST_SAVE_RESERVE_BYTES + bytes.len() as u64)
+    );
+    assert!(staged.ledger.repairs.is_empty());
+    assert_eq!(
+        staged
+            .ledger
+            .local_progress(&staged.offer.manifest)
+            .unwrap(),
+        0
+    );
+}

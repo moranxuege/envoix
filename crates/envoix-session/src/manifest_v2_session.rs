@@ -1088,13 +1088,16 @@ where
         .map_err(session_destination_error)?
     {
         Some(plan) => {
-            plan.validate_resume_request(offer, &destination)
-                .await
-                .map_err(session_destination_error)?;
+            if initial_request {
+                plan.validate_resume_request(offer, &destination).await
+            } else {
+                plan.validate_resume_location(offer, &destination).await
+            }
+            .map_err(session_destination_error)?;
             plan
         }
         None if initial_request => {
-            let plan = DestinationWritePlanV2::create(offer, destination)
+            let plan = DestinationWritePlanV2::create(offer, destination.clone())
                 .await
                 .map_err(session_destination_error)?;
             plan_store
@@ -1162,9 +1165,10 @@ where
                     .await
                     .map_err(session_destination_error)?;
             provider
-                .reconcile_resume_with_repair(
+                .reconcile_and_admit_resume(
                     &mut ledger,
                     &data_store,
+                    &destination,
                     connection.supports_repair(),
                 )
                 .await

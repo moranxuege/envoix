@@ -814,6 +814,12 @@ mod tests {
         };
         let pairing = PairingConfig::spake2_shared_token("repair-transport-secret").unwrap();
         for first in [true, false] {
+            let mut destination = destination.clone();
+            if !first {
+                // Exactly enough for the damaged block and the missing tail.
+                destination.target_allocatable_bytes =
+                    Some(POST_SAVE_RESERVE_BYTES + 2 * block as u64 + 43);
+            }
             let (dial, accept) =
                 MemoryPlatformTransport::pair(NATIVE_TRANSPORT_IO_CHUNK_BYTES as usize);
             let sender_cancel = TransferCancelToken::new();
@@ -846,7 +852,7 @@ mod tests {
                 .await
                 .unwrap()
                 .receive(
-                    destination.clone(),
+                    destination,
                     temporary.path().join("receiver"),
                     &receiver_cancel,
                 )
@@ -879,8 +885,8 @@ mod tests {
                 file.sync_all().await.unwrap();
                 continue;
             }
-            let sender = sender.unwrap();
             let receiver = receiver.unwrap();
+            let sender = sender.unwrap();
             assert_eq!(sender.delivery_proof_digest, receiver.delivery_proof_digest);
             assert_eq!(
                 fs::read(&receiver.saved_root_paths[0]).await.unwrap(),

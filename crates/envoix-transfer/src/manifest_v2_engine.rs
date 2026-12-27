@@ -425,6 +425,11 @@ impl ReceiverDataPlaneLedgerV2 {
         Ok(())
     }
 
+    pub(crate) fn has_committed_results(&self) -> bool {
+        self.sender_completion_set_digest.is_some()
+            && self.entries.iter().all(|entry| entry.result.is_some())
+    }
+
     pub fn completed_summary(&self) -> Option<ReceiverDataPlaneSummaryV2> {
         let sender_completion_set_digest = self.sender_completion_set_digest?;
         let entry_results = self
@@ -437,6 +442,38 @@ impl ReceiverDataPlaneLedgerV2 {
             sender_completion_set_digest,
             entry_results,
         })
+    }
+
+    /// Use receiver-owned byte counts even for older non-default block sizes.
+    pub(crate) fn local_progress(&self, manifest: &ManifestV2) -> Result<u64, ManifestV2DataError> {
+        if !self.repairs.is_empty() {
+            self.resume_status().validate_bitmaps(&self.repairs)?;
+            validate_repair_ranges(manifest, self.accept(), &self.repairs)?;
+        }
+        manifest
+            .entries
+            .iter()
+            .zip(&self.entries)
+            .try_fold(0_u64, |total, (entry, checkpoint)| {
+                let available = if checkpoint.result.is_some()
+                    || checkpoint.arbiter != EntryArbiterV2::PayloadOpen
+                {
+                    entry.plaintext_size
+                } else {
+                    checkpoint
+                        .plaintext_bytes
+                        .checked_add(verified_suffix_bytes(
+                            entry,
+                            checkpoint.next_plaintext_block,
+                            repair_for(&self.repairs, entry.entry_id),
+                        ))
+                        .filter(|&bytes| bytes <= entry.plaintext_size)
+                        .ok_or(ManifestV2DataError::BlockOrder)?
+                };
+                total
+                    .checked_add(available)
+                    .ok_or(ManifestV2DataError::ArithmeticOverflow)
+            })
     }
 
     pub(crate) fn block_index(
@@ -1026,18 +1063,12 @@ impl ManifestV2DataPlane {
         ledger.validate(&offer.manifest)?;
         let identity = ledger.identity;
         let total_plaintext_bytes = offer.manifest.totals.total_plaintext_bytes;
-        let status = ledger.resume_status();
-        if !ledger.repairs.is_empty() {
-            if !connection.supports_repair() {
-                return Err(ManifestV2DataError::UnexpectedFrame(
-                    "repair not negotiated",
-                ));
-            }
-            status.validate_bitmaps(&ledger.repairs)?;
-            validate_repair_ranges(&offer.manifest, ledger.accept(), &ledger.repairs)?;
+        if !ledger.repairs.is_empty() && !connection.supports_repair() {
+            return Err(ManifestV2DataError::UnexpectedFrame(
+                "repair not negotiated",
+            ));
         }
-        let mut completed_plaintext_bytes =
-            resume_plaintext_bytes(&offer.manifest, &status, &ledger.repairs)?;
+        let mut completed_plaintext_bytes = ledger.local_progress(&offer.manifest)?;
         progress.on_phase(ManifestV2ProgressPhase::Transferring);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
         let mut journal = store.begin_journal(ledger).await?;
@@ -1166,7 +1197,7 @@ impl ManifestV2DataPlane {
         }
         store.save(ledger).await?;
         progress.on_stage(TransferStage::PayloadComplete);
-        if ledger.entries.iter().all(|entry| entry.result.is_some()) {
+        if ledger.has_committed_results() {
             let entry_results = ledger
                 .entries
                 .iter()
