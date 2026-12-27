@@ -164,16 +164,16 @@ pub struct FfiTransferJobV2 {
 }
 
 impl FfiTransferJobV2 {
-    // One native batch commits one complete draft. A rejected root or
-    // a failed save must leave the live handle and the stored selection in sync.
-    async fn commit_selection(
+    // Keep the live handle in sync with the persisted job, including when
+    // a failed seal would otherwise make an uncommitted offer sendable.
+    async fn commit_draft(
         &self,
         current: &mut CanonicalTransferJob,
         draft: CanonicalTransferJob,
-    ) -> Result<FfiTransferJobSnapshotV2, EnvoixError> {
+    ) -> Result<(), EnvoixError> {
         self.store.save(&draft).await.map_err(op_err)?;
         *current = draft;
-        Ok(snapshot(current))
+        Ok(())
     }
 
     pub(crate) async fn clone_sealed_job(&self) -> Result<CanonicalTransferJob, EnvoixError> {
@@ -215,7 +215,8 @@ impl FfiTransferJobV2 {
                     .map_err(op_err)?;
             }
             draft.prepare_all().await.map_err(op_err)?;
-            self.commit_selection(&mut job, draft).await
+            self.commit_draft(&mut job, draft).await?;
+            Ok(snapshot(&job))
         })
         .await
     }
@@ -235,9 +236,8 @@ impl FfiTransferJobV2 {
                 });
             }
             let mut job = self.job.lock().await;
-            let added = self
-                .store
-                .import_staged_file(
+            self.store
+                .import_prepared_file(
                     &mut job,
                     &PathBuf::from(source_path),
                     requested_name,
@@ -245,11 +245,6 @@ impl FfiTransferJobV2 {
                 )
                 .await
                 .map_err(op_err)?;
-            self.store.save(&job).await.map_err(op_err)?;
-            job.prepare_selection(added.root_item_id)
-                .await
-                .map_err(op_err)?;
-            self.store.save(&job).await.map_err(op_err)?;
             Ok(snapshot(&job))
         })
         .await
@@ -285,7 +280,8 @@ impl FfiTransferJobV2 {
                     .await
                     .map_err(op_err)?;
             }
-            self.commit_selection(&mut job, draft).await
+            self.commit_draft(&mut job, draft).await?;
+            Ok(snapshot(&job))
         })
         .await
     }
@@ -303,14 +299,16 @@ impl FfiTransferJobV2 {
                 });
             }
             let mut job = self.job.lock().await;
-            job.reauthorize_provider_source(
-                SourceItemId(root_item_id),
-                PathBuf::from(source_path),
-                issues.into_iter().map(core_provider_issue).collect(),
-            )
-            .await
-            .map_err(op_err)?;
-            self.store.save(&job).await.map_err(op_err)?;
+            let mut draft = job.clone();
+            draft
+                .reauthorize_provider_source(
+                    SourceItemId(root_item_id),
+                    PathBuf::from(source_path),
+                    issues.into_iter().map(core_provider_issue).collect(),
+                )
+                .await
+                .map_err(op_err)?;
+            self.commit_draft(&mut job, draft).await?;
             Ok(snapshot(&job))
         })
         .await
@@ -323,7 +321,6 @@ impl FfiTransferJobV2 {
         reauthorized_path: Option<String>,
     ) -> Result<FfiTransferJobSnapshotV2, EnvoixError> {
         on_ffi_runtime(async {
-            let should_reprepare = decision == FfiSourceDecisionV2::Reauthorize;
             let decision = match decision {
                 FfiSourceDecisionV2::Reauthorize => {
                     let path = reauthorized_path
@@ -344,12 +341,6 @@ impl FfiTransferJobV2 {
                 .apply_source_decision(&mut job, SourceItemId(root_item_id), decision)
                 .await
                 .map_err(op_err)?;
-            if should_reprepare {
-                job.prepare_selection(SourceItemId(root_item_id))
-                    .await
-                    .map_err(op_err)?;
-                self.store.save(&job).await.map_err(op_err)?;
-            }
             Ok(snapshot(&job))
         })
         .await
@@ -361,9 +352,13 @@ impl FfiTransferJobV2 {
     ) -> Result<FfiTransferJobSnapshotV2, EnvoixError> {
         on_ffi_runtime(async {
             let mut job = self.job.lock().await;
-            job.set_compression_policy(core_compression_policy(policy))
+            let mut draft = job.clone();
+            draft
+                .set_compression_policy(core_compression_policy(policy))
                 .map_err(op_err)?;
-            self.store.save(&job).await.map_err(op_err)?;
+            if draft.compression_policy() != job.compression_policy() {
+                self.commit_draft(&mut job, draft).await?;
+            }
             Ok(snapshot(&job))
         })
         .await
@@ -372,8 +367,11 @@ impl FfiTransferJobV2 {
     pub async fn cancel_job(&self) -> Result<FfiTransferJobSnapshotV2, EnvoixError> {
         on_ffi_runtime(async {
             let mut job = self.job.lock().await;
-            job.cancel().map_err(op_err)?;
-            self.store.save(&job).await.map_err(op_err)?;
+            if job.lifecycle() != JobLifecycle::Canceled {
+                let mut draft = job.clone();
+                draft.cancel().map_err(op_err)?;
+                self.commit_draft(&mut job, draft).await?;
+            }
             Ok(snapshot(&job))
         })
         .await
@@ -385,9 +383,10 @@ impl FfiTransferJobV2 {
         on_ffi_runtime(async {
             let mut job = self.job.lock().await;
             if job.lifecycle() != JobLifecycle::Sealed {
-                job.seal_for_send().map_err(op_err)?;
+                let mut draft = job.clone();
+                draft.seal_for_send().map_err(op_err)?;
+                self.commit_draft(&mut job, draft).await?;
             }
-            self.store.save(&job).await.map_err(op_err)?;
             let digest = job
                 .structural_digest()
                 .ok_or_else(|| EnvoixError::Operation {
@@ -888,6 +887,154 @@ mod tests {
     }
 
     #[test]
+    fn failed_native_edits_never_authorize_send_or_discard_a_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs");
+        let source = dir.path().join("file");
+        std::fs::write(&source, b"original").unwrap();
+        crate::ffi_runtime().block_on(async {
+            let directory = store.to_string_lossy().into_owned();
+            let job = create_transfer_job_v2(directory.clone(), FfiCompressionPolicyV2::Smart)
+                .await
+                .unwrap();
+            let before = job
+                .add_local_paths(vec![source.to_string_lossy().into_owned()])
+                .await
+                .unwrap();
+            let blocked = store.join(format!(".job-{}.tmp", before.job_id));
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(job.seal_for_send().await.is_err());
+            assert!(job.clone_sealed_job().await.is_err());
+            assert_eq!(job.snapshot().await, before);
+            assert!(job.cancel_job().await.is_err());
+            assert_eq!(job.snapshot().await, before);
+            assert!(
+                job.set_compression_policy(FfiCompressionPolicyV2::Always)
+                    .await
+                    .is_err()
+            );
+            assert_eq!(job.snapshot().await, before);
+            assert!(
+                job.resolve_source_issue(
+                    before.selections[0].root_item_id,
+                    FfiSourceDecisionV2::RemoveSelection,
+                    None
+                )
+                .await
+                .is_err()
+            );
+            assert_eq!(job.snapshot().await, before);
+            let restored = restore_transfer_job_v2(directory, before.job_id.clone())
+                .await
+                .unwrap();
+            assert_eq!(restored.snapshot().await, before);
+
+            std::fs::remove_dir(&blocked).unwrap();
+            let saved = job.seal_for_send().await.unwrap();
+            std::fs::create_dir(blocked).unwrap();
+            // Retrying a successful seal reads the durable offer without writing.
+            assert_eq!(job.seal_for_send().await.unwrap(), saved);
+            assert!(job.cancel_job().await.is_err());
+            assert_eq!(job.snapshot().await.state, FfiTransferJobStateV2::Sealed);
+        });
+        assert_eq!(std::fs::read(&source).unwrap(), b"original");
+    }
+
+    #[test]
+    fn failed_native_import_releases_only_the_newly_copied_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs");
+        let source = dir.path().join("shared");
+        std::fs::write(&source, b"shared").unwrap();
+        crate::ffi_runtime().block_on(async {
+            let job = create_transfer_job_v2(
+                store.to_string_lossy().into_owned(),
+                FfiCompressionPolicyV2::Never,
+            )
+            .await
+            .unwrap();
+            let import = || {
+                job.import_transient_file(
+                    source.to_string_lossy().into_owned(),
+                    "photo.jpg".into(),
+                    FfiSourceOriginV2::Photos,
+                )
+            };
+            let before = import().await.unwrap();
+            let staging = store.join(".envoix-staging").join(&before.job_id);
+            let paths = || {
+                std::fs::read_dir(&staging)
+                    .unwrap()
+                    .map(|e| e.unwrap().path())
+                    .collect::<Vec<_>>()
+            };
+            let original = paths();
+            assert_eq!(original.len(), 1);
+            let blocked = store.join(format!(".job-{}.tmp", before.job_id));
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(import().await.is_err());
+            assert_eq!(paths(), original);
+            assert_eq!(job.snapshot().await, before);
+            std::fs::remove_dir(blocked).unwrap();
+            assert_eq!(import().await.unwrap().inventory.file_count, 2);
+        });
+        assert_eq!(std::fs::read(&source).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn failed_native_reauthorization_preserves_the_provider_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs");
+        let previous = dir.path().join("previous");
+        let replacement = dir.path().join("replacement");
+        std::fs::create_dir(&previous).unwrap();
+        std::fs::create_dir(&replacement).unwrap();
+        std::fs::write(replacement.join("file"), b"new").unwrap();
+        crate::ffi_runtime().block_on(async {
+            let job = create_transfer_job_v2(
+                store.to_string_lossy().into_owned(),
+                FfiCompressionPolicyV2::Never,
+            )
+            .await
+            .unwrap();
+            let before = job
+                .add_staged_provider_roots(vec![FfiStagedProviderRootV2 {
+                    path: previous.to_string_lossy().into_owned(),
+                    requested_name: "folder".into(),
+                    origin: FfiSourceOriginV2::ContentUri,
+                    issues: vec![FfiProviderSourceIssueV2 {
+                        relative_components: vec!["file".into()],
+                        kind: FfiProviderSourceIssueKindV2::PermissionDenied,
+                    }],
+                }])
+                .await
+                .unwrap();
+            assert_eq!(before.state, FfiTransferJobStateV2::NeedsSourceDecision);
+            let blocked = store.join(format!(".job-{}.tmp", before.job_id));
+            let grant = || {
+                job.reauthorize_staged_provider_source(
+                    before.selections[0].root_item_id,
+                    replacement.to_string_lossy().into_owned(),
+                    Vec::new(),
+                )
+            };
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(grant().await.is_err());
+            assert_eq!(job.snapshot().await, before);
+            std::fs::remove_dir(blocked).unwrap();
+            let accepted = grant().await.unwrap();
+            assert_eq!(accepted.state, FfiTransferJobStateV2::ReadyToSend);
+            assert_eq!(accepted.inventory.file_count, 1);
+            assert_eq!(
+                accepted.selections[0].root_item_id,
+                before.selections[0].root_item_id
+            );
+        });
+        assert!(previous.is_dir());
+        assert!(replacement.is_dir());
+    }
+
+    #[test]
     fn native_batch_prepares_and_restores_many_paths_in_order() {
         const COUNT: u32 = 128;
         let dir = tempfile::tempdir().unwrap();
@@ -941,6 +1088,11 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(restored.snapshot().await, canceled);
+            let blocked = temporary
+                .path()
+                .join("jobs")
+                .join(format!(".job-{}.tmp", canceled.job_id));
+            std::fs::create_dir(blocked).unwrap();
             assert_eq!(restored.cancel_job().await.unwrap(), canceled);
             assert!(restored.seal_for_send().await.is_err());
             assert!(restored.clone_sealed_job().await.is_err());

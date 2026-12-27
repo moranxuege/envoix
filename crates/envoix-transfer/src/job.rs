@@ -2052,31 +2052,69 @@ impl TransferJobStore {
             .add_staged_source(staged_path.clone(), requested_name, origin)
             .await
         {
-            Ok(result) => Ok(result),
-            Err(error) => {
-                let _ = fs::remove_file(staged_path).await;
-                Err(error)
+            Ok(result) if !result.folded_into_existing_selection => Ok(result),
+            result => {
+                self.remove_staged_artifact(job.job_id(), &staged_path)
+                    .await?;
+                Err(result
+                    .err()
+                    .unwrap_or(TransferJobError::OverlappingSelection))
             }
         }
     }
 
-    /// Persists the source decision before releasing any store-owned staging.
+    /// Publish a transient selection only after its owned copy and inventory
+    /// are both ready. A failed import owns exactly one new staging file.
+    pub async fn import_prepared_file(
+        &self,
+        job: &mut CanonicalTransferJob,
+        source_path: &Path,
+        requested_name: String,
+        origin: LocalSourceOrigin,
+    ) -> Result<(), TransferJobError> {
+        let mut draft = job.clone();
+        let added = self
+            .import_staged_file(&mut draft, source_path, requested_name, origin)
+            .await?;
+        let index = draft.selection_index(added.root_item_id)?;
+        let result = async {
+            draft.prepare_selection(added.root_item_id).await?;
+            self.save(&draft).await
+        }
+        .await;
+        if let Err(error) = result {
+            self.remove_staged_artifact(draft.job_id(), &draft.selections[index].path)
+                .await?;
+            return Err(error);
+        }
+        *job = draft;
+        Ok(())
+    }
+
+    /// Commit reauthorization and its new inventory together. Persist removal
+    /// before releasing store-owned staging, so a restart can finish cleanup.
     pub async fn apply_source_decision(
         &self,
         job: &mut CanonicalTransferJob,
         root_item_id: SourceItemId,
         decision: SourceDecision,
     ) -> Result<(), TransferJobError> {
-        let owned_artifact = job.resolve_source_decision(root_item_id, decision)?;
-        self.save(job).await?;
-        if let Some(path) = owned_artifact {
-            self.remove_staged_artifact(job.job_id(), &path).await?;
-            job.cleanup_pending.retain(|pending| pending != &path);
-            self.save(job).await?;
+        let mut draft = job.clone();
+        let reauthorize = matches!(decision, SourceDecision::Reauthorize { .. });
+        let owned_artifact = draft.resolve_source_decision(root_item_id, decision)?;
+        if reauthorize {
+            draft.prepare_selection(root_item_id).await?;
+        }
+        self.save(&draft).await?;
+        *job = draft;
+        if owned_artifact.is_some() {
+            self.reconcile_pending_cleanup(job).await?;
         }
         Ok(())
     }
 
+    /// Cleanup is secondary to the already saved source decision. Keep the
+    /// pending paths durable on I/O failure so restoring a job can retry.
     pub async fn reconcile_pending_cleanup(
         &self,
         job: &mut CanonicalTransferJob,
@@ -2085,10 +2123,15 @@ impl TransferJobStore {
         if pending.is_empty() {
             return Ok(());
         }
-        for path in pending {
-            self.remove_staged_artifact(job.job_id(), &path).await?;
-            job.cleanup_pending.retain(|candidate| candidate != &path);
-            self.save(job).await?;
+        for path in &pending {
+            if let Err(error) = self.remove_staged_artifact(job.job_id(), path).await {
+                return defer_cleanup_io(error);
+            }
+        }
+        job.cleanup_pending.clear();
+        if let Err(error) = self.save(job).await {
+            job.cleanup_pending = pending;
+            return defer_cleanup_io(error);
         }
         Ok(())
     }
@@ -2178,6 +2221,15 @@ impl TransferJobStore {
 #[cfg(test)]
 #[path = "job_tests.rs"]
 mod tests;
+
+fn defer_cleanup_io(error: TransferJobError) -> Result<(), TransferJobError> {
+    if let TransferJobError::Io(io) = error {
+        tracing::warn!(kind = ?io.kind(), "deferred pending transfer staging cleanup");
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
 
 fn encode_job_id(job_id: JobIdV2) -> String {
     encode_hex(&job_id.0)

@@ -155,6 +155,48 @@ async fn rejected_linked_state_write_keeps_the_saved_draft_and_other_files_intac
 }
 
 #[tokio::test]
+async fn committed_removal_survives_a_busy_artifact_and_retries_on_restore() {
+    let dir = tempdir().unwrap();
+    let source = dir.path().join("shared.bin");
+    fs::write(&source, b"keep").await.unwrap();
+    let store = TransferJobStore::new(dir.path().join("jobs"));
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    store
+        .import_prepared_file(
+            &mut job,
+            &source,
+            "shared.bin".into(),
+            LocalSourceOrigin::ShareStaging,
+        )
+        .await
+        .unwrap();
+    let id = job.selections[0].root_item_id;
+    let staged = job.selections[0].path.clone();
+    let held = dir.path().join("held");
+    fs::rename(&staged, &held).await.unwrap();
+    fs::create_dir(&staged).await.unwrap();
+    store
+        .apply_source_decision(&mut job, id, SourceDecision::RemoveSelection)
+        .await
+        .unwrap();
+    assert!(job.selections.is_empty());
+    assert!(staged.is_dir());
+    let mut restored = store.load(job.job_id()).await.unwrap().unwrap();
+    assert!(restored.selections.is_empty());
+    assert_eq!(restored.cleanup_pending, std::slice::from_ref(&staged));
+    fs::remove_dir(&staged).await.unwrap();
+    fs::rename(&held, &staged).await.unwrap();
+    store
+        .reconcile_pending_cleanup(&mut restored)
+        .await
+        .unwrap();
+    assert!(!staged.exists());
+    assert_eq!(fs::read(&source).await.unwrap(), b"keep");
+    let current = store.load(job.job_id()).await.unwrap().unwrap();
+    assert!(current.cleanup_pending.is_empty());
+}
+
+#[tokio::test]
 async fn store_owned_staging_is_deleted_only_after_remove_is_persisted() {
     let temporary = tempdir().unwrap();
     let source = temporary.path().join("share.bin");

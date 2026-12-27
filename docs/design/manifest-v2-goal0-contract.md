@@ -612,7 +612,16 @@ or a failed save leaves the previous draft available. Inaccessible entries that
 need a user decision remain part of the draft. Android stages distinct file URIs
 in picker order, up to 32 per call, and stages directory roots one at a time.
 Each root has its own private parent, so equal names keep distinct IDs. Earlier
-batches survive if a later batch fails.
+batches survive if a later batch fails. Provider directory queries get child
+IDs, names, types and optional sizes together. Incomplete listings, ambiguous
+sibling names, ancestor cycles and size mismatches become source issues. The
+adapter stops at the manifest limits before copying an oversized tree.
+
+A native handle publishes selection changes, a seal or a cancellation only
+after its save succeeds. Retrying an already committed seal or cancellation
+does not require another write. A failed transient import discards its own
+new copy. After a successful removal, cleanup I/O errors leave a pending
+record so reopening the job can retry without resurrecting the selection.
 
 Sealing groups inventory positions in the selected root order. Reload rebuilds
 the in-memory index and checks the mapping against the sealed manifest before
