@@ -3,6 +3,7 @@
 use crate::block_tree::{BLOCK, BlockTree, subtree};
 use blake3::hazmat::ChainingValue;
 use envoix_protocol::manifest_v2::ContentDigestV2;
+use envoix_protocol::manifest_v2_frames::RepairBitmapV2;
 use std::io::{self, SeekFrom};
 use std::path::Path;
 use tokio::fs;
@@ -13,6 +14,7 @@ const RECORD: usize = 2 * blake3::OUT_LEN;
 pub(super) struct Prefix {
     tree: BlockTree,
     journal: Option<fs::File>,
+    cached_through: u64,
     key: [u8; 32],
 }
 
@@ -62,23 +64,34 @@ impl Prefix {
         Self {
             tree: BlockTree::default(),
             journal: None,
+            cached_through: 0,
             key: [0; 32],
         }
     }
 
-    pub(super) async fn restore(path: &Path, key: [u8; 32], confirmed: u64) -> Self {
+    pub(super) async fn restore(
+        path: &Path,
+        key: [u8; 32],
+        confirmed: u64,
+        repair_end: u64,
+    ) -> Self {
         let mut prefix = Self {
             key,
             ..Self::empty()
         };
-        match prefix.replay(path, confirmed).await {
+        match prefix.replay(path, confirmed, repair_end).await {
             Ok(file) => prefix.journal = Some(file),
             Err(error) => tracing::debug!(%error, "sender prefix cache unavailable"),
         }
         prefix
     }
 
-    async fn replay(&mut self, path: &Path, confirmed: u64) -> io::Result<fs::File> {
+    async fn replay(
+        &mut self,
+        path: &Path,
+        confirmed: u64,
+        repair_end: u64,
+    ) -> io::Result<fs::File> {
         let mut options = fs::OpenOptions::new();
         options.create(true).truncate(false).read(true).write(true);
         #[cfg(unix)]
@@ -90,17 +103,33 @@ impl Prefix {
             return Err(io::Error::other("invalid sender cache path"));
         }
         let file = options.open(path).await?;
+        let metadata = file.metadata().await?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let metadata = file.metadata().await?;
             if !metadata.is_file() || metadata.nlink() != 1 {
                 return Err(io::Error::other("invalid sender cache file"));
             }
         }
+        let file = self.read_run(file, confirmed, None).await?;
+        // Retain only records that can be used on this connection. They are
+        // independently checked at their original offsets before each skip.
+        self.cached_through = repair_end.min(metadata.len() / RECORD as u64);
+        let records = self.tree.blocks().max(self.cached_through);
+        file.set_len(records * RECORD as u64).await?;
+        Ok(file)
+    }
+
+    async fn read_run(
+        &mut self,
+        file: fs::File,
+        end: u64,
+        repair: Option<&RepairBitmapV2>,
+    ) -> io::Result<fs::File> {
         let mut reader = BufReader::new(file);
         let mut record = [0; RECORD];
-        while self.tree.blocks() < confirmed {
+        while self.tree.blocks() < end && repair.is_none_or(|map| map.contains(self.tree.blocks()))
+        {
             match reader.read_exact(&mut record).await {
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => break,
@@ -115,9 +144,24 @@ impl Prefix {
         }
         let mut file = reader.into_inner();
         let end = self.tree.blocks() * RECORD as u64;
-        file.set_len(end).await?;
+        // BufReader may have read past the first hole. The next real block
+        // must replace the record at precisely that hole.
         file.seek(SeekFrom::Start(end)).await?;
         Ok(file)
+    }
+
+    /// Return a source seek offset only if a verified run was consumed.
+    pub(super) async fn skip_verified(&mut self, map: &RepairBitmapV2) -> Option<u64> {
+        let start = self.tree.blocks();
+        if start >= self.cached_through || !map.contains(start) {
+            return None;
+        }
+        let file = self.journal.take()?;
+        match self.read_run(file, self.cached_through, Some(map)).await {
+            Ok(file) => self.journal = Some(file),
+            Err(error) => tracing::debug!(%error, "sender suffix cache unavailable"),
+        }
+        (self.tree.blocks() != start).then(|| self.offset())
     }
 
     fn record(&self, cv: ChainingValue) -> [u8; RECORD] {
@@ -163,7 +207,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("progress");
         let key = [42; 32];
-        let mut tree = Prefix::restore(&path, key, 0).await;
+        let mut tree = Prefix::restore(&path, key, 0, 0).await;
         let mut reference = blake3::Hasher::new();
         let mut block = vec![0; BLOCK as usize];
         assert_eq!(tree.finish(&[]), blake3::hash(&[]));
@@ -175,7 +219,7 @@ mod tests {
             tree.push(&block).await;
             drop(tree);
             reference = exact;
-            tree = Prefix::restore(&path, key, u64::from(index) + 1).await;
+            tree = Prefix::restore(&path, key, u64::from(index) + 1, 0).await;
             assert_eq!(tree.offset(), (u64::from(index) + 1) * BLOCK);
             for tail in [1, 1023, 1024, 1025, 8193] {
                 let mut expected = reference.clone();
@@ -186,25 +230,66 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sparse_replay_stops_at_holes_and_repairs_one_bad_record_in_a_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("prefix.b3");
+        let key = [97; 32];
+        let mut tree = Prefix::restore(&path, key, 0, 0).await;
+        let mut block = vec![0; BLOCK as usize];
+        for index in 0..8 {
+            block.fill(index);
+            tree.push(&block).await;
+        }
+        drop(tree);
+        let intact = fs::read(&path).await.unwrap();
+        let mut altered = intact.clone();
+        altered[3 * RECORD] ^= 1;
+        fs::write(&path, altered).await.unwrap();
+        let map = RepairBitmapV2 {
+            entry_id: 0,
+            first_block: 0,
+            verified: vec![0b1101_1110],
+        };
+        let mut tree = Prefix::restore(&path, key, 0, 8).await;
+        assert_eq!(tree.skip_verified(&map).await, None);
+        for (index, expected) in [(0, 3), (3, 5), (5, 8)] {
+            block.fill(index);
+            tree.push(&block).await;
+            assert_eq!(tree.skip_verified(&map).await, Some(expected * BLOCK));
+        }
+        assert_eq!(tree.skip_verified(&map).await, None);
+        drop(tree);
+        assert_eq!(fs::read(&path).await.unwrap(), intact);
+        // A missing local suffix is not evidence that the receiver needs data.
+        fs::write(&path, &intact[..RECORD * 2 + 3]).await.unwrap();
+        let mut tree = Prefix::restore(&path, key, 0, 8).await;
+        block.fill(0);
+        tree.push(&block).await;
+        assert_eq!(tree.skip_verified(&map).await, Some(2 * BLOCK));
+        assert_eq!(tree.skip_verified(&map).await, None);
+        assert_eq!(fs::metadata(&path).await.unwrap().len(), 2 * RECORD as u64);
+    }
+
+    #[tokio::test]
     async fn stale_corrupt_and_unconfirmed_records_cannot_advance_resume() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("progress");
         let key = [3; 32];
         let block = vec![7; BLOCK as usize];
-        let mut tree = Prefix::restore(&path, key, 0).await;
+        let mut tree = Prefix::restore(&path, key, 0, 0).await;
         for _ in 0..4 {
             tree.push(&block).await;
         }
         drop(tree);
         let mut records = fs::read(&path).await.unwrap();
         assert_eq!(records.len(), 4 * RECORD);
-        assert_eq!(Prefix::restore(&path, key, 2).await.offset(), 2 * BLOCK);
+        assert_eq!(Prefix::restore(&path, key, 2, 0).await.offset(), 2 * BLOCK);
         records[RECORD] ^= 1;
         fs::write(&path, &records).await.unwrap();
-        assert_eq!(Prefix::restore(&path, key, 4).await.offset(), BLOCK);
+        assert_eq!(Prefix::restore(&path, key, 4, 0).await.offset(), BLOCK);
         fs::write(&path, &records[..RECORD + 5]).await.unwrap();
-        assert_eq!(Prefix::restore(&path, key, 4).await.offset(), BLOCK);
-        assert_eq!(Prefix::restore(&path, [4; 32], 4).await.offset(), 0);
-        assert_eq!(Prefix::restore(dir.path(), key, 4).await.offset(), 0);
+        assert_eq!(Prefix::restore(&path, key, 4, 0).await.offset(), BLOCK);
+        assert_eq!(Prefix::restore(&path, [4; 32], 4, 0).await.offset(), 0);
+        assert_eq!(Prefix::restore(dir.path(), key, 4, 0).await.offset(), 0);
     }
 }

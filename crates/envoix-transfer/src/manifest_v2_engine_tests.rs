@@ -1380,10 +1380,13 @@ async fn compressed_repair_sends_only_holes_but_hashes_the_complete_stream() {
     let dir = tempdir().unwrap();
     let path = dir.path().join("sample.txt");
     let block = DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize;
-    let bytes = vec![7; block * 5 + 39];
+    let mut bytes = vec![7; block * 5 + 39];
+    for (index, chunk) in bytes.chunks_mut(block).enumerate() {
+        chunk.fill(8 + index as u8);
+    }
     fs::write(&path, &bytes).await.unwrap();
     let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Always).unwrap();
-    job.add_local_path(path).await.unwrap();
+    job.add_local_path(path.clone()).await.unwrap();
     job.prepare_all().await.unwrap();
     let offer = build_manifest_offer_v2(job.seal_for_send().unwrap().clone()).unwrap();
     let entry = &offer.manifest.entries[0];
@@ -1398,42 +1401,69 @@ async fn compressed_repair_sends_only_holes_but_hashes_the_complete_stream() {
         disposition: EntryDispositionV2::ReceivePayload,
         next_plaintext_block: 1,
     };
-    let mut connection = CapturingConnection::default();
-    let resumed = block as u64 + verified_suffix_bytes(entry, 1, Some(&map));
-    let mut completed = resumed;
-    assert_eq!(resumed, (block * 3 + 39) as u64);
-    let result = send_file(
-        &mut connection,
-        identity,
-        entry,
-        plan,
-        job.source_for_sealed_entry(0).unwrap(),
-        EntryEncodingV2::Zstd,
-        FileTransferProgress {
-            prefix_cache: None,
-            repair: Some(&map),
-            completed_plaintext_bytes: &mut completed,
-            total_plaintext_bytes: entry.plaintext_size,
-            sink: &RecordingProgress::default(),
-            resumed_entry_bytes: resumed,
-        },
+    let cache = dir.path().join("prefix.b3");
+    let key = sender_prefix::source_key(
+        offer.structural_digest,
+        0,
+        &fs::metadata(&path).await.unwrap(),
     )
-    .await
     .unwrap();
-    let sent: Vec<_> = connection
-        .sent
-        .iter()
-        .filter_map(|frame| match frame {
-            ManifestV2Frame::EntryBlock(block) => Some(block.block_index),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sent, [1, 3]);
-    assert_eq!(completed, bytes.len() as u64);
-    assert_eq!(
-        result.final_digest,
-        ContentDigestV2(*blake3::hash(&bytes).as_bytes())
-    );
+    let mut prefix = sender_prefix::Prefix::restore(&cache, key, 0, 0).await;
+    for chunk in bytes.chunks_exact(block) {
+        prefix.push(chunk).await;
+    }
+    drop(prefix);
+    let original = fs::read(&cache).await.unwrap();
+    for (corrupt, expected_reads) in [(None, 2), (Some(2), 3), (Some(1), 2), (Some(0), 3)] {
+        let mut records = original.clone();
+        if let Some(index) = corrupt {
+            records[index * (2 * blake3::OUT_LEN)] ^= 1;
+        }
+        fs::write(&cache, records).await.unwrap();
+        let source = job.source_for_sealed_entry(0).unwrap();
+        let reads = source.bytes_read.clone();
+        let mut connection = CapturingConnection::default();
+        let resumed = block as u64 + verified_suffix_bytes(entry, 1, Some(&map));
+        let mut completed = resumed;
+        assert_eq!(resumed, (block * 3 + 39) as u64);
+        let result = send_file(
+            &mut connection,
+            identity,
+            entry,
+            plan,
+            source,
+            EntryEncodingV2::Zstd,
+            FileTransferProgress {
+                prefix_cache: Some((&cache, offer.structural_digest)),
+                repair: Some(&map),
+                completed_plaintext_bytes: &mut completed,
+                total_plaintext_bytes: entry.plaintext_size,
+                sink: &RecordingProgress::default(),
+                resumed_entry_bytes: resumed,
+            },
+        )
+        .await
+        .unwrap();
+        let sent: Vec<_> = connection
+            .sent
+            .iter()
+            .filter_map(|frame| match frame {
+                ManifestV2Frame::EntryBlock(block) => Some(block.block_index),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(sent, [1, 3]);
+        assert_eq!(completed, bytes.len() as u64);
+        assert_eq!(
+            result.final_digest,
+            ContentDigestV2(*blake3::hash(&bytes).as_bytes())
+        );
+        assert_eq!(
+            reads.load(std::sync::atomic::Ordering::Relaxed),
+            (expected_reads * block + 39) as u64
+        );
+        assert_eq!(fs::read(&cache).await.unwrap(), original);
+    }
 }
 
 #[tokio::test]

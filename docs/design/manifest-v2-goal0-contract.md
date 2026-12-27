@@ -497,7 +497,10 @@ its BLAKE3 subtree chaining value and a checksum (64 bytes total). The checksum
 binds the accepted manifest, entry, source metadata, block size and index.
 It detects stale or torn records and does not authenticate the peer. On resume,
 the sender rebuilds the tree from consecutive valid records up to the receiver's
-confirmed boundary and seeks to the first uncached block. Missing or invalid
+confirmed boundary and seeks to the first uncached block. During negotiated
+repair it can also read consecutive local records for receiver-verified
+runs after each hole and seek over the corresponding source bytes. Every
+missing block is still read from the source. Missing or invalid cache
 records require local rehashing, never retransmission of confirmed blocks.
 The final block always participates in the root operation, even for exact
 multiples.

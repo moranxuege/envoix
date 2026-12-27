@@ -1390,9 +1390,17 @@ where
         && let Some(key) =
             sender_prefix::source_key(accept, entry.entry_id, &file.metadata().await?)
     {
-        prefix =
-            sender_prefix::Prefix::restore(path, key, plan.next_plaintext_block.min(non_final))
-                .await;
+        let repair_end = progress
+            .repair
+            .and_then(RepairBitmapV2::last_verified)
+            .map_or(0, |last| last.saturating_add(1).min(non_final));
+        prefix = sender_prefix::Prefix::restore(
+            path,
+            key,
+            plan.next_plaintext_block.min(non_final),
+            repair_end,
+        )
+        .await;
     }
     if prefix.offset() != 0 {
         file.seek(std::io::SeekFrom::Start(prefix.offset())).await?;
@@ -1401,6 +1409,11 @@ where
     // Hash exactly the plaintext we feed to the encoder. Hold the last block
     // until the receiver decides whether to reuse its existing object.
     let final_digest = loop {
+        if let Some(map) = progress.repair
+            && let Some(offset) = prefix.skip_verified(map).await
+        {
+            file.seek(std::io::SeekFrom::Start(offset)).await?;
+        }
         let plaintext_offset = prefix.offset();
         let block_index = plaintext_offset / u64::from(block_bytes);
         let remaining = entry.plaintext_size - plaintext_offset;
