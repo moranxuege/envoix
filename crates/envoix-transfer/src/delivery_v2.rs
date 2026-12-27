@@ -164,6 +164,10 @@ impl SenderDeliveryRecordV2 {
         if self.identity != identity || self.manifest_digest != offer.structural_digest {
             return Err(DeliveryAuthorityErrorV2::InvalidRecord);
         }
+        if let Some(accept) = &self.accept {
+            crate::manifest_v2_engine::validate_accept(offer, accept)
+                .map_err(|_| DeliveryAuthorityErrorV2::InvalidRecord)?;
+        }
         match self.schema_version {
             SENDER_DELIVERY_SCHEMA_VERSION => {
                 validate_entry_encodings(offer, &self.entry_encodings)?;
@@ -192,6 +196,7 @@ impl SenderDeliveryRecordV2 {
             (Some(existing_digest), Some(existing_accept))
                 if existing_digest == accept_body_digest && existing_accept == accept => {}
             (None, None) => {
+                Self::check_accept_digest(accept, accept_body_digest)?;
                 self.accept = Some(accept.clone());
                 self.accept_body_digest = Some(accept_body_digest);
             }
@@ -238,8 +243,27 @@ impl SenderDeliveryRecordV2 {
         Ok(())
     }
 
+    fn check_accept_digest(
+        accept: &ManifestAcceptV2,
+        digest: ContentDigestV2,
+    ) -> Result<(), DeliveryAuthorityErrorV2> {
+        let frame = ManifestV2Frame::Accept(accept.clone());
+        if envoix_protocol::manifest_v2_frames::canonical_manifest_v2_frame_body_digest(&frame)?
+            != digest
+        {
+            return Err(DeliveryAuthorityErrorV2::InvalidRecord);
+        }
+        Ok(())
+    }
+
     fn validate(&self) -> Result<(), DeliveryAuthorityErrorV2> {
         let accept_committed = self.accept_body_digest.is_some() && self.accept.is_some();
+        if let (Some(accept), Some(digest)) = (&self.accept, self.accept_body_digest) {
+            if accept.identity != self.identity || accept.manifest_digest != self.manifest_digest {
+                return Err(DeliveryAuthorityErrorV2::InvalidRecord);
+            }
+            Self::check_accept_digest(accept, digest)?;
+        }
         let encoding_shape_is_valid = match self.schema_version {
             SENDER_DELIVERY_SCHEMA_VERSION => !self.entry_encodings.is_empty(),
             LEGACY_SENDER_DELIVERY_SCHEMA_VERSION => self.entry_encodings.is_empty(),

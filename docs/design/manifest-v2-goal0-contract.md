@@ -500,10 +500,14 @@ Evidence sources:
 
 The sequential sender feeds BLAKE3 from the same plaintext buffers used for
 encoding. Only a standalone file can reuse an existing destination object.
-For a deferred standalone file, including an empty file, the sender proposes
-the digest before the last block. Reuse saves at most that block. Directory
-members send their deferred digest in `EntryComplete`, avoiding a round trip
-and a journal sync per file. The receiver commits that digest only after
+For a deferred standalone file whose accepted name differs from the requested
+one, the sender proposes the digest before the last block. This also applies
+to an empty file. A changed name only suggests a collision. Reuse still needs
+a stable verified object and saves at most that block. Directory members and
+files reserved at their requested names send the deferred digest in
+`EntryComplete`, avoiding a round trip and a journal sync per file. A new
+collision after reservation is handled by the no-overwrite save rules.
+The receiver commits a completion-only digest only after
 verifying the payload. The authenticated next block number describes the
 entire contiguous prefix.
 

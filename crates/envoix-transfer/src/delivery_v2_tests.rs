@@ -257,6 +257,37 @@ fn resume_challenge_is_bound_to_identity_nonce_and_capability() {
 }
 
 #[test]
+fn sender_rejects_changed_or_incomplete_name_plans_before_resume() {
+    let offer = offer();
+    let mut accept = accept(&offer);
+    let digest =
+        canonical_manifest_v2_frame_body_digest(&ManifestV2Frame::Accept(accept.clone())).unwrap();
+    let mut sender = SenderDeliveryRecordV2::new(&offer);
+    sender.commit_accept(&accept, digest).unwrap();
+    sender.validate_offer(&offer).unwrap();
+
+    let mut uncommitted = SenderDeliveryRecordV2::new(&offer);
+    assert!(
+        uncommitted
+            .commit_accept(&accept, ContentDigestV2([0; 32]))
+            .is_err()
+    );
+    assert!(uncommitted.accept().is_none());
+
+    let mut changed = sender.clone();
+    changed.accept.as_mut().unwrap().root_plans[0].planned_name = "other.txt".into();
+    assert!(changed.validate().is_err());
+
+    // Even a self-consistent plan must cover every root and entry.
+    accept.root_plans.clear();
+    let short_digest =
+        canonical_manifest_v2_frame_body_digest(&ManifestV2Frame::Accept(accept.clone())).unwrap();
+    sender.accept = Some(accept);
+    sender.accept_body_digest = Some(short_digest);
+    assert!(sender.validate_offer(&offer).is_err());
+}
+
+#[test]
 fn committed_accept_and_results_cannot_be_rewritten() {
     let offer = offer();
     let accept = accept(&offer);

@@ -274,6 +274,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
         job.source_for_sealed_entry(entry.entry_id).unwrap(),
         frozen,
         FileTransferProgress {
+            possible_reuse: false,
             smart: None,
             repair: None,
             prefix_cache: Some((&checkpoint, offer.structural_digest)),
@@ -305,6 +306,7 @@ async fn entry_start_and_resumed_send_use_the_same_frozen_encoding() {
         source,
         frozen,
         FileTransferProgress {
+            possible_reuse: false,
             smart: Some(&mut SmartCompression::new().unwrap()),
             repair: None,
             prefix_cache: Some((&checkpoint, offer.structural_digest)),
@@ -641,6 +643,43 @@ async fn deferred_folder_entries_complete_without_round_trips_and_root_reuse_sti
         assert_eq!(
             fs::read(target.join("folder").join(name)).await.unwrap(),
             bytes.as_bytes()
+        );
+    }
+}
+
+#[tokio::test]
+async fn deferred_standalone_files_only_wait_for_possible_name_collisions() {
+    const NEW_FILES: u32 = 32;
+    let temporary = tempdir().unwrap();
+    let base = temporary.path();
+    let target = base.join("received");
+    fs::create_dir(&target).await.unwrap();
+    fs::write(target.join("occupied.txt"), b"old")
+        .await
+        .unwrap();
+    let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    for id in 0..NEW_FILES {
+        let path = base.join(format!("{id}.txt"));
+        fs::write(&path, id.to_le_bytes()).await.unwrap();
+        job.add_local_path(path).await.unwrap();
+    }
+    let occupied = base.join("occupied.txt");
+    fs::write(&occupied, b"new").await.unwrap();
+    job.add_local_path(occupied).await.unwrap();
+    job.prepare_all().await.unwrap();
+    let (sent, results) = transfer_prepared_job(base, job, true).await;
+    assert_eq!(sent.digest_proposals, [NEW_FILES]);
+    assert_eq!(results.len(), NEW_FILES as usize + 1);
+    assert!(results.iter().all(|r| r.result == EntryResultKindV2::Saved));
+    assert_eq!(fs::read(target.join("occupied.txt")).await.unwrap(), b"old");
+    assert_eq!(
+        fs::read(target.join("occupied (1).txt")).await.unwrap(),
+        b"new"
+    );
+    for id in 0..NEW_FILES {
+        assert_eq!(
+            fs::read(target.join(format!("{id}.txt"))).await.unwrap(),
+            id.to_le_bytes()
         );
     }
 }
@@ -1009,6 +1048,7 @@ async fn deferred_digest_reads_one_source_stream_and_preserves_resume_and_reuse(
             source,
             EntryEncodingV2::Zstd,
             FileTransferProgress {
+                possible_reuse: true,
                 smart: None,
                 repair: None,
                 prefix_cache: None,
@@ -1649,6 +1689,7 @@ async fn compressed_repair_sends_only_holes_but_hashes_the_complete_stream() {
             source,
             EntryEncodingV2::Zstd,
             FileTransferProgress {
+                possible_reuse: true,
                 smart: None,
                 prefix_cache: Some((&cache, offer.structural_digest)),
                 repair: Some(&map),

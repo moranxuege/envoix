@@ -1003,6 +1003,9 @@ impl ManifestV2DataPlane {
                     source,
                     encoding,
                     FileTransferProgress {
+                        possible_reuse: entry.parent_entry_id.is_none()
+                            && accept.root_plans[entry.root_id as usize].planned_name
+                                != entry.component,
                         completed_plaintext_bytes: &mut completed_plaintext_bytes,
                         total_plaintext_bytes,
                         sink: progress,
@@ -1329,6 +1332,7 @@ where
 }
 
 struct FileTransferProgress<'a> {
+    possible_reuse: bool,
     completed_plaintext_bytes: &'a mut u64,
     total_plaintext_bytes: u64,
     sink: &'a dyn ManifestV2ProgressSink,
@@ -1418,8 +1422,8 @@ where
     let mut smart = progress.smart;
     let mut preference = encoding;
     let mut reuse_chosen = false;
-    // Only standalone files are reuse candidates. Directory members bind
-    // their digest in EntryComplete without a per-file round trip.
+    // Keep-both reserves the original name only when it is free. A changed
+    // root name hints at a collision, never authorizes reuse on its own.
     let final_digest = loop {
         if let Some(map) = progress.repair
             && let Some(offset) = prefix.skip_verified(map).await
@@ -1448,7 +1452,7 @@ where
             }
             if known_digest.is_none() {
                 source.verify_unchanged().await?;
-                if entry.parent_entry_id.is_none() {
+                if progress.possible_reuse {
                     reuse_chosen = send_late_digest_and_receive_status(
                         connection,
                         identity,
@@ -1876,7 +1880,7 @@ fn destination_rejection(
     }
 }
 
-fn validate_accept(
+pub(super) fn validate_accept(
     offer: &ManifestOfferV2,
     accept: &ManifestAcceptV2,
 ) -> Result<(), ManifestV2DataError> {
