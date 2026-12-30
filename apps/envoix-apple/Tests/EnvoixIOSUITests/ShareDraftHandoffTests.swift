@@ -45,6 +45,7 @@ final class ShareDraftHandoffTests: XCTestCase {
             sourceAccess: ShareDraftLease(id: first.descriptor.id, store: store)
         )
 
+        XCTAssertEqual(sender.protectedShareDraftID, first.descriptor.id)
         let deadline = Date().addingTimeInterval(10)
         while sender.isPreparingManifest, Date() < deadline {
             try await Task.sleep(nanoseconds: 20_000_000)
@@ -54,6 +55,7 @@ final class ShareDraftHandoffTests: XCTestCase {
 
         XCTAssertTrue(sender.supersedePreparedShareDraft(with: UUID(), store: store))
         XCTAssertNil(sender.preparedShareDraftID)
+        XCTAssertNil(sender.protectedShareDraftID)
         XCTAssertThrowsError(try store.load(id: first.descriptor.id)) { error in
             XCTAssertEqual(error as? ShareDraftStoreError, .draftNotFound)
         }

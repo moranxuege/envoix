@@ -409,6 +409,7 @@ final class AppModel: ObservableObject {
         }
         send.restoreActiveManifestSession(direction: .send)
         receive.restoreActiveManifestSession(direction: .receive)
+        reconcileShareDraftsAtLaunch()
     }
 
     var isActive: Bool {
@@ -583,32 +584,52 @@ final class AppModel: ObservableObject {
         performTransferCacheWork(clean: true)
     }
 
+    private func protectedArtifacts() throws -> (drafts: Set<UUID>, activities: Set<String>) {
+        let drafts = try RememberedRoomOutboxStore.shared.protectedShareDraftIDs(including: [
+            send.protectedShareDraftID,
+            (pendingSendSelection?.sourceAccess as? ShareDraftLease)?.id,
+        ])
+        let active = activities.filter { ActivityProjectionPolicy.isPending($0.state) }
+        return (drafts, Set(active.map(\.activityId)))
+    }
+
+    private func reconcileShareDraftsAtLaunch() {
+        let cutoff = Date()
+        guard let owners = try? protectedArtifacts() else { return }
+        Task.detached(priority: .utility) {
+            try? ShareDraftStore.live().reconcileCache(
+                protectingDraftIDs: owners.drafts,
+                protectingActivityIDs: owners.activities,
+                createdBefore: cutoff
+            )
+        }
+    }
+
     private func performTransferCacheWork(clean: Bool) {
         guard !isCleaningTransferCache else { return }
+        let cutoff = Date()
+        let owners: (drafts: Set<UUID>, activities: Set<String>)
+        do {
+            owners = try protectedArtifacts()
+        } catch {
+            transferCacheError = error.localizedDescription
+            return
+        }
         isCleaningTransferCache = true
         transferCacheError = nil
-        let protected = Set(activities.filter { ActivityProjectionPolicy.isPending($0.state) }.map(\.activityId))
-        var drafts = Set([send.protectedShareDraftID].compactMap { $0 })
-        drafts.formUnion([
-            (pendingSendSelection?.sourceAccess as? ShareDraftLease)?.id,
-        ].compactMap { $0 })
-        drafts.formUnion(
-            (try? RememberedRoomOutboxStore.shared.entries())?
-                .compactMap(\.shareDraftID) ?? []
-        )
         Task.detached {
             do {
                 let store = TransferCacheStore()
                 if clean {
                     try store.cleanUnprotected(
-                        protectingDraftIDs: drafts,
-                        protectingActivityIDs: protected,
-                        createdBefore: Date()
+                        protectingDraftIDs: owners.drafts,
+                        protectingActivityIDs: owners.activities,
+                        createdBefore: cutoff
                     )
                 }
                 let summary = try store.summary(
-                    protectingDraftIDs: drafts,
-                    protectingActivityIDs: protected
+                    protectingDraftIDs: owners.drafts,
+                    protectingActivityIDs: owners.activities
                 )
                 await MainActor.run {
                     self.transferCacheSummary = summary
@@ -831,6 +852,7 @@ final class TransferViewModel: ObservableObject {
 
     weak var appModel: AppModel?
     private var preparedSelection: PreparedSelection?
+    private var preparingShareDraftID: UUID?
     private var activeSend: SendOperation?
     private var activeReceive: ReceiveOperation?
     private var pendingReceive: FfiPendingManifestV2Receive?
@@ -858,7 +880,7 @@ final class TransferViewModel: ObservableObject {
     }
 
     var protectedShareDraftID: UUID? {
-        if let id = preparedShareDraftID {
+        if let id = preparingShareDraftID ?? preparedShareDraftID {
             return id
         }
         if transferActivity?.state == .delivered || transferActivity?.state == .canceled {
@@ -957,6 +979,7 @@ final class TransferViewModel: ObservableObject {
         pendingSourceSelections = []
         isManifestSelectionReady = false
         isPreparingManifest = true
+        preparingShareDraftID = (sourceAccess as? ShareDraftLease)?.id
         statusText = workflowText(.preparingSelection)
         presentationState = .preparing
         failure = nil
@@ -1001,6 +1024,7 @@ final class TransferViewModel: ObservableObject {
                 handleFailed(error.localizedDescription)
             }
             isPreparingManifest = false
+            preparingShareDraftID = nil
             preparationTask = nil
         }
     }
@@ -1157,6 +1181,7 @@ final class TransferViewModel: ObservableObject {
         operationID = UUID()
         preparationTask?.cancel()
         preparationTask = nil
+        preparingShareDraftID = nil
         if browserShareRoot == nil, let job = preparedSelection?.job {
             Task { _ = try? await job.cancelJob() }
         }

@@ -511,27 +511,18 @@ struct ShareDraftStore {
         return draft
     }
 
+    /// The extension cannot inspect the host's private queue. A claim without
+    /// an activity can still belong to a queued send, even after the draft TTL.
     func cleanupExpired() throws {
         guard fileManager.fileExists(atPath: rootDirectory.path) else { return }
         let cutoff = now().addingTimeInterval(-timeToLive)
-        let directories = try fileManager.contentsOfDirectory(
-            at: rootDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey, .creationDateKey],
-            options: [.skipsHiddenFiles]
-        )
-        for directory in directories {
-            let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .creationDateKey])
-            guard values?.isDirectory == true,
-                  UUID(uuidString: directory.lastPathComponent) != nil else { continue }
-            let descriptorCreationDate = descriptorCreationDate(in: directory)
-            let creationDate = descriptorCreationDate ?? values?.creationDate ?? .distantPast
-            let claim = claim(in: directory)
-            if claim?.activityID?.isEmpty == false {
-                continue
-            }
-            if creationDate < cutoff {
-                try? fileManager.removeItem(at: directory)
-            }
+        for directory in try draftDirectories() {
+            guard let id = UUID(uuidString: directory.lastPathComponent),
+                  !fileManager.fileExists(atPath: claimURL(for: id).path) else { continue }
+            let created = descriptorCreationDate(in: directory)
+                ?? (try? directory.resourceValues(forKeys: [.creationDateKey]).creationDate)
+            guard let created, created < cutoff else { continue }
+            try? discard(id: id)
         }
     }
 
@@ -543,49 +534,51 @@ struct ShareDraftStore {
         protectingActivityIDs: Set<String>,
         createdBefore: Date = .distantFuture
     ) throws {
-        guard fileManager.fileExists(atPath: rootDirectory.path) else { return }
-        let cutoff = now().addingTimeInterval(-timeToLive)
-        for directory in try draftDirectories() {
-            guard let id = UUID(uuidString: directory.lastPathComponent) else { continue }
-            let claim = claim(in: directory)
-            let isProtected = protectingDraftIDs.contains(id)
-                || claim?.activityID.map(protectingActivityIDs.contains) == true
-            guard !isProtected else { continue }
-            guard let descriptorDate = descriptorCreationDate(in: directory),
-                  descriptorDate <= createdBefore else { continue }
-
-            if claim?.activityID?.isEmpty == false {
-                try? fileManager.removeItem(at: directory)
-                clearPending(ifMatching: id)
-                continue
-            }
-            let values = try? directory.resourceValues(forKeys: [.creationDateKey])
-            let creationDate = values?.creationDate ?? descriptorDate
-            if creationDate < cutoff {
-                try? fileManager.removeItem(at: directory)
-                clearPending(ifMatching: id)
-            }
-        }
+        try removeUnprotected(
+            protectingDraftIDs: protectingDraftIDs,
+            protectingActivityIDs: protectingActivityIDs,
+            createdBefore: createdBefore,
+            unboundBefore: now().addingTimeInterval(-timeToLive)
+        )
     }
 
-    /// Manual cleanup removes every draft that is not required by a protected
-    /// transfer. It intentionally also clears an unclaimed pending share.
+    /// Manual cleanup may also clear an unclaimed pending share.
     func cleanUnprotected(
         protectingDraftIDs: Set<UUID>,
         protectingActivityIDs: Set<String>,
         createdBefore: Date = .distantFuture
     ) throws {
+        try removeUnprotected(
+            protectingDraftIDs: protectingDraftIDs,
+            protectingActivityIDs: protectingActivityIDs,
+            createdBefore: createdBefore,
+            unboundBefore: .distantFuture
+        )
+    }
+
+    private func removeUnprotected(
+        protectingDraftIDs: Set<UUID>,
+        protectingActivityIDs: Set<String>,
+        createdBefore: Date,
+        unboundBefore: Date
+    ) throws {
         guard fileManager.fileExists(atPath: rootDirectory.path) else { return }
         for directory in try draftDirectories() {
-            guard let id = UUID(uuidString: directory.lastPathComponent) else { continue }
+            guard let id = UUID(uuidString: directory.lastPathComponent),
+                  !protectingDraftIDs.contains(id),
+                  let created = descriptorCreationDate(in: directory),
+                  created <= createdBefore else { continue }
+
+            // A new claim can appear after the host captured its owner list.
             let claim = claim(in: directory)
-            let isProtected = protectingDraftIDs.contains(id)
-                || claim?.activityID.map(protectingActivityIDs.contains) == true
-            guard !isProtected else { continue }
-            guard let creationDate = descriptorCreationDate(in: directory),
-                  creationDate <= createdBefore else { continue }
-            try? fileManager.removeItem(at: directory)
-            clearPending(ifMatching: id)
+            if let claim {
+                let claimed = Date(timeIntervalSince1970: TimeInterval(claim.claimedAtMilliseconds) / 1_000)
+                guard claimed <= createdBefore,
+                      claim.activityID.map(protectingActivityIDs.contains) != true else { continue }
+            }
+            if claim?.activityID?.isEmpty == false || created < unboundBefore {
+                try? discard(id: id)
+            }
         }
     }
 
@@ -636,11 +629,13 @@ struct ShareDraftStore {
     private func draftDirectories() throws -> [URL] {
         try fileManager.contentsOfDirectory(
             at: rootDirectory,
-            includingPropertiesForKeys: [.isDirectoryKey],
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ).filter { directory in
-            guard UUID(uuidString: directory.lastPathComponent) != nil else { return false }
-            return (try? directory.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+            guard let id = UUID(uuidString: directory.lastPathComponent),
+                  id.uuidString == directory.lastPathComponent else { return false }
+            let values = try? directory.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+            return values?.isDirectory == true && values?.isSymbolicLink == false
         }
     }
 

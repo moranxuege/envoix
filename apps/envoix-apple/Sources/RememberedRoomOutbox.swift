@@ -105,6 +105,13 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
         }
     }
 
+    /// An unreadable ownership index must never be treated as an empty queue.
+    func protectedShareDraftIDs(including localIDs: [UUID?] = []) throws -> Set<UUID> {
+        try lock.withEnvoixLock {
+            try Set(read().compactMap(\.shareDraftID)).union(localIDs.compactMap { $0 })
+        }
+    }
+
     /// Persist removals before handing app-owned files to the cleanup path.
     /// The displayed list and the next wake-up use the very same clock sample.
     func refreshForExpiry() throws -> (
@@ -388,7 +395,6 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
 
     private func read() throws -> [RememberedRoomOutboxEntry] {
         let url = try resolvedFileURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         do {
             let envelope = try JSONDecoder().decode(
                 Envelope.self,
@@ -399,6 +405,8 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
                 throw RememberedRoomOutboxError.corruptStore
             }
             return envelope.entries
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
         } catch let error as RememberedRoomOutboxError {
             throw error
         } catch {

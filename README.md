@@ -208,6 +208,11 @@ Android reads each source through its temporary picker grant and resumes
 from the staged copy. It requests a persistent grant only for a custom
 destination folder.
 
+On Apple platforms the 24-hour draft cleanup applies to unclaimed imports.
+A queued Photos or Share extension copy stays available until its last
+transfer releases it. At launch the app reclaims abandoned claims after
+checking the queue. If the queue cannot be read, manual cache cleanup stops.
+
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the
 [upgrade notes](apps/envoix-apple/README.md#macos-application-runtime).

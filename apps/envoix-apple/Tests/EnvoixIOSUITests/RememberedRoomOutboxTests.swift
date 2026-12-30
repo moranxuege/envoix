@@ -191,6 +191,132 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertTrue(try restored.refreshForExpiry().expired.isEmpty)
     }
 
+    func testNewShareCannotExpireAQueuedPhotoBeforeTheOutboxDeadline() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let draftsURL = root.appendingPathComponent("drafts", isDirectory: true)
+        let drafts = ShareDraftStore(rootDirectory: draftsURL, now: { now })
+        let outbox = RememberedRoomOutboxStore(
+            fileURL: root.appendingPathComponent("outbox.json"),
+            clockEpochMilliseconds: { Int64(now.timeIntervalSince1970 * 1_000) }
+        )
+        let bytes = Data("photo".utf8)
+        let photo = try drafts.stage(
+            data: bytes, contentTypeIdentifier: "public.jpeg", mediaKind: .image,
+            preferredFileName: "photo.jpg"
+        )
+        let id = photo.descriptor.id
+        XCTAssertEqual(try drafts.claimPending()?.descriptor.id, id)
+        let entry = try outbox.enqueue(
+            relationshipID: "room",
+            jobID: String(repeating: "a", count: 32),
+            sourcePaths: photo.fileURLs.map(\.path),
+            shareDraftID: id,
+            rootNames: ["photo.jpg"],
+            itemCount: 1,
+            directoryCount: 0,
+            totalBytes: UInt64(bytes.count)
+        )
+
+        // The Share extension can see the claim, but not the app's outbox.
+        now.addTimeInterval(2 * ShareDraftStore.defaultTimeToLive)
+        let shareExtension = ShareDraftStore(rootDirectory: draftsURL, now: { now })
+        let next = try shareExtension.stage(
+            data: Data([1]), contentTypeIdentifier: "public.jpeg", mediaKind: .image,
+            preferredFileName: "another.jpg"
+        )
+        XCTAssertEqual(try drafts.pending()?.descriptor.id, next.descriptor.id)
+        XCTAssertEqual(try outbox.entries().map(\.id), [entry.id])
+        let local = UUID()
+        let protected = try outbox.protectedShareDraftIDs(including: [local, nil])
+        XCTAssertEqual(protected, [id, local])
+        try drafts.reconcileCache(protectingDraftIDs: protected, protectingActivityIDs: [])
+        let payload = try XCTUnwrap(drafts.load(id: id).fileURLs.first)
+        XCTAssertEqual(try Data(contentsOf: payload), bytes)
+        try drafts.cleanUnprotected(protectingDraftIDs: protected, protectingActivityIDs: [])
+        XCTAssertEqual(try Data(contentsOf: payload), bytes)
+        XCTAssertNil(try drafts.pending())
+
+        // Simulate termination after pruning the index but before releasing files.
+        let expiry = try XCTUnwrap(entry.expiryEpochMilliseconds)
+        now = Date(timeIntervalSince1970: TimeInterval(expiry) / 1_000)
+        XCTAssertEqual(try outbox.refreshForExpiry().expired.map(\.id), [entry.id])
+        try drafts.reconcileCache(
+            protectingDraftIDs: outbox.protectedShareDraftIDs(),
+            protectingActivityIDs: []
+        )
+        XCTAssertFalse(FileManager.default.fileExists(atPath: payload.path))
+    }
+
+    func testCorruptOutboxStopsCleanupBeforeItCanReleaseAnyDrafts() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let index = root.appendingPathComponent("outbox.json")
+        let outbox = RememberedRoomOutboxStore(fileURL: index)
+        XCTAssertTrue(try outbox.protectedShareDraftIDs().isEmpty)
+        let drafts = ShareDraftStore(rootDirectory: root.appendingPathComponent("drafts"))
+        let photo = try drafts.stage(
+            data: Data([1]), contentTypeIdentifier: "public.jpeg", mediaKind: .image,
+            preferredFileName: "photo.jpg"
+        )
+        try drafts.claim(id: photo.descriptor.id)
+        try Data("truncated".utf8).write(to: index)
+        XCTAssertThrowsError(try drafts.cleanUnprotected(
+            protectingDraftIDs: outbox.protectedShareDraftIDs(),
+            protectingActivityIDs: []
+        )) { error in
+            guard case RememberedRoomOutboxError.corruptStore = error else {
+                return XCTFail("Unexpected cleanup error \(error)")
+            }
+        }
+        XCTAssertEqual(try drafts.load(id: photo.descriptor.id).descriptor.id, photo.descriptor.id)
+    }
+
+    func testReconciliationPreservesClaimsMadeAfterItsSnapshot() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var now = Date()
+        let drafts = ShareDraftStore(rootDirectory: root, now: { now })
+        let draft = try drafts.stage(
+            data: Data([1]), contentTypeIdentifier: "public.jpeg", mediaKind: .image,
+            preferredFileName: "photo.jpg"
+        )
+        let cutoff = now
+        now.addTimeInterval(1)
+        try drafts.claim(id: draft.descriptor.id, activityID: "new-send")
+        try drafts.reconcileCache(
+            protectingDraftIDs: [],
+            protectingActivityIDs: [],
+            createdBefore: cutoff
+        )
+        try drafts.cleanUnprotected(
+            protectingDraftIDs: [],
+            protectingActivityIDs: [],
+            createdBefore: cutoff
+        )
+        XCTAssertNoThrow(try drafts.load(id: draft.descriptor.id))
+        try drafts.reconcileCache(protectingDraftIDs: [], protectingActivityIDs: ["new-send"])
+        XCTAssertNoThrow(try drafts.load(id: draft.descriptor.id))
+        try drafts.reconcileCache(protectingDraftIDs: [], protectingActivityIDs: [])
+        XCTAssertThrowsError(try drafts.load(id: draft.descriptor.id))
+    }
+
+    func testExpiredUnclaimedDraftDoesNotLeaveABrokenPendingMarker() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var now = Date()
+        let drafts = ShareDraftStore(rootDirectory: root, now: { now })
+        let old = try drafts.stage(
+            data: Data([1]), contentTypeIdentifier: "public.jpeg", mediaKind: .image,
+            preferredFileName: "expired.jpg"
+        )
+        now.addTimeInterval(ShareDraftStore.defaultTimeToLive + 1)
+        try drafts.cleanupExpired()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: old.fileURLs[0].path))
+        XCTAssertNil(try drafts.pending())
+    }
+
     func testActiveOffersAndTransfersFinishBeforeExpiryCleanup() throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
