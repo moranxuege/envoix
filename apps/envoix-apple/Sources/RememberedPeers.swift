@@ -74,7 +74,7 @@ enum RememberedPeerStoreError: LocalizedError, Equatable {
         case .credentialStorageUnavailable:
             return "Local credential storage is unavailable."
         case .credentialInteractionRequired:
-            return "This remembered device must be paired again before Envoix can use it."
+            return "Protected credentials are unavailable. Unlock this device and try again."
         case .keychain:
             return "Protected credential storage is unavailable."
         case .corruptMetadata:
@@ -189,9 +189,9 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
             guard activeRelationships.contains(pending.relationshipID) else {
                 throw RememberedPeerStoreError.inactiveSession
             }
+            var peers = try readMetadata()
             try credentialStore.put(pending.credentialReference, opaqueCredential)
             do {
-                var peers = try readMetadata()
                 peers.removeAll { $0.relationshipID == pending.relationshipID }
                 peers.append(RememberedPeerRecord(
                     relationshipID: pending.relationshipID,
@@ -263,14 +263,17 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
 
     private func readMetadata() throws -> [RememberedPeerRecord] {
         let url = try metadataURL()
-        guard FileManager.default.fileExists(atPath: url.path) else { return [] }
         do {
             return try JSONDecoder().decode(
                 [RememberedPeerRecord].self,
                 from: Data(contentsOf: url)
             )
-        } catch {
+        } catch CocoaError.fileReadNoSuchFile {
+            return []
+        } catch is DecodingError {
             throw RememberedPeerStoreError.corruptMetadata
+        } catch {
+            throw RememberedPeerStoreError.credentialStorageUnavailable
         }
     }
 

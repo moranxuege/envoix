@@ -211,6 +211,7 @@ enum ShareDraftStoreError: LocalizedError, Equatable {
     case insufficientStorage(requiredBytes: UInt64, availableBytes: UInt64?)
     case invalidDraft
     case draftNotFound
+    case draftUnavailable
 
     var errorDescription: String? {
         switch self {
@@ -239,6 +240,8 @@ enum ShareDraftStoreError: LocalizedError, Equatable {
             return "Envoix needs \(required) of temporary space, but the device does not have enough free storage."
         case .invalidDraft:
             return "The shared item is incomplete or invalid. Share it again."
+        case .draftUnavailable:
+            return "This share is temporarily unavailable. Try again when the device is unlocked."
         case .draftNotFound:
             return "The shared item is no longer available. Share it again."
         }
@@ -392,18 +395,22 @@ struct ShareDraftStore {
         )
     }
 
-    func load(id: UUID) throws -> ShareDraft {
-        let descriptorURL = descriptorURL(for: id)
-        guard fileManager.fileExists(atPath: descriptorURL.path) else {
+    private func recordData(at url: URL) throws -> Data {
+        do {
+            return try Data(contentsOf: url)
+        } catch CocoaError.fileReadNoSuchFile {
             throw ShareDraftStoreError.draftNotFound
+        } catch {
+            // Protected data may be temporarily unreadable while locked.
+            throw ShareDraftStoreError.draftUnavailable
         }
+    }
 
+    func load(id: UUID) throws -> ShareDraft {
+        let data = try recordData(at: descriptorURL(for: id))
         let descriptor: ShareDraftDescriptor
         do {
-            descriptor = try JSONDecoder().decode(
-                ShareDraftDescriptor.self,
-                from: Data(contentsOf: descriptorURL)
-            )
+            descriptor = try JSONDecoder().decode(ShareDraftDescriptor.self, from: data)
         } catch {
             throw ShareDraftStoreError.invalidDraft
         }
@@ -435,8 +442,10 @@ struct ShareDraftStore {
                     .isSymbolicLinkKey,
                     .fileSizeKey,
                 ])
-            } catch {
+            } catch CocoaError.fileReadNoSuchFile {
                 throw ShareDraftStoreError.invalidDraft
+            } catch {
+                throw ShareDraftStoreError.draftUnavailable
             }
             guard values.isRegularFile == true,
                   values.isSymbolicLink != true,
@@ -460,22 +469,22 @@ struct ShareDraftStore {
         if let preferredID {
             return try load(id: preferredID)
         }
-        guard fileManager.fileExists(atPath: pendingURL.path) else { return nil }
-
-        let pending: PendingDraft
+        let data: Data
         do {
-            pending = try JSONDecoder().decode(
-                PendingDraft.self,
-                from: Data(contentsOf: pendingURL)
-            )
-        } catch {
-            try? fileManager.removeItem(at: pendingURL)
+            data = try recordData(at: pendingURL)
+        } catch ShareDraftStoreError.draftNotFound {
+            return nil
+        }
+        guard let pending = try? JSONDecoder().decode(PendingDraft.self, from: data) else {
+            if (try? Data(contentsOf: pendingURL)) == data {
+                try? fileManager.removeItem(at: pendingURL)
+            }
             throw ShareDraftStoreError.invalidDraft
         }
         do {
             return try load(id: pending.id)
-        } catch {
-            try? fileManager.removeItem(at: pendingURL)
+        } catch let error as ShareDraftStoreError where error == .draftNotFound || error == .invalidDraft {
+            clearPending(ifMatching: pending.id)
             throw error
         }
     }

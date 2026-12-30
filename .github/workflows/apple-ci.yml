@@ -1,6 +1,6 @@
 name: apple-ci
 
-# Routine Apple gate: compile macOS and run the hosted iOS contract tests once.
+# Build macOS and run its unhosted storage tests plus the hosted iOS tests.
 # UI, physical-device, and cross-device suites remain milestone/manual evidence.
 on:
   push:
@@ -76,6 +76,10 @@ jobs:
         run: |
           scripts/apple-dev.sh macos-build
           test -x "$ENVOIX_APPLE_CACHE_ROOT/macos-debug/Build/Products/Debug/Envoix.app/Contents/MacOS/Envoix"
+      - name: Test macOS clipboard, draft handoff and credential storage without launching the app
+        env:
+          ENVOIX_APPLE_CORE_TARGET: aarch64-apple-darwin
+        run: scripts/apple-dev.sh macos-clipboard-test
       - name: Run iOS hosted tests
         env:
           ENVOIX_APPLE_CORE_TARGET: aarch64-apple-ios-sim

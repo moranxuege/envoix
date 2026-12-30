@@ -30,6 +30,31 @@ final class RememberedPeerStoreTests: XCTestCase {
         XCTAssertEqual(credentials.getCallCount, 0)
     }
 
+    func testUnavailablePeerIndexDoesNotTouchCredentials() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let index = root.appendingPathComponent("remembered.json")
+        try files.createDirectory(at: index, withIntermediateDirectories: true)
+        let credentials = RecordingCredentialStore()
+        let store = RememberedPeerStore(credentialStore: credentials, metadataFileURL: index)
+        let pending = try store.prepare(label: "Test", broker: "", relay: "")
+        try store.acquireSession(pending.relationshipID)
+        defer { store.releaseSession(pending.relationshipID) }
+        XCTAssertThrowsError(try store.create(pending, opaqueCredential: Data([1]), generation: 0)) { error in
+            XCTAssertEqual(error as? RememberedPeerStoreError, .credentialStorageUnavailable)
+        }
+        XCTAssertEqual(credentials.putCallCount, 0)
+        XCTAssertEqual(credentials.getCallCount, 0)
+        XCTAssertEqual(credentials.deleteCallCount, 0)
+
+        try files.removeItem(at: index)
+        try Data("corrupt".utf8).write(to: index)
+        XCTAssertThrowsError(try store.peers()) { error in
+            XCTAssertEqual(error as? RememberedPeerStoreError, .corruptMetadata)
+        }
+    }
+
     func testMacOSUsesKeychainCredentialStoreByDefault() {
         XCTAssertTrue(
             RememberedPeerStore.makeDefaultCredentialStore() is AppleCredentialStore
@@ -166,8 +191,11 @@ final class RememberedPeerStoreTests: XCTestCase {
 private final class RecordingCredentialStore: RememberedCredentialStoring {
     private var values: [String: Data] = [:]
     private(set) var getCallCount = 0
+    private(set) var putCallCount = 0
+    private(set) var deleteCallCount = 0
 
     func put(_ reference: String, _ credential: Data) throws {
+        putCallCount += 1
         values[reference] = credential
     }
 
@@ -180,6 +208,7 @@ private final class RecordingCredentialStore: RememberedCredentialStoring {
     }
 
     func delete(_ reference: String) throws {
+        deleteCallCount += 1
         values.removeValue(forKey: reference)
     }
 }

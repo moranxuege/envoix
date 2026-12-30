@@ -102,6 +102,73 @@ final class ClipboardIntakeTests: XCTestCase {
         XCTAssertEqual(try store.load(id: draft.descriptor.id), draft)
     }
 
+    func testPendingDraftRemainsAvailableAcrossProtectedFileReadFailures() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let store = ShareDraftStore(rootDirectory: root, availableCapacity: { _ in Int64.max })
+        let draft = try store.stage(
+            data: makePNG(),
+            contentTypeIdentifier: UTType.png.identifier,
+            mediaKind: .image,
+            preferredFileName: "pending.png"
+        )
+        let marker = root.appendingPathComponent("pending.json")
+        // Use an independent protected file to distinguish a locked test
+        // machine from a broken draft. Neither state consumes the marker.
+        let probe = root.appendingPathComponent("control")
+        try Data([1]).write(to: probe, options: [.atomic, .completeFileProtectionUnlessOpen])
+        do {
+            _ = try Data(contentsOf: probe)
+            XCTAssertEqual(try store.pending(), draft)
+        } catch CocoaError.fileReadNoPermission {
+            XCTAssertThrowsError(try store.pending()) { error in
+                XCTAssertEqual(error as? ShareDraftStoreError, .draftUnavailable)
+            }
+        }
+        XCTAssertTrue(files.fileExists(atPath: marker.path))
+        XCTAssertTrue(files.fileExists(atPath: draft.fileURLs[0].path))
+    }
+
+    func testUnavailablePendingMarkerIsRetainedForRetry() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        // A directory at the record path fails during I/O, before decoding.
+        // This also exercises the failure path on an unlocked test machine.
+        let marker = root.appendingPathComponent("pending.json")
+        try files.createDirectory(at: marker, withIntermediateDirectories: true)
+        let store = ShareDraftStore(rootDirectory: root)
+        XCTAssertThrowsError(try store.pending()) { error in
+            XCTAssertEqual(error as? ShareDraftStoreError, .draftUnavailable)
+        }
+        XCTAssertTrue(files.fileExists(atPath: marker.path))
+    }
+
+    func testUnreadableDescriptorDoesNotAcknowledgePendingShare() throws {
+        let files = FileManager.default
+        let root = files.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? files.removeItem(at: root) }
+        let id = UUID()
+        let descriptor = root.appendingPathComponent(id.uuidString).appendingPathComponent("draft.json")
+        try files.createDirectory(at: descriptor, withIntermediateDirectories: true)
+        let marker = root.appendingPathComponent("pending.json")
+        let pending = try JSONEncoder().encode(["id": id])
+        try pending.write(to: marker)
+        let store = ShareDraftStore(rootDirectory: root)
+        XCTAssertThrowsError(try store.pending()) { error in
+            XCTAssertEqual(error as? ShareDraftStoreError, .draftUnavailable)
+        }
+        XCTAssertEqual(try Data(contentsOf: marker), pending)
+
+        try files.removeItem(at: descriptor)
+        try Data("corrupt".utf8).write(to: descriptor)
+        XCTAssertThrowsError(try store.pending()) { error in
+            XCTAssertEqual(error as? ShareDraftStoreError, .invalidDraft)
+        }
+        XCTAssertNil(try store.pending())
+    }
+
     func testRejectsEmptyClipboardImageData() {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

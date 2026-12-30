@@ -407,6 +407,11 @@ final class ShareViewController: UIViewController {
                 return ImportError.itemCountExceeded.localizedDescription
             case .sourceIsNotRegularFile:
                 return ImportError.folderUnsupported.localizedDescription
+            case .draftUnavailable:
+                return localized(
+                    "This share is temporarily unavailable. Try again when the device is unlocked.",
+                    "暂时无法读取此分享，请解锁设备后重试。"
+                )
             case .sourceIsUnreadable:
                 return localized(
                     "Wait for this item to finish downloading, then share it again.",
