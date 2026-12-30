@@ -129,6 +129,12 @@ impl EngineSnapshot {
         }
     }
 
+    pub(crate) fn retire_revoked_retries(&mut self) {
+        for transfer in self.transfers.values_mut() {
+            reducers::transfer::retire_revoked_retry(&self.relationships, transfer);
+        }
+    }
+
     pub fn validate_contract(&self) -> Result<(), ApplyError> {
         validate_contract_version(self.contract_version)
     }
@@ -209,6 +215,7 @@ impl EngineSnapshot {
                     &relationship_id,
                 )?;
                 self.relationships.insert(relationship_id, relationship);
+                self.retire_revoked_retries();
             }
             EngineEvent::RoomOpened {
                 room_id,
@@ -387,6 +394,7 @@ impl EngineSnapshot {
                 failure,
             } => {
                 let transfer = reducers::transfer::fail(
+                    &self.relationships,
                     self.transfers.get(&transfer_id),
                     &transfer_id,
                     failure,

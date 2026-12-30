@@ -181,6 +181,9 @@ shown above apply on Windows.
 
 `devices forget <ID-or-label> --yes` revokes that remembered credential and
 stops future reconnects without deleting completed Inbox files or history.
+On desktop, failed sends to that device keep their error history and lose the
+retry action. Envoix releases their private copies and resume data. Other
+devices keep their own queued copies and retry options.
 `transfers create` seals the selected roots into durable content and queues one
 Transfer. The desktop runtime resolves a device name before scanning files.
 Renaming the device keeps the original recipient. Revoking trust during

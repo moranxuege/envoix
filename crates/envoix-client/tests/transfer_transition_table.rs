@@ -196,6 +196,37 @@ fn transfer_action_policy_is_exhaustive_for_every_state() {
 }
 
 #[test]
+fn revoked_send_cannot_regain_a_retry_from_a_late_failure() {
+    let ids = fixture_ids();
+    let mut snapshot = trusted_snapshot(&ids);
+    snapshot.transfers.insert(
+        ids.transfer.clone(),
+        transfer(&ids, TransferState::Transferring, None),
+    );
+    apply_next(
+        &mut snapshot,
+        EngineEvent::RelationshipRevoked {
+            relationship_id: ids.relationship,
+        },
+    );
+    apply_next(
+        &mut snapshot,
+        EngineEvent::TransferFailed {
+            transfer_id: ids.transfer.clone(),
+            failure: TransferFailure {
+                code: FailureCode::NetworkLost,
+                phase: FailurePhase::Transferring,
+                retryable: true,
+                recovery_action: RecoveryAction::Resume,
+            },
+        },
+    );
+    let failure = snapshot.transfers[&ids.transfer].failure.as_ref().unwrap();
+    assert_eq!(failure.code, FailureCode::NetworkLost);
+    assert!(!failure.is_recoverable());
+}
+
+#[test]
 fn revocation_blocks_new_attempts_but_allows_safe_settlement() {
     let ids = fixture_ids();
     let recoverable = TransferFailure {

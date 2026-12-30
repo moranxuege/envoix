@@ -1,8 +1,9 @@
 use std::collections::BTreeMap;
 
 use crate::model::{
-    EntityKind, Relationship, RelationshipId, RelationshipState, Room, RoomId, RoomState, Transfer,
-    TransferDirection, TransferFailure, TransferId, TransferRejection, TransferState,
+    EntityKind, RecoveryAction, Relationship, RelationshipId, RelationshipState, Room, RoomId,
+    RoomState, Transfer, TransferDirection, TransferFailure, TransferId, TransferRejection,
+    TransferState,
 };
 use crate::snapshot::ApplyError;
 
@@ -268,7 +269,24 @@ pub(crate) fn prove_delivery(
     Ok(transfer)
 }
 
+pub(crate) fn retire_revoked_retry(
+    relationships: &BTreeMap<RelationshipId, Relationship>,
+    transfer: &mut Transfer,
+) {
+    if transfer.direction == TransferDirection::Send
+        && let Some(failure) = &mut transfer.failure
+        && failure.is_recoverable()
+        && relationships
+            .get(&transfer.relationship_id)
+            .is_some_and(|relationship| relationship.state == RelationshipState::Revoked)
+    {
+        failure.retryable = false;
+        failure.recovery_action = RecoveryAction::None;
+    }
+}
+
 pub(crate) fn fail(
+    relationships: &BTreeMap<RelationshipId, Relationship>,
     existing: Option<&Transfer>,
     transfer_id: &TransferId,
     failure: TransferFailure,
@@ -284,6 +302,7 @@ pub(crate) fn fail(
     }
     transfer.state = TransferState::Failed;
     transfer.failure = Some(failure);
+    retire_revoked_retry(relationships, &mut transfer);
     Ok(transfer)
 }
 

@@ -456,7 +456,7 @@ impl EngineStore {
         let previous_path = directory.join(PREVIOUS_ENGINE_STATE_FILE);
 
         let loaded_current = load_state(&current_path);
-        let (state, origin, has_current_snapshot) = match loaded_current {
+        let (mut state, origin, has_current_snapshot) = match loaded_current {
             Ok(Some(state)) => (state, EngineStoreOrigin::Current, true),
             Ok(None) => match load_state(&previous_path)? {
                 Some(state) => (state, EngineStoreOrigin::RecoveredPrevious, false),
@@ -472,6 +472,9 @@ impl EngineStore {
         if origin == EngineStoreOrigin::Empty {
             reject_legacy_state(&directory)?;
         }
+        // Older snapshots may still retain a retry for a revoked device. Project
+        // the same result as a live revocation before the outbox sweeps its files.
+        state.snapshot.retire_revoked_retries();
 
         Ok(Self {
             directory,
@@ -823,6 +826,46 @@ mod tests {
             },
         );
         state
+    }
+
+    #[test]
+    fn revoked_send_loses_stale_retry_on_load_without_rewriting_history() {
+        use crate::model::{FailureCode, FailurePhase, RecoveryAction, TransferFailure};
+
+        let directory = tempfile::tempdir().unwrap();
+        let mut state = durable_state(42);
+        let transfer = state.snapshot.transfers.values_mut().next().unwrap();
+        transfer.state = TransferState::Failed;
+        transfer.failure = Some(TransferFailure {
+            code: FailureCode::NetworkLost,
+            phase: FailurePhase::Transferring,
+            retryable: true,
+            recovery_action: RecoveryAction::Resume,
+        });
+        state
+            .snapshot
+            .relationships
+            .values_mut()
+            .next()
+            .unwrap()
+            .state = RelationshipState::Revoked;
+        state
+            .durable_relationships
+            .values_mut()
+            .next()
+            .unwrap()
+            .vault_reference = None;
+        let file = directory.path().join(ENGINE_STATE_FILE);
+        let bytes = encode_state(&state).unwrap();
+        fs::write(&file, &bytes).unwrap();
+        let store = EngineStore::open(directory.path()).unwrap();
+        let transfer = store.state().snapshot.transfers.values().next().unwrap();
+        assert_eq!(transfer.transferred_bytes, 42);
+        let failure = transfer.failure.as_ref().unwrap();
+        assert_eq!(failure.code, FailureCode::NetworkLost);
+        assert!(!failure.retryable);
+        assert_eq!(failure.recovery_action, RecoveryAction::None);
+        assert_eq!(fs::read(&file).unwrap(), bytes);
     }
 
     #[test]

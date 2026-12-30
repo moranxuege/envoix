@@ -5720,6 +5720,89 @@ mod tests {
         ));
     }
 
+    // Install a room control without opening a network connection.
+    fn pair_for_queue(runtime: &EnvoixRuntime, label: &str) -> String {
+        let id = {
+            let mut store = lock(&runtime.inner.store).unwrap();
+            let device = store
+                .prepare_device(label, DEFAULT_RENDEZVOUS_BROKER, None)
+                .unwrap();
+            let id = device.id().to_owned();
+            store
+                .commit_device(device, &opaque_credential(), 0)
+                .unwrap();
+            id
+        };
+        lock(&runtime.inner.active_rooms)
+            .unwrap()
+            .insert(id.clone(), Arc::new(ActiveRoomControl::new()));
+        id
+    }
+
+    async fn enqueue_for_test(runtime: &EnvoixRuntime, device: &str, path: &Path) -> Transfer {
+        let response = runtime
+            .call(AgentRequest::CreateTransfer {
+                device: device.to_string(),
+                paths: vec![path.to_path_buf()],
+            })
+            .await;
+        let AgentResponse::TransferCreated { transfer } = response else {
+            panic!("unexpected response: {response:?}");
+        };
+        transfer
+    }
+
+    #[tokio::test]
+    async fn revoked_send_keeps_its_failure_but_releases_private_bytes_and_retry() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let runtime = EnvoixRuntime::open_desktop(&state, &state.join("settings"), "test").unwrap();
+        let source = directory.path().join("original.txt");
+        fs::write(&source, b"original").unwrap();
+        let original = pair_for_queue(&runtime, "Tablet");
+        let other = pair_for_queue(&runtime, "Phone");
+        let transfer = enqueue_for_test(&runtime, &original, &source).await;
+        let retained = enqueue_for_test(&runtime, &other, &source).await;
+        let jobs = api::TransferJobStore::new(state.join("outbox/jobs"));
+        let job = jobs.job_path(agent_job_id(&transfer.content_id).unwrap());
+        let keep = jobs.job_path(agent_job_id(&retained.content_id).unwrap());
+        for send in [&transfer, &retained] {
+            lock(&runtime.inner.store)
+                .unwrap()
+                .fail_outgoing_transfer(
+                    &send.id,
+                    TransferFailure {
+                        code: FailureCode::NetworkLost,
+                        phase: FailurePhase::Setup,
+                        retryable: true,
+                        recovery_action: RecoveryAction::Retry,
+                    },
+                )
+                .unwrap();
+        }
+        assert!(job.is_file() && job.with_extension("cache").is_dir());
+        assert!(matches!(
+            runtime
+                .call(AgentRequest::RevokeDevice { device: original })
+                .await,
+            AgentResponse::DeviceRevoked { .. }
+        ));
+        assert!(!job.exists() && !job.with_extension("cache").exists());
+        assert!(keep.is_file() && keep.with_extension("cache").is_dir());
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+        runtime.shutdown().await;
+        let store = ProductStore::open(&state).unwrap();
+        let failed = store.transfer(transfer.id.as_str()).unwrap().unwrap();
+        assert_eq!(failed.state, TransferState::Failed);
+        let failure = failed.failure.unwrap();
+        assert_eq!(failure.code, FailureCode::NetworkLost);
+        assert_eq!(failure.phase, FailurePhase::Setup);
+        assert!(!failure.retryable);
+        assert_eq!(failure.recovery_action, RecoveryAction::None);
+        let other = store.transfer(retained.id.as_str()).unwrap().unwrap();
+        assert!(other.failure.unwrap().is_recoverable());
+    }
+
     #[test]
     fn queued_send_keeps_its_recipient_after_rename_during_preparation() {
         check_recipient_during_preparation(false);
@@ -5743,21 +5826,7 @@ mod tests {
                 EnvoixRuntime::open_desktop(&state, &state.join("settings"), "test").unwrap();
             let source = directory.path().join("private.txt");
             fs::write(&source, b"for the original recipient").unwrap();
-            let pair = || {
-                let mut store = lock(&runtime.inner.store).unwrap();
-                let device = store
-                    .prepare_device("Tablet", DEFAULT_RENDEZVOUS_BROKER, None)
-                    .unwrap();
-                let id = device.id().to_owned();
-                store
-                    .commit_device(device, &opaque_credential(), 0)
-                    .unwrap();
-                lock(&runtime.inner.active_rooms)
-                    .unwrap()
-                    .insert(id.clone(), Arc::new(ActiveRoomControl::new()));
-                id
-            };
-            let original = pair();
+            let original = pair_for_queue(&runtime, "Tablet");
             // Resolve the selector, then hold the first filesystem operation without timing sleeps.
             let (release, hold) = oneshot::channel();
             let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
@@ -5779,7 +5848,7 @@ mod tests {
                     store.rename_device(&original, "Original").unwrap();
                 }
             }
-            let replacement = pair();
+            let replacement = pair_for_queue(&runtime, "Tablet");
             release.send(()).unwrap();
             blocker.await.unwrap().unwrap();
             let response = send.await;
