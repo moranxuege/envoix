@@ -17,6 +17,8 @@ import dev.envoix.app.ui.BrowserSharePhase
 import dev.envoix.app.ui.BrowserShareSession
 import dev.envoix.app.ui.QR_QUIET_ZONE_MODULES
 import dev.envoix.app.ui.TransferDraftPreparationState
+import dev.envoix.app.ui.TransferSourcePreparationCoordinator
+import dev.envoix.app.ui.TransferSourcePreparationMessages
 import dev.envoix.app.ui.encodeQrMatrix
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
@@ -66,6 +68,25 @@ class TypedApplicationBindingInstrumentedTest {
                 assertFalse(session.ready)
                 draft.preparedSources += ManifestV2SourceStager.preparedSource(source, staged.root, snapshot.selections.single())
                 assertTrue(session.ready)
+
+                // Add two full picker batches and a tail to an existing selection.
+                val extra = List(65) { index -> File(root, "item-$index").apply { writeText("payload-$index") } }
+                val files = listOf(file) + extra
+                val uris = files.map { Uri.fromFile(it) }
+                withTimeout(15_000) {
+                    TransferSourcePreparationCoordinator(context, this).intents.addSources(
+                        draft,
+                        uris,
+                        false,
+                        "never",
+                        TransferSourcePreparationMessages("prepare", "remove", "changed", "authorize"),
+                    )
+                }
+                assertTrue(draft.error.value, draft.error.value == null)
+                val updated = checkNotNull(draft.summary.value)
+                assertEquals(files.size, updated.inventory.fileCount)
+                assertEquals(uris, draft.preparedSources.map { it.source.uri })
+                assertTrue(session.ready)
                 val local = "127.0.0.1"
                 session.start(local)
                 session.stop()
@@ -86,15 +107,17 @@ class TypedApplicationBindingInstrumentedTest {
                 }
                 assertTrue(Decoder().decode(modules).text == link)
                 val uri = Uri.parse(link)
-                val response =
-                    Socket(local, uri.port).use { socket ->
-                        socket.soTimeout = 5_000
-                        val request = "GET ${uri.path}/d/0 HTTP/1.1\r\nHost: ${uri.authority}\r\nConnection: close\r\n\r\n"
-                        socket.getOutputStream().write(request.toByteArray())
-                        socket.getInputStream().bufferedReader().readText()
-                    }
-                assertTrue(response.startsWith("HTTP/1.1 200 "))
-                assertTrue(response.endsWith(file.readText()))
+                files.forEachIndexed { id, expected ->
+                    val response =
+                        Socket(local, uri.port).use { socket ->
+                            socket.soTimeout = 5_000
+                            val request = "GET ${uri.path}/d/$id HTTP/1.1\r\nHost: ${uri.authority}\r\nConnection: close\r\n\r\n"
+                            socket.getOutputStream().write(request.toByteArray())
+                            socket.getInputStream().bufferedReader().readText()
+                        }
+                    assertTrue(response.startsWith("HTTP/1.1 200 "))
+                    assertEquals(expected.readText(), response.substringAfter("\r\n\r\n"))
+                }
                 session.stop()
                 withTimeout(3_000) {
                     while (runCatching { Socket(local, uri.port).close() }.isSuccess) delay(20)

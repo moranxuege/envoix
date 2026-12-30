@@ -276,9 +276,10 @@ impl FfiTransferJobV2 {
             }
             let mut job = self.job.lock().await;
             let mut draft = job.clone();
+            let mut batch = draft.provider_batch();
             for root in roots {
-                draft
-                    .add_provider_path(
+                batch
+                    .add(
                         PathBuf::from(root.path),
                         root.requested_name,
                         core_source_origin(root.origin),

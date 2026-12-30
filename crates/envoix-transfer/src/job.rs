@@ -463,6 +463,58 @@ impl fmt::Debug for CanonicalTransferJob {
     }
 }
 
+/// Reuse the inventory ID index for one picker batch. The exclusive job
+/// borrow prevents edits outside the batch from invalidating that index.
+pub struct ProviderBatch<'a> {
+    job: &'a mut CanonicalTransferJob,
+    occupied_ids: HashSet<SourceItemId>,
+}
+
+impl ProviderBatch<'_> {
+    pub async fn add(
+        &mut self,
+        path: PathBuf,
+        requested_name: String,
+        origin: LocalSourceOrigin,
+        provider_issues: Vec<ProviderSourceIssue>,
+    ) -> Result<AddSourceResult, TransferJobError> {
+        if origin == LocalSourceOrigin::Filesystem {
+            return Err(TransferJobError::InvalidRecord(
+                "provider source must retain its platform origin".into(),
+            ));
+        }
+        let requested_name = canonical_component(&requested_name);
+        let provider_issues = canonical_provider_issues(provider_issues)?;
+        validate_component(&requested_name)?;
+        self.job.validate_provider_issues(&provider_issues)?;
+        let added = self
+            .job
+            .add_local_source(path, requested_name, origin, false)
+            .await?;
+        if added.folded_into_existing_selection {
+            return Ok(added);
+        }
+        let index = self.job.selections.len() - 1;
+        let selection = &mut self.job.selections[index];
+        debug_assert_eq!(selection.root_item_id, added.root_item_id);
+        if selection.state == SourceSelectionState::NeedsDecision {
+            return Err(TransferJobError::UnresolvedSourceDecision);
+        }
+        selection.state = SourceSelectionState::Enumerating;
+        if added.removed_covered_roots.is_empty() {
+            self.occupied_ids.insert(added.root_item_id);
+        } else {
+            self.occupied_ids = self.job.occupied_item_ids();
+        }
+        self.job
+            .enumerate_indices(&[index], &mut self.occupied_ids)
+            .await?;
+        self.job
+            .attach_provider_issues(added.root_item_id, provider_issues)?;
+        Ok(added)
+    }
+}
+
 impl CanonicalTransferJob {
     pub fn new(compression_policy: CompressionPolicyV2) -> Result<Self, TransferJobError> {
         let mut job_id = [0_u8; 16];
@@ -593,24 +645,16 @@ impl CanonicalTransferJob {
         origin: LocalSourceOrigin,
         provider_issues: Vec<ProviderSourceIssue>,
     ) -> Result<AddSourceResult, TransferJobError> {
-        if origin == LocalSourceOrigin::Filesystem {
-            return Err(TransferJobError::InvalidRecord(
-                "provider source must retain its platform origin".into(),
-            ));
+        self.provider_batch()
+            .add(path, requested_name, origin, provider_issues)
+            .await
+    }
+
+    pub fn provider_batch(&mut self) -> ProviderBatch<'_> {
+        ProviderBatch {
+            occupied_ids: self.occupied_item_ids(),
+            job: self,
         }
-        let requested_name = canonical_component(&requested_name);
-        let provider_issues = canonical_provider_issues(provider_issues)?;
-        validate_component(&requested_name)?;
-        self.validate_provider_issues(&provider_issues)?;
-        let added = self
-            .add_local_source(path, requested_name, origin, false)
-            .await?;
-        if added.folded_into_existing_selection {
-            return Ok(added);
-        }
-        self.prepare_selection(added.root_item_id).await?;
-        self.attach_provider_issues(added.root_item_id, provider_issues)?;
-        Ok(added)
     }
 
     /// Replaces one opaque provider root after the user grants access again.
@@ -708,9 +752,7 @@ impl CanonicalTransferJob {
 
         let root_item_id = self.allocate_source_item_id()?;
         let mut removed_covered_roots = Vec::new();
-        if is_directory_hint == Some(true)
-            && let Some(canonical_path) = canonical_path.as_ref()
-        {
+        if covers_existing_root && let Some(canonical_path) = canonical_path.as_ref() {
             self.selections.retain(|selection| {
                 let covered = selection
                     .canonical_path
@@ -809,8 +851,12 @@ impl CanonicalTransferJob {
         self.inventory
             .retain(|entry| !replacing.contains(&entry.root_item_id));
         self.retain_current_bindings();
-        let mut occupied_ids = self
-            .inventory
+        self.enumerate_indices(indices, &mut self.occupied_item_ids())
+            .await
+    }
+
+    fn occupied_item_ids(&self) -> HashSet<SourceItemId> {
+        self.inventory
             .iter()
             .map(|entry| entry.item_id)
             .chain(
@@ -818,7 +864,14 @@ impl CanonicalTransferJob {
                     .iter()
                     .map(|selection| selection.root_item_id),
             )
-            .collect();
+            .collect()
+    }
+
+    async fn enumerate_indices(
+        &mut self,
+        indices: &[usize],
+        occupied_ids: &mut HashSet<SourceItemId>,
+    ) -> Result<(), TransferJobError> {
         for &index in indices {
             let selection = &self.selections[index];
             let root_item_id = selection.root_item_id;
@@ -827,7 +880,7 @@ impl CanonicalTransferJob {
                 selection,
                 self.job_id,
                 self.schema_version,
-                &mut occupied_ids,
+                occupied_ids,
                 remaining_entries,
             )
             .await;

@@ -24,9 +24,9 @@ pub use destination_v2::{
 pub use job::{
     AddSourceResult, CanonicalTransferJob, DEFAULT_INVENTORY_PAGE_SIZE, InventoryCursor,
     InventoryItem, InventoryPage, InventorySummary, JobLifecycle, LocalSourceOrigin,
-    MAX_INVENTORY_PAGE_SIZE, PreparedFileSource, ProviderSourceIssue, SourceDecision, SourceIssue,
-    SourceIssueKind, SourceItemId, SourceSelectionInfo, SourceSelectionState, TransferJobError,
-    TransferJobStore,
+    MAX_INVENTORY_PAGE_SIZE, PreparedFileSource, ProviderBatch, ProviderSourceIssue,
+    SourceDecision, SourceIssue, SourceIssueKind, SourceItemId, SourceSelectionInfo,
+    SourceSelectionState, TransferJobError, TransferJobStore,
 };
 pub use manifest_v2_engine::{
     ManifestV2DataError, ManifestV2DataPlane, ManifestV2PayloadSink, ManifestV2ProgressPhase,

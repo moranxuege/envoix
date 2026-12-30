@@ -384,6 +384,50 @@ async fn decomposed_filesystem_names_are_sealed_as_unicode_nfc() {
 }
 
 #[tokio::test]
+async fn provider_batch_matches_individual_adds_with_overlapping_roots_and_issues() {
+    let temp = tempdir().unwrap();
+    let folder = temp.path().join("album");
+    let child = folder.join("photo.jpg");
+    let other = temp.path().join("photo.jpg");
+    fs::create_dir(&folder).await.unwrap();
+    fs::write(&child, b"in album").await.unwrap();
+    fs::write(&other, b"outside").await.unwrap();
+    let origin = LocalSourceOrigin::ContentUriStaging;
+    let missing = ProviderSourceIssue {
+        relative_components: vec!["missing.jpg".into()],
+        kind: SourceIssueKind::Unavailable,
+    };
+    let inputs = [
+        (child.clone(), "photo.jpg", vec![]),
+        (folder, "album", vec![missing]),
+        (child, "photo.jpg", vec![]),
+        (other, "photo.jpg", vec![]),
+    ];
+    let mut serial = CanonicalTransferJob::new(CompressionPolicyV2::Smart).unwrap();
+    let mut together = serial.clone();
+    {
+        let mut batch = together.provider_batch();
+        for (path, name, issues) in inputs {
+            let expected = serial
+                .add_provider_path(path.clone(), name.into(), origin, issues.clone())
+                .await
+                .unwrap();
+            let actual = batch.add(path, name.into(), origin, issues).await.unwrap();
+            assert_eq!(actual, expected);
+        }
+    }
+    together.validate_durable().unwrap();
+    assert_eq!(together.inventory_summary().file_count, 2);
+    assert_eq!(together.inventory_summary().root_count, 2);
+    assert_eq!(together.source_selections()[0].issues.len(), 1);
+    together.updated_unix_ms = serial.updated_unix_ms;
+    assert_eq!(
+        serde_json::to_value(&together).unwrap(),
+        serde_json::to_value(&serial).unwrap()
+    );
+}
+
+#[tokio::test]
 async fn staged_provider_names_are_normalized_before_validation() {
     let temporary = tempdir().unwrap();
     let source = temporary.path().join("provider-source");
