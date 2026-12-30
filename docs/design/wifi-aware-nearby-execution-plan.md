@@ -289,6 +289,11 @@ of relying on address order. The deterministic loopback regression starts
 custom-only, observes selected Wi-Fi Aware plus bidirectional keepalive traffic
 on the NAT-traversed IP backup at both peers, cuts both custom bridges, and
 proves the same QUIC connection and bidirectional stream continue over IP.
+The test uses two- and three-second probe intervals to force the peers out of
+sync. Each endpoint must send and receive two PING frames on the backup itself.
+A QUIC acknowledgment can arrive on Wi-Fi Aware. The [local timer
+patch](../../vendor/noq-proto/README.md) preserves a pending backup probe
+when a peer's packet arrives first.
 
 The policy does not claim to estimate bulk throughput, signal quality, energy,
 or native queue pressure. Those inputs remain future optimization work. The

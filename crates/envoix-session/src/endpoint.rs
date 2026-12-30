@@ -775,9 +775,12 @@ pub(crate) fn fixed_mtu_data_transport_config(
     fixed_mtu_data_transport_config_builder(window, maximum_datagram_size).build()
 }
 
-pub(crate) fn hybrid_data_transport_config(window: u32) -> QuicTransportConfig {
+pub(crate) fn hybrid_data_transport_config(
+    window: u32,
+    keep_alive: std::time::Duration,
+) -> QuicTransportConfig {
     fixed_mtu_data_transport_config_builder(window, HYBRID_DATA_MTU)
-        .default_path_keep_alive_interval(HYBRID_PATH_KEEP_ALIVE_INTERVAL)
+        .default_path_keep_alive_interval(keep_alive)
         .default_path_max_idle_timeout(HYBRID_PATH_MAX_IDLE_TIMEOUT)
         .build()
 }
@@ -886,7 +889,7 @@ pub(crate) async fn build_manifest_v2_hybrid_endpoint(
         relay,
         false,
         candidates,
-        hybrid_data_transport_config(window),
+        hybrid_data_transport_config(window, HYBRID_PATH_KEEP_ALIVE_INTERVAL),
         Some(custom_transport),
     )
     .await

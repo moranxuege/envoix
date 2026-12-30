@@ -798,8 +798,8 @@ mod tests {
 
     use super::*;
     use crate::endpoint::{
-        HYBRID_DATA_MTU, HYBRID_PATH_MAX_IDLE_TIMEOUT, PreferWifiAwarePath,
-        hybrid_data_transport_config,
+        HYBRID_DATA_MTU, HYBRID_PATH_KEEP_ALIVE_INTERVAL, HYBRID_PATH_MAX_IDLE_TIMEOUT,
+        PreferWifiAwarePath, hybrid_data_transport_config,
     };
     use crate::{
         DEFAULT_DATA_STREAM_WINDOW, PairingConfig,
@@ -1322,7 +1322,10 @@ mod tests {
         let client_endpoint = Endpoint::builder(presets::N0)
             .secret_key(client_secret)
             .alpns(vec![HYBRID_TEST_ALPN.to_vec()])
-            .transport_config(hybrid_data_transport_config(DEFAULT_DATA_STREAM_WINDOW))
+            .transport_config(hybrid_data_transport_config(
+                DEFAULT_DATA_STREAM_WINDOW,
+                HYBRID_PATH_KEEP_ALIVE_INTERVAL,
+            ))
             .clear_address_lookup()
             .clear_relay_transports()
             .add_custom_transport(client_custom)
@@ -1333,10 +1336,16 @@ mod tests {
             .bind()
             .await
             .unwrap();
+        // Different probe periods force the faster peer to ping first. ACKs can
+        // return on Wi-Fi Aware, so the slower peer must still send its own ping.
+        let server_keep_alive = HYBRID_PATH_MAX_IDLE_TIMEOUT / 2;
         let server_endpoint = Endpoint::builder(presets::N0)
             .secret_key(server_secret)
             .alpns(vec![HYBRID_TEST_ALPN.to_vec()])
-            .transport_config(hybrid_data_transport_config(DEFAULT_DATA_STREAM_WINDOW))
+            .transport_config(hybrid_data_transport_config(
+                DEFAULT_DATA_STREAM_WINDOW,
+                server_keep_alive,
+            ))
             .clear_address_lookup()
             .clear_relay_transports()
             .add_custom_transport(server_custom)
@@ -1413,10 +1422,11 @@ mod tests {
                                     return false;
                                 }
                                 let stats = path.stats();
-                                // Path validation accounts for the first packet in each
-                                // direction. Waiting for another proves the idle backup has
-                                // carried its keepalive before the custom path is removed.
-                                stats.udp_tx.datagrams >= 2 && stats.udp_rx.datagrams >= 2
+                                // Require two rounds on the backup itself. Path validation
+                                // packets and cross-path ACKs cannot satisfy this check.
+                                const MIN_BACKUP_PINGS: u64 = 2;
+                                stats.frame_tx.ping >= MIN_BACKUP_PINGS
+                                    && stats.frame_rx.ping >= MIN_BACKUP_PINGS
                             });
                             let wifi_aware_selected = paths.iter().any(|path| {
                                 path.is_selected()
@@ -1442,11 +1452,13 @@ mod tests {
                 .map(|path| {
                     let stats = path.stats();
                     format!(
-                        "{:?} selected={} tx={} rx={} rtt={:?}",
+                        "{:?} selected={} tx={} rx={} ping_tx={} ping_rx={} rtt={:?}",
                         path.remote_addr(),
                         path.is_selected(),
                         stats.udp_tx.datagrams,
                         stats.udp_rx.datagrams,
+                        stats.frame_tx.ping,
+                        stats.frame_rx.ping,
                         path.rtt()
                     )
                 })

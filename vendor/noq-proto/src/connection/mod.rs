@@ -3761,7 +3761,7 @@ impl Connection {
             .is_probably_same_path(remote);
 
         self.total_authed_packets += 1;
-        self.reset_keep_alive(path_id, now);
+        self.reset_keep_alive(path_id, now, false);
         self.reset_idle_timeout(now, space_id, path_id);
         self.path_data_mut(path_id).permit_idle_reset = true;
 
@@ -3861,7 +3861,7 @@ impl Connection {
     }
 
     /// Resets both the [`ConnTimer::KeepAlive`] and [`PathTimer::PathKeepAlive`] timers
-    fn reset_keep_alive(&mut self, path_id: PathId, now: Instant) {
+    fn reset_keep_alive(&mut self, path_id: PathId, now: Instant, sent: bool) {
         if !self.state.is_established() {
             return;
         }
@@ -3875,11 +3875,16 @@ impl Connection {
         }
 
         if let Some(interval) = self.path_data(path_id).keep_alive {
-            self.timers.set(
-                Timer::PerPath(path_id, PathTimer::PathKeepAlive),
-                now + interval,
-                self.qlog.with_time(now),
-            );
+            let timer = Timer::PerPath(path_id, PathTimer::PathKeepAlive);
+            // Envoix: ACKs may leave on another path. Receiving a peer's probe
+            // must not postpone our own probe indefinitely on a backup path.
+            if !sent
+                && self.path_data(path_id).local_status() == PathStatus::Backup
+                && self.timers.get(timer).is_some()
+            {
+                return;
+            }
+            self.timers.set(timer, now + interval, self.qlog.with_time(now));
         }
     }
 
