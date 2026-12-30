@@ -116,10 +116,10 @@ impl TransferJobStore {
         if !fits {
             return Ok(false);
         }
-        let mut directory = fs::DirBuilder::new();
         #[cfg(unix)]
-        directory.mode(0o700);
-        directory.create(cache).await?;
+        fs::DirBuilder::new().mode(0o700).create(cache).await?;
+        #[cfg(not(unix))]
+        fs::create_dir(cache).await?;
         if let Err(error) = job.snapshot_files(cache).await {
             discard_snapshot(cache).await;
             return Err(error);
