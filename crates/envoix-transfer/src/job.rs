@@ -21,6 +21,8 @@ use unicode_normalization::UnicodeNormalization;
 
 use crate::local_file::{HASH_READ_BUFFER_BYTES, hash_exact};
 
+mod outbox;
+
 const LEGACY_JOB_SCHEMA_VERSION: u16 = 1;
 const TRANSFER_JOB_SCHEMA_VERSION: u16 = 2;
 const FIRST_SELECTION_REVISION: u64 = 1;
@@ -1107,7 +1109,11 @@ impl CanonicalTransferJob {
                 PreparedFileSource::from_binding(binding, self.schema_version, entry.digest);
             let mut source = original.open().await?;
             let path = directory.join(entry.item_id.0.to_string());
-            let mut target = fs::File::create_new(&path).await?;
+            let mut options = fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            options.mode(0o600);
+            let mut target = options.open(&path).await?;
             let mut remaining = entry.plaintext_size;
             let mut hasher = blake3::Hasher::new();
             while remaining != 0 {
