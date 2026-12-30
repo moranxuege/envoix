@@ -14,8 +14,8 @@ repository.
 | Relay | `https://relay.envoix.cc:8444` | TLS/relay configuration and ACME state | server operator |
 | Diagnostic collection | disabled by client default; optional HTTPS service | memory-only reports plus token files | server operator |
 | Linux/WSL Agent | per-user systemd service | Engine schema v2, vault fallback, settings, Inbox | local user |
-| Windows Agent | per-user scheduled task | Engine schema v2, DPAPI vault, settings, Inbox | local user |
-| macOS helper | signed per-user app helper | Engine schema v2, Keychain references, Inbox | local user |
+| Windows | graphical app or optional Agent scheduled task | Engine schema v2, DPAPI vault, settings, Inbox | local user |
+| macOS | signed graphical app with an in-process runtime | Engine schema v2, Keychain references, Inbox | local user |
 
 The full broker address and relay URL have one compiled source in
 `crates/envoix-client/src/configuration.rs`. Apple and Android consume the FFI
@@ -73,11 +73,11 @@ The broker endpoint key is identity, not replaceable cache. Back it up encrypted
 with metadata recording host, endpoint id, creation date, file mode, and restore
 test. A restore is valid only when the resulting endpoint id is unchanged.
 
-Back up desktop state only while its Agent/helper is stopped or through a
-future application-level snapshot command. Preserve file ownership and modes.
-Treat vault material and Engine state as one consistency set: restoring only
-one can produce unusable Relationships. The Inbox is user content and follows
-the user's ordinary backup policy; it is never part of state cleanup.
+Quit the app or stop the standalone Agent that owns the store before backing
+up desktop state. On macOS, closing a window leaves the app in the menu bar.
+Preserve file ownership and modes. Restore vault material and Engine state
+together to keep paired devices usable. The Inbox follows the user's ordinary
+backup policy and stays outside state cleanup.
 
 Do not collect bearer tokens, Apple signing identities, Android keystores,
 notary credentials, or plaintext vault values in an ordinary support archive.

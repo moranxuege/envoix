@@ -244,20 +244,18 @@ has temporarily quiesced it.
 
 ### macOS
 
-The target topology is a signed application bundle containing a
-background-capable per-user helper. The helper owns durable Engine state and
-credentials; the SwiftUI app and CLI use an owner-only local control channel.
-Helper packaging and the Developer ID distribution policy are fixed by
-[ADR-0002](adr/0002-macos-engine-helper.md); ad-hoc signing is not a supported
-v0.3 release mode.
+The signed SwiftUI app shares one `MacOSRuntimeClient` across its windows.
+It opens `FfiEnvoixRuntime` with the application vault and the existing
+`Application Support/com.envoix.app/agent-v1` store. The runtime handles
+typed requests directly. It opens no local control socket and registers no
+login item. Closing a window leaves the menu bar available. Quit shuts down
+the runtime. The next launch can resume queued sends.
 
-On macOS, the CLI's default control endpoint is the signed helper socket at
-`~/Library/Application Support/com.envoix.app/agent-v1/agent.sock`; it does not
-use the Linux/WSL `~/.local/state/envoix` default. Explicit
-`--agent-endpoint`, `ENVOIX_AGENT_ENDPOINT`, and the compatibility
-`ENVOIX_AGENT_SOCKET` override remain available for isolated tests. Helper
-registration and lifecycle stay in the signed app's Settings surface rather
-than the Linux/Windows managed-service subcommands.
+The application retains the original Keychain access group. An older helper
+may still hold the store lock after an upgrade. Follow the
+[macOS upgrade notes](../../apps/envoix-apple/README.md#macos-application-runtime)
+to switch owners and preserve pairings. The old
+[helper decision](adr/0002-macos-engine-helper.md) is superseded.
 
 ### Android
 
@@ -305,14 +303,15 @@ boundaries and must not expose a parallel product state machine.
 
 ### Windows
 
-Windows has a supported per-user Agent and CLI plus the `envoix-windows`
-graphical shell. The shell is a Windows-native Rust executable using egui and
-talks to the Agent through the same typed owner-only Named Pipe contract as the
-CLI. It is not the retired v0.2 desktop demo: it never constructs an Engine,
-opens the Engine store, or obtains a credential. Its worker projects Agent
-snapshots and sends typed requests for pairing, device revocation, Transfer
-creation, offer decisions, Inbox inspection, diagnostics, and lifecycle
-recovery. Closing the shell leaves the Agent and transfer queue running.
+The Windows egui app owns one Rust runtime on a worker thread. The UI sends
+typed requests and projects snapshots for pairing, revocation, transfers,
+offer decisions, Inbox inspection and diagnostics. Closing the app stops
+the worker and its network work. The durable queue stays on disk.
+
+The standalone Windows Agent is an optional owner of the same store for CLI
+users. Only one owner can acquire the store lock. Stop an installed Agent
+before opening the GUI. The following pipe and service details apply to
+standalone operation.
 
 The Windows adapter derives its default local pipe name from the current user
 SID. It creates the pipe with a protected DACL granting that SID alone, rejects
@@ -365,11 +364,12 @@ received Inbox files are never part of lifecycle cleanup.
 
 ## 8. Local control protocol
 
-Desktop GUI and CLI clients communicate with the Agent through a versioned
-local protocol:
+A CLI managing a standalone Agent uses a versioned local protocol. Desktop
+apps reuse its typed commands and responses through in-process calls.
+The standalone transports provide the following controls.
 
-- Unix domain socket on macOS and Linux/WSL;
-- Named Pipe on Windows;
+- Unix domain socket on Linux/WSL
+- Named pipe on Windows
 - owner-only access plus peer identity validation;
 - tagged commands, events, and errors with an explicit protocol version;
 - bounded control messages;
@@ -527,8 +527,7 @@ fallback; localization and accessibility verification remain release gates.
 
 The following require focused ADRs at the milestone that first needs them:
 
-1. exact macOS helper packaging and whether Mac App Store distribution is a
-   future requirement;
+1. whether to support Mac App Store distribution alongside Developer ID
 2. Windows installer, Authenticode, and SmartScreen policy for the GUI bundle;
 3. whether Linux gains a graphical shell after v0.3;
 4. the later cross-device clipboard consent and history policy.

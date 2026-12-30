@@ -14,13 +14,14 @@ The protected assets are file contents, invitation and Relationship secrets,
 device trust decisions, durable Engine state, delivery evidence, diagnostic
 reports, signing credentials, and release artifacts.
 
-Envoix crosses five trust boundaries:
+Envoix crosses the following trust boundaries.
 
-1. presentation to the application Engine;
-2. application Engine to a platform vault and filesystem adapter;
-3. desktop UI or CLI to the per-user Agent;
-4. endpoint to the broker and relay;
-5. source repository to CI, signing services, and distribution artifacts.
+1. Presentation to the application Engine
+2. Application Engine to a platform vault and filesystem adapter
+3. CLI to a standalone per-user Agent
+4. Endpoint to the broker and relay
+5. Browser to a temporary LAN download listener
+6. Source repository to CI, signing services and distribution artifacts
 
 The broker and relay are not trusted with file contents or authentication
 secrets. They do observe connection timing, endpoint identifiers, Room
@@ -69,6 +70,21 @@ an adversarial sandbox.
 
 The detailed transcript is specified in [Pairing authentication](../auth.md).
 
+### Temporary browser downloads
+
+An explicit browser share serves selected files over unencrypted HTTP.
+The URL and its QR code contain the same random 128-bit bearer secret.
+Anyone who obtains it and can reach the listener can download the files.
+Use a trusted LAN. An observer on the network may read the link and content.
+Never log the URL. Browser access creates no authenticated Room, device
+trust or delivery proof.
+
+The listener binds one private IPv4 address or a loopback address for
+local use. It limits concurrent clients to 12. New requests expire after
+15 minutes, including time asleep. Active downloads may finish after
+expiry. Stopping the share closes active connections. See the
+[sharing instructions](../../README.md#download-in-a-browser) for each platform.
+
 ### Broker abuse and resource control
 
 - A creator is the only parked side. A joiner without a compatible creator is
@@ -105,8 +121,13 @@ The tunable values and semantics are in
 
 - Ordinary Engine JSON stores only bounded vault references. Secret buffers are
   non-serializable, zeroized where practical, and redact their debug output.
-- The macOS helper owns the stable Keychain access group; the main app does not.
-  Android uses a non-exportable Keystore wrapping key and Windows uses
+- The signed macOS app owns the original data-protection Keychain group.
+  Its runtime checks the entitlement before opening the desktop store.
+  Keychain operations disable interactive authentication. A locked vault
+  can be retried after unlocking. The Apple remembered-peer store leaves
+  unchanged credentials in place on reconnect. If writing its device index
+  fails after a credential change, it attempts to restore the prior value.
+- Android uses a non-exportable Keystore wrapping key and Windows uses
   current-user DPAPI. WSL uses a documented owner-only file fallback.
 - Unix Agent sockets are owner-only and verify the peer UID. Windows Named
   Pipes use an owner-SID DACL, reject remote clients, and verify each client

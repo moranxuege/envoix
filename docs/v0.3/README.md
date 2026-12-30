@@ -29,11 +29,11 @@ creates a Transfer rather than selecting a separate protocol mode.
 
 | Host | v0.3 product form | Presentation technology |
 | --- | --- | --- |
-| macOS | signed app plus background-capable host | SwiftUI and native macOS adapters |
+| macOS | signed app with an in-process runtime | SwiftUI and native macOS adapters |
 | iPhone | embedded engine | SwiftUI compact presentation |
 | iPad | embedded engine, native multi-window presentation | SwiftUI iPad presentation shell |
 | Android | embedded engine plus OS-managed background work | Jetpack Compose and native Android adapters |
-| Windows | graphical shell plus persistent per-user Agent and CLI | Rust/egui shell and Rust Agent/CLI |
+| Windows | graphical app or optional per-user Agent and CLI | Rust/egui and the shared Rust runtime |
 | Linux/WSL | persistent per-user Agent and CLI | Rust |
 
 All six hosts are first-class maintenance targets. Feature availability may
@@ -58,7 +58,8 @@ as typed capabilities, not inferred by a frontend.
 - [Release evidence](release-evidence.md)
 - [Document status and historical boundary](document-status.md)
 - [ADR 0001: Engine storage](adr/0001-engine-storage.md)
-- [ADR 0002: macOS Engine helper](adr/0002-macos-engine-helper.md)
+- [Current macOS runtime and upgrade notes](../../apps/envoix-apple/README.md#macos-application-runtime)
+- [Superseded macOS helper decision](adr/0002-macos-engine-helper.md)
 - [ADR 0003: Room, Relationship, and deployment routes](adr/0003-room-relationship-and-deployment-routes.md)
 
 When an older design document conflicts with these documents, the v0.3
@@ -74,14 +75,13 @@ release guarantee.
    rename or further crate split.
 3. Share product state and policy in Rust; keep operating-system effects in
    platform adapters.
-4. Keep platform presentation: SwiftUI for Apple, Compose for Android, and a
-   Windows-native executable that remains a typed Agent client rather than an
-   additional Engine owner.
+4. Keep SwiftUI for Apple, Compose for Android and a native egui shell on
+   Windows. The desktop apps call the shared Rust runtime in process.
 5. Use one Apple universal iPhone/iPad application with an independent iPad
    presentation shell. Do not stretch the phone root view onto iPad.
-6. Keep the CLI as a supported presentation and administration surface. A
-   persistent desktop Agent owns durable runtime state and secrets where the
-   operating system permits it.
+6. Keep the CLI for direct transfers and administration. Users can install
+   a standalone Agent on Linux, WSL or Windows. Each store has one owner.
+   Quitting a desktop app stops its runtime and keeps the durable queue.
 7. Use the paid Apple Developer Program team for stable development and
    distribution signing. Ad-hoc signing is not a release path.
 8. Use a breaking state boundary for the v0.3 test cycle: preserve received

@@ -39,14 +39,19 @@ errors; cancellation remains distinct from invalid input.
 
 ## Control boundary
 
-`FfiAgentHost` is the sole desktop owner of the durable Engine, injected
-`FfiApplicationVault`, and owner-only local control endpoint. Its lifecycle is
-typed as starting, ready, stopping, stopped, or failed; callers must await
-readiness and await explicit `shutdown()` before assuming the Engine lock or
-endpoint has been released. Host failures have stable categories, including
-single-owner, persistent-state, and vault failures. Linux, macOS, and Windows
-may start a host; mobile targets expose the same binding surface but fail with
-`UnsupportedPlatform`.
+The signed macOS app uses `FfiEnvoixRuntime.open(configuration:vault:)`.
+It owns the desktop Engine in the app process. Typed `call(request:)`
+operations share the same store and vault as the desktop Rust runtime.
+Await `shutdown()` on quit to stop network work and release the owner lock.
+The Windows GUI uses the Rust equivalent directly.
+
+`FfiAgentHost` is the separate local-control host. It owns a store, an
+injected `FfiApplicationVault` and an owner-only control endpoint. A host
+and an in-process runtime cannot open the same store concurrently. Clients
+await readiness before use and explicit shutdown before switching owners.
+Host failures distinguish single-owner conflicts, persistent-state errors
+and vault failures. The desktop bindings support Linux, macOS and Windows.
+Mobile targets return `UnsupportedPlatform` for desktop hosts.
 
 `FfiAgentControlClient` projects every Agent command and response as typed
 UniFFI enums and records and rejects an incompatible Agent protocol version.
