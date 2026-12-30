@@ -340,6 +340,24 @@ async fn streamed_blocks_match_the_canonical_codec_and_stop_at_the_frame_boundar
     }
 }
 
+#[tokio::test]
+async fn stale_offer_digests_never_reach_the_stream_on_send_or_resume() {
+    for mut frame in frames() {
+        let offer = match &mut frame {
+            ManifestV2Frame::Offer(offer) => offer,
+            ManifestV2Frame::ResumeRequest(request) => &mut request.offer,
+            _ => continue,
+        };
+        offer.structural_digest.0[0] ^= 1;
+        let mut wire = Vec::new();
+        assert!(matches!(
+            write_manifest_v2_frame(&mut wire, &frame).await,
+            Err(ManifestV2FrameCodecError::Offer(_))
+        ));
+        assert!(wire.is_empty());
+    }
+}
+
 #[test]
 fn malformed_headers_and_noncanonical_fields_are_rejected() {
     let mut encoded = encode_manifest_v2_frame(&frames()[2]).unwrap();

@@ -1,4 +1,5 @@
 use super::*;
+use envoix_protocol::manifest_v2::encode_manifest_offer_v2;
 use tempfile::tempdir;
 
 #[tokio::test]
@@ -454,6 +455,12 @@ fn long_nested_offer_defers_digests_only_when_needed_to_fit() {
         encode_manifest_offer_v2(&manifest),
         Err(ManifestV2CodecError::EncodedOfferTooLarge)
     ));
+    let mut prefixed = b"existing envelope".to_vec();
+    assert!(matches!(
+        append_manifest_offer_v2(&manifest, &mut prefixed),
+        Err(ManifestV2CodecError::EncodedOfferTooLarge)
+    ));
+    assert_eq!(prefixed, b"existing envelope");
     let sealed = SealedTransferJob::encode(manifest).unwrap();
     assert!(
         sealed

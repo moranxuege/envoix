@@ -11,7 +11,7 @@ use envoix_protocol::manifest_v2::{
     MAX_MANIFEST_V2_COMPONENT_BYTES, MAX_MANIFEST_V2_ENTRIES, MAX_MANIFEST_V2_PATH_BYTES,
     MAX_MANIFEST_V2_PATH_DEPTH, MAX_MANIFEST_V2_ROOTS, ManifestEntryKindV2, ManifestEntryV2,
     ManifestRootV2, ManifestTotalsV2, ManifestV2, ManifestV2CodecError, SourceCompletenessV2,
-    build_manifest_offer_v2, encode_manifest_offer_v2,
+    append_manifest_offer_v2,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -405,7 +405,8 @@ impl SealedTransferJob {
     fn encode(mut manifest: ManifestV2) -> Result<Self, ManifestV2CodecError> {
         // Long nested paths may leave no room for optional digests. Keep the
         // local expectations in the inventory even when the wire defers them.
-        let offer_bytes = match encode_manifest_offer_v2(&manifest) {
+        let mut offer_bytes = Vec::new();
+        let structural_digest = match append_manifest_offer_v2(&manifest, &mut offer_bytes) {
             Err(ManifestV2CodecError::EncodedOfferTooLarge)
                 if manifest.entries.iter().any(|entry| {
                     matches!(entry.content_digest, EntryContentDigestV2::Known(_))
@@ -414,14 +415,13 @@ impl SealedTransferJob {
                 for entry in &mut manifest.entries {
                     entry.content_digest = EntryContentDigestV2::Deferred;
                 }
-                encode_manifest_offer_v2(&manifest)?
+                append_manifest_offer_v2(&manifest, &mut offer_bytes)?
             }
             result => result?,
         };
-        let offer = build_manifest_offer_v2(manifest)?;
         Ok(Self {
-            manifest: offer.manifest,
-            structural_digest: offer.structural_digest,
+            manifest,
+            structural_digest,
             offer_bytes,
             source_positions: OnceLock::new(),
         })
@@ -1472,13 +1472,10 @@ impl CanonicalTransferJob {
                     "sealed Manifest identity does not match its job".into(),
                 ));
             }
-            let rebuilt = build_manifest_offer_v2(sealed.manifest.clone())
+            let mut encoded = Vec::new();
+            let digest = append_manifest_offer_v2(&sealed.manifest, &mut encoded)
                 .map_err(|error| TransferJobError::Protocol(error.to_string()))?;
-            let encoded = encode_manifest_offer_v2(&rebuilt.manifest)
-                .map_err(|error| TransferJobError::Protocol(error.to_string()))?;
-            if rebuilt.structural_digest != sealed.structural_digest
-                || encoded != sealed.offer_bytes
-            {
+            if digest != sealed.structural_digest || encoded != sealed.offer_bytes {
                 return Err(TransferJobError::InvalidRecord(
                     "sealed Manifest bytes or digest changed".into(),
                 ));

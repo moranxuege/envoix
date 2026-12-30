@@ -13,7 +13,7 @@ use crate::manifest_v2::{
     ContentDigestV2, JobIdV2, MANIFEST_V2_PROTOCOL_VERSION, MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES,
     MAX_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES, MAX_MANIFEST_V2_COMPONENT_BYTES,
     MAX_MANIFEST_V2_ENCODED_BYTES, MAX_MANIFEST_V2_ENTRIES, MAX_MANIFEST_V2_ROOTS, ManifestOfferV2,
-    ManifestV2FrameType, decode_manifest_offer_v2, encode_manifest_offer_v2,
+    ManifestV2FrameType, append_manifest_offer_v2, decode_manifest_offer_v2,
 };
 
 const MAGIC: &[u8; 4] = b"ENV2";
@@ -512,16 +512,9 @@ fn encode_frame_parts(
     frame: &ManifestV2Frame,
 ) -> Result<(Vec<u8>, &[u8]), ManifestV2FrameCodecError> {
     if let ManifestV2Frame::Offer(offer) = frame {
-        let rebuilt = crate::manifest_v2::build_manifest_offer_v2(offer.manifest.clone())
-            .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()))?;
-        if rebuilt.structural_digest != offer.structural_digest {
-            return Err(ManifestV2FrameCodecError::Offer(
-                "structural digest does not match the canonical Manifest body".into(),
-            ));
-        }
-        return encode_manifest_offer_v2(&offer.manifest)
-            .map(|bytes| (bytes, &[][..]))
-            .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()));
+        let mut encoded = Vec::new();
+        append_checked_offer(offer, &mut encoded)?;
+        return Ok((encoded, &[]));
     }
 
     let (capacity, body) = match frame {
@@ -701,6 +694,20 @@ fn frame_type(value: u16) -> Result<ManifestV2FrameType, ManifestV2FrameCodecErr
     }
 }
 
+fn append_checked_offer(
+    offer: &ManifestOfferV2,
+    output: &mut Vec<u8>,
+) -> Result<(), ManifestV2FrameCodecError> {
+    let digest = append_manifest_offer_v2(&offer.manifest, output)
+        .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()))?;
+    if digest != offer.structural_digest {
+        return Err(ManifestV2FrameCodecError::Offer(
+            "structural digest does not match the canonical Manifest body".into(),
+        ));
+    }
+    Ok(())
+}
+
 fn encode_payload_prefix(
     frame: &ManifestV2Frame,
     output: &mut Vec<u8>,
@@ -813,22 +820,13 @@ fn encode_payload_prefix(
             {
                 return Err(ManifestV2FrameCodecError::InvalidIdentity);
             }
-            let rebuilt_offer =
-                crate::manifest_v2::build_manifest_offer_v2(value.offer.manifest.clone())
-                    .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()))?;
-            if rebuilt_offer.structural_digest != value.offer.structural_digest {
-                return Err(ManifestV2FrameCodecError::Offer(
-                    "structural digest does not match the canonical Manifest body".into(),
-                ));
-            }
-            let encoded_offer = encode_manifest_offer_v2(&value.offer.manifest)
-                .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()))?;
-            u32_value(
-                output,
-                u32::try_from(encoded_offer.len())
-                    .map_err(|_| ManifestV2FrameCodecError::FrameTooLarge)?,
-            );
-            output.extend_from_slice(&encoded_offer);
+            let length_offset = output.len();
+            u32_value(output, 0);
+            let start = output.len();
+            append_checked_offer(&value.offer, output)?;
+            let length = u32::try_from(output.len() - start)
+                .map_err(|_| ManifestV2FrameCodecError::FrameTooLarge)?;
+            output[length_offset..start].copy_from_slice(&length.to_be_bytes());
             digest(output, value.accept_body_digest);
             digest(output, value.sender_checkpoint_digest);
             output.extend_from_slice(&value.challenge_nonce);
@@ -991,8 +989,8 @@ fn decode_payload(
         }),
         ManifestV2FrameType::ResumeRequest => {
             let identity = reader.identity()?;
-            let encoded_offer = reader.bytes(MAX_MANIFEST_V2_ENCODED_BYTES)?;
-            let offer = decode_manifest_offer_v2(&encoded_offer)
+            let length = reader.byte_length(MAX_MANIFEST_V2_ENCODED_BYTES)?;
+            let offer = decode_manifest_offer_v2(reader.exact(length)?)
                 .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()))?;
             if identity.job_id != offer.manifest.job_id
                 || identity.generation != offer.manifest.generation

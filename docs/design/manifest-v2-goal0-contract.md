@@ -145,7 +145,10 @@ no trailing bytes and no unknown critical tag
 ```
 
 `ManifestOfferV2` is `BLAKE3-256(canonical Manifest body) || Manifest body`.
-The digest is verified before decoded content is used.
+The digest is verified before decoded content is used. The Rust encoder
+writes each body directly into its enclosing Offer or ResumeRequest and
+hashes those bytes once. When sealing a local job, an oversized body leaves
+the enclosing buffer unchanged so the job can retry with deferred digests.
 
 The Manifest body contains:
 
@@ -291,6 +294,12 @@ limit; `plaintext_offset` must equal `block_index * plaintext_block_bytes`
 except the last block may be shorter. Ordinary control frames are limited to
 4 MiB; `ResumeRequest` is bounded to one maximum-size Offer plus 120 bytes, and
 `EntryBlock` uses the encoded-block limit plus its fixed metadata.
+
+The Rust stream codec keeps small payloads in the metadata write. For
+encoded blocks over 16 KiB it writes the prefix and borrows the body from
+the sender. The receiver reads the bounded body into its destination buffer
+and checks the embedded length against the outer frame. These are local I/O
+choices. Both codecs produce the same bytes regardless of stream boundaries.
 
 A new connection begins with `Offer` and receives `Accept`; it never sends a
 zero-filled resume sentinel. A reconnect begins with `ResumeRequest`, which

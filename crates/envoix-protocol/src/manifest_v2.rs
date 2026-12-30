@@ -448,30 +448,36 @@ impl ManifestV2 {
 }
 
 pub fn encode_manifest_offer_v2(manifest: &ManifestV2) -> Result<Vec<u8>, ManifestV2CodecError> {
-    let offer = build_manifest_offer_v2(manifest.clone())?;
-    let mut body = Vec::new();
-    encode_manifest_body(&offer.manifest, &mut body);
-    let payload_len = DIGEST_BYTES
-        .checked_add(body.len())
-        .ok_or(ManifestV2CodecError::EncodedOfferTooLarge)?;
-    let encoded_len = OFFER_HEADER_BYTES
-        .checked_add(payload_len)
-        .ok_or(ManifestV2CodecError::EncodedOfferTooLarge)?;
-    if encoded_len > MAX_MANIFEST_V2_ENCODED_BYTES {
-        return Err(ManifestV2CodecError::EncodedOfferTooLarge);
-    }
+    let mut output = Vec::new();
+    append_manifest_offer_v2(manifest, &mut output)?;
+    Ok(output)
+}
 
-    let mut encoded = Vec::with_capacity(encoded_len);
-    encoded.extend_from_slice(OFFER_MAGIC);
-    push_u16(&mut encoded, MANIFEST_V2_PROTOCOL_VERSION);
-    push_u16(&mut encoded, ManifestV2FrameType::Offer as u16);
-    push_u32(
-        &mut encoded,
-        u32::try_from(payload_len).map_err(|_| ManifestV2CodecError::EncodedOfferTooLarge)?,
-    );
-    encoded.extend_from_slice(&offer.structural_digest.0);
-    encoded.extend_from_slice(&body);
-    Ok(encoded)
+/// Append a canonical Offer and return the digest of its exact body.
+/// A validation or size error leaves the original bytes intact.
+pub fn append_manifest_offer_v2(
+    manifest: &ManifestV2,
+    output: &mut Vec<u8>,
+) -> Result<ContentDigestV2, ManifestV2CodecError> {
+    manifest.validate()?;
+    let start = output.len();
+    output.extend_from_slice(OFFER_MAGIC);
+    push_u16(output, MANIFEST_V2_PROTOCOL_VERSION);
+    push_u16(output, ManifestV2FrameType::Offer as u16);
+    let length_offset = output.len();
+    let digest_offset = start + OFFER_HEADER_BYTES;
+    let body_offset = digest_offset + DIGEST_BYTES;
+    output.resize(body_offset, 0);
+    let limit = start.saturating_add(MAX_MANIFEST_V2_ENCODED_BYTES);
+    if let Err(error) = encode_manifest_body(manifest, output, limit) {
+        output.truncate(start);
+        return Err(error);
+    }
+    let payload_length = (output.len() - digest_offset) as u32;
+    let digest = ContentDigestV2(*blake3::hash(&output[body_offset..]).as_bytes());
+    output[length_offset..digest_offset].copy_from_slice(&payload_length.to_be_bytes());
+    output[digest_offset..body_offset].copy_from_slice(&digest.0);
+    Ok(digest)
 }
 
 /// Validates and seals one structural Manifest without performing network I/O.
@@ -480,7 +486,8 @@ pub fn build_manifest_offer_v2(
 ) -> Result<ManifestOfferV2, ManifestV2CodecError> {
     manifest.validate()?;
     let mut body = Vec::new();
-    encode_manifest_body(&manifest, &mut body);
+    // Structural sealing also supports local manifests before wire budgeting.
+    encode_manifest_body(&manifest, &mut body, usize::MAX)?;
     let structural_digest = ContentDigestV2(*blake3::hash(&body).as_bytes());
     Ok(ManifestOfferV2 {
         structural_digest,
@@ -527,7 +534,11 @@ pub fn decode_manifest_offer_v2(encoded: &[u8]) -> Result<ManifestOfferV2, Manif
     })
 }
 
-fn encode_manifest_body(manifest: &ManifestV2, output: &mut Vec<u8>) {
+fn encode_manifest_body(
+    manifest: &ManifestV2,
+    output: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), ManifestV2CodecError> {
     output.extend_from_slice(&manifest.job_id.0);
     push_u32(output, manifest.generation);
     push_u64(output, manifest.selection_revision);
@@ -556,23 +567,25 @@ fn encode_manifest_body(manifest: &ManifestV2, output: &mut Vec<u8>) {
         }
     }
     push_u32(output, manifest.entries.len() as u32);
-    let mut wire_paths: Vec<Vec<&str>> = Vec::with_capacity(manifest.entries.len());
+    // The manifest was validated in parent-first order. Only keep the
+    // components of the current path, excluding the separately named root.
+    let mut path = Vec::new();
     for entry in &manifest.entries {
+        if output.len() > limit {
+            return Err(ManifestV2CodecError::EncodedOfferTooLarge);
+        }
         push_u32(output, entry.entry_id);
         push_u32(output, entry.root_id);
-        let path = match entry.parent_entry_id {
-            None => Vec::new(),
-            Some(parent_entry_id) => {
-                let mut path = wire_paths[parent_entry_id as usize].clone();
-                path.push(&entry.component);
-                path
-            }
-        };
+        path.clear();
+        let mut current = entry;
+        while let Some(parent) = current.parent_entry_id {
+            path.push(current.component.as_str());
+            current = &manifest.entries[parent as usize];
+        }
         push_u32(output, path.len() as u32);
-        for component in &path {
+        for component in path.iter().rev() {
             push_bytes(output, component.as_bytes());
         }
-        wire_paths.push(path);
         output.push(entry.kind as u8);
         push_u64(output, entry.plaintext_size);
         match entry.content_digest {
@@ -586,6 +599,10 @@ fn encode_manifest_body(manifest: &ManifestV2, output: &mut Vec<u8>) {
     push_u32(output, manifest.totals.file_count);
     push_u32(output, manifest.totals.directory_count);
     push_u64(output, manifest.totals.total_plaintext_bytes);
+    if output.len() > limit {
+        return Err(ManifestV2CodecError::EncodedOfferTooLarge);
+    }
+    Ok(())
 }
 
 fn decode_manifest_body(reader: &mut Reader<'_>) -> Result<ManifestV2, ManifestV2CodecError> {
@@ -602,7 +619,7 @@ fn decode_manifest_body(reader: &mut Reader<'_>) -> Result<ManifestV2, ManifestV
     for _ in 0..root_count {
         let root_id = reader.read_u32()?;
         let root_entry_id = reader.read_u32()?;
-        let requested_name = reader.read_component()?;
+        let requested_name = reader.read_component()?.to_owned();
         let completeness = match reader.read_u8()? {
             0 => SourceCompletenessV2::Complete,
             1 => SourceCompletenessV2::UserApprovedPartial {
@@ -636,9 +653,13 @@ fn decode_manifest_body(reader: &mut Reader<'_>) -> Result<ManifestV2, ManifestV
         if path_count > MAX_MANIFEST_V2_PATH_DEPTH {
             return Err(ManifestV2CodecError::PathDepthTooLarge(path_count));
         }
-        let mut path = Vec::with_capacity(path_count);
+        // Length-prefixed components form unambiguous lookup keys. Borrow
+        // these slices from the frame and own only the final component.
+        let path_start = reader.offset;
+        let mut leaf = None;
         let mut path_bytes = 0_usize;
         for index in 0..path_count {
+            let component_start = reader.offset;
             let component = reader.read_component()?;
             path_bytes = path_bytes
                 .checked_add(component.len())
@@ -647,19 +668,20 @@ fn decode_manifest_body(reader: &mut Reader<'_>) -> Result<ManifestV2, ManifestV
             if path_bytes > MAX_MANIFEST_V2_PATH_BYTES {
                 return Err(ManifestV2CodecError::PathBytesTooLarge(path_bytes));
             }
-            path.push(component);
+            leaf = Some((component_start, component));
         }
+        let path = &reader.bytes[path_start..reader.offset];
         let root_index = usize::try_from(root_id).unwrap_or(usize::MAX);
         let root = roots
             .get(root_index)
             .ok_or(ManifestV2CodecError::UnknownRootInWire(root_id))?;
-        let (parent_entry_id, component) = if let Some(component) = path.last().cloned() {
-            let parent_path = path[..path.len() - 1].to_vec();
+        let (parent_entry_id, component) = if let Some((start, component)) = leaf {
+            let parent_path = &reader.bytes[path_start..start];
             let parent_entry_id = path_to_entry
                 .get(&(root_id, parent_path))
                 .copied()
                 .ok_or(ManifestV2CodecError::MissingWireParent(entry_id))?;
-            (Some(parent_entry_id), component)
+            (Some(parent_entry_id), component.to_owned())
         } else {
             (None, root.requested_name.clone())
         };
@@ -798,14 +820,13 @@ impl<'a> Reader<'a> {
         Ok(u64::from_be_bytes(self.read_array()?))
     }
 
-    fn read_component(&mut self) -> Result<String, ManifestV2CodecError> {
+    fn read_component(&mut self) -> Result<&'a str, ManifestV2CodecError> {
         let length = usize::try_from(self.read_u32()?).expect("u32 fits usize");
         if length > MAX_MANIFEST_V2_COMPONENT_BYTES {
             return Err(ManifestV2CodecError::ComponentTooLarge(length));
         }
         let bytes = self.read_exact(length)?;
-        let value = std::str::from_utf8(bytes).map_err(|_| ManifestV2CodecError::InvalidUtf8)?;
-        Ok(value.to_owned())
+        std::str::from_utf8(bytes).map_err(|_| ManifestV2CodecError::InvalidUtf8)
     }
 }
 
@@ -1047,6 +1068,62 @@ mod tests {
             golden_offer_bytes(),
             "actual canonical hex: {actual_hex}"
         );
+        assert_eq!(
+            decode_manifest_offer_v2(&encoded).unwrap().manifest,
+            manifest
+        );
+    }
+
+    #[test]
+    fn embedded_offer_uses_relative_lengths_and_the_sealed_digest() {
+        let manifest = sample_manifest();
+        let prefix = b"outer frame";
+        let mut output = prefix.to_vec();
+        let digest = append_manifest_offer_v2(&manifest, &mut output).unwrap();
+        assert_eq!(&output[..prefix.len()], prefix);
+        assert_eq!(&output[prefix.len()..], golden_offer_bytes());
+        assert_eq!(
+            digest,
+            build_manifest_offer_v2(manifest).unwrap().structural_digest
+        );
+    }
+
+    #[test]
+    fn nested_paths_distinguish_roots_and_component_boundaries() {
+        let mut manifest = sample_manifest();
+        let template = manifest.entries[0].clone();
+        manifest.entries.clear();
+        for root in &mut manifest.roots {
+            let base = manifest.entries.len() as u32;
+            root.root_entry_id = base;
+            // Both roots have the same paths, including a/bc and ab/c.
+            for (name, parent, kind) in [
+                (
+                    root.requested_name.as_str(),
+                    None,
+                    ManifestEntryKindV2::Directory,
+                ),
+                ("a", Some(base), ManifestEntryKindV2::Directory),
+                ("bc", Some(base + 1), ManifestEntryKindV2::RegularFile),
+                ("ab", Some(base), ManifestEntryKindV2::Directory),
+                ("c", Some(base + 3), ManifestEntryKindV2::RegularFile),
+            ] {
+                manifest.entries.push(ManifestEntryV2 {
+                    entry_id: manifest.entries.len() as u32,
+                    root_id: root.root_id,
+                    parent_entry_id: parent,
+                    component: name.into(),
+                    kind,
+                    ..template.clone()
+                });
+            }
+        }
+        manifest.totals = ManifestTotalsV2 {
+            file_count: 4,
+            directory_count: 6,
+            total_plaintext_bytes: 0,
+        };
+        let encoded = encode_manifest_offer_v2(&manifest).unwrap();
         assert_eq!(
             decode_manifest_offer_v2(&encoded).unwrap().manifest,
             manifest
