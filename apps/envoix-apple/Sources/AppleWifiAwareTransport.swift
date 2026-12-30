@@ -192,6 +192,7 @@ enum AppleWifiAwareTransportSession {
         } catch {
             guard shouldFallbackToIroh(
                 after: error,
+                pathPolicy: request.pathPolicy,
                 cancellation: cancellation,
                 observer: fallbackObserver
             ) else {
@@ -261,6 +262,7 @@ enum AppleWifiAwareTransportSession {
         } catch {
             guard shouldFallbackToIroh(
                 after: error,
+                pathPolicy: request.pathPolicy,
                 cancellation: cancellation,
                 observer: fallbackObserver
             ) else {
@@ -289,8 +291,11 @@ enum AppleWifiAwareTransportSession {
         }
     }
 
-    static func isRecoverableWifiAwareFailure(_ error: Error) -> Bool {
-        guard !(error is CancellationError) else { return false }
+    static func isRecoverableWifiAwareFailure(
+        _ error: Error,
+        pathPolicy: FfiPathPolicy = .auto
+    ) -> Bool {
+        guard pathPolicy != .wifiAwareOnly, !(error is CancellationError) else { return false }
         if let transportError = error as? AppleWifiAwareTransportError {
             if case .invalidTransferAuthenticator = transportError {
                 return false
@@ -316,13 +321,14 @@ enum AppleWifiAwareTransportSession {
 
     private static func shouldFallbackToIroh(
         after error: Error,
+        pathPolicy: FfiPathPolicy,
         cancellation: FfiManifestV2Cancellation,
         observer: AppleWifiAwareFallbackObserver
     ) -> Bool {
         !cancellation.isCancelled() &&
             !observer.sawTerminalCancellation &&
             !observer.crossedFallbackBoundary &&
-            isRecoverableWifiAwareFailure(error)
+            isRecoverableWifiAwareFailure(error, pathPolicy: pathPolicy)
     }
 
     private static func awaitFallbackAlignment(

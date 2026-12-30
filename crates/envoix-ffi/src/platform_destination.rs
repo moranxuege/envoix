@@ -379,7 +379,7 @@ mod tests {
     fn core_info_advertises_platform_destination_in_current_ffi() {
         let info = crate::envoix_core_info();
 
-        assert_eq!(info.ffi_api_version, 29);
+        assert_eq!(info.ffi_api_version, crate::ENVOIX_FFI_API_VERSION);
         assert!(
             info.capabilities
                 .iter()

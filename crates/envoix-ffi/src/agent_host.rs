@@ -1375,9 +1375,9 @@ mod tests {
     }
 
     #[test]
-    fn api_v29_advertises_the_agent_host_control_capability() {
+    fn current_api_advertises_the_agent_host_control_capability() {
         let info = crate::envoix_core_info();
-        assert_eq!(info.ffi_api_version, 29);
+        assert_eq!(info.ffi_api_version, crate::ENVOIX_FFI_API_VERSION);
         assert!(
             info.capabilities
                 .iter()

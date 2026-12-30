@@ -7,9 +7,20 @@ import AppKit
 // Extracted from ContentView.swift (2026-07-20 split, no behavior change)
 
 struct NearbyDiscoverySettings: DynamicProperty {
-    @AppStorage("envoix.developerMode") var developerMode = false
+    static let developerModeKey = "envoix.developerMode"
+    static let wifiAwareOnlyKey = "envoix.nearby.wifiAwareOnly"
+
+    @AppStorage(NearbyDiscoverySettings.developerModeKey) var developerMode = false
     @AppStorage("envoix.discovery.bluetooth") var bluetooth = true
     @AppStorage("envoix.discovery.mdns") var mdns = true
+    @AppStorage(NearbyDiscoverySettings.wifiAwareOnlyKey) var wifiAwareOnly = false
+
+    static func nearbyPath(_ requested: FfiPathPolicy, defaults: UserDefaults = .standard) -> FfiPathPolicy {
+        guard requested != .relayOnly,
+              defaults.bool(forKey: developerModeKey),
+              defaults.bool(forKey: wifiAwareOnlyKey) else { return requested }
+        return .wifiAwareOnly
+    }
 
     var enabledSources: Set<NearbyDiscoverySource> {
         NearbyDiscoverySource.enabled(developerMode: developerMode, bluetooth: bluetooth, mdns: mdns)
@@ -173,6 +184,17 @@ struct SettingsStageView: View {
                     isOn: discoverySettings.$mdns
                 )
                 .accessibilityIdentifier("settings_discover_mdns")
+                #if os(iOS) && canImport(WiFiAware)
+                if #available(iOS 26.0, *) {
+                    Divider().overlay(Theme.line.opacity(0.5))
+                    settingToggle(
+                        AppText.localized("settings.developer.wifi_aware_only", language: language),
+                        subtitle: AppText.localized("settings.developer.wifi_aware_only_detail", language: language),
+                        isOn: discoverySettings.$wifiAwareOnly
+                    )
+                    .accessibilityIdentifier("settings_wifi_aware_only")
+                }
+                #endif
                 Divider().overlay(Theme.line.opacity(0.5))
                 settingToggle(
                     AppText.localized("settings.developer.verbose_logging", language: language),

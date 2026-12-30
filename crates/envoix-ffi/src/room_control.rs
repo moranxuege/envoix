@@ -1301,7 +1301,7 @@ mod tests {
     #[test]
     fn core_info_advertises_room_control_v5_in_current_ffi() {
         let info = crate::envoix_core_info();
-        assert_eq!(info.ffi_api_version, 29);
+        assert_eq!(info.ffi_api_version, crate::ENVOIX_FFI_API_VERSION);
         assert!(
             info.capabilities
                 .iter()

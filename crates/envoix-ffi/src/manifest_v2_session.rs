@@ -773,7 +773,7 @@ pub async fn send_transfer_job_v2_nearby_hybrid(
             lease.consumption(),
         );
         let result = send_manifest_v2_via_room_hybrid_with_authentication(
-            core_datagram_transport(transport),
+            core_datagram_transport(transport, request.path_policy),
             maximum_datagram_size,
             broker,
             lease.bootstrap().clone(),
@@ -887,7 +887,7 @@ async fn send_transfer_job_v2_over_platform_transport(
                 maximum_datagram_size,
             } => {
                 send_manifest_v2_over_datagram_transport(
-                    core_datagram_transport(transport),
+                    core_datagram_transport(transport, FfiPathPolicy::WifiAwareOnly),
                     maximum_datagram_size,
                     &job,
                     state_directory,
@@ -1000,7 +1000,7 @@ pub async fn receive_transfer_offer_v2_nearby_hybrid(
             lease.consumption(),
         );
         let result = receive_manifest_v2_offer_via_room_hybrid_with_authentication(
-            core_datagram_transport(transport),
+            core_datagram_transport(transport, request.path_policy),
             maximum_datagram_size,
             broker,
             lease.bootstrap().clone(),
@@ -1023,11 +1023,15 @@ pub async fn receive_transfer_offer_v2_nearby_hybrid(
             );
             op_err(error)
         })?;
+        let selected_path = match pending.selected_data_path() {
+            Some(DataPath::WifiAware) => FfiSelectedDataPath::WifiAware,
+            _ => FfiSelectedDataPath::Unknown,
+        };
         Ok(Arc::new(project_pending_offer(
             CorePendingManifestV2Receive::Iroh(Box::new(pending)),
             state_directory,
             cancellation,
-            FfiSelectedDataPath::Unknown,
+            selected_path,
         )))
     })
     .await
@@ -1096,7 +1100,7 @@ async fn receive_transfer_offer_v2_over_platform_transport(
                 transport,
                 maximum_datagram_size,
             } => receive_manifest_v2_offer_over_datagram_transport(
-                core_datagram_transport(transport),
+                core_datagram_transport(transport, FfiPathPolicy::WifiAwareOnly),
                 maximum_datagram_size,
                 &pairing,
                 events,
@@ -1341,7 +1345,13 @@ fn nearby_hybrid_room_context(
             reason: "Nearby hybrid transport has no invitation rendezvous route".into(),
         })?;
     let lease = acquire_invitation(&secret_ref).map_err(op_err)?;
-    let options = transfer_options_for_request(settings, request, None)?;
+    // Only the broker uses normal routing in strict mode. The datagram
+    // transport separately constrains the file endpoint before it binds.
+    let options = if request.path_policy == FfiPathPolicy::WifiAwareOnly {
+        crate::transfer_options_for_path(settings, request, envoix_client::api::PathPolicy::Auto)?
+    } else {
+        transfer_options_for_request(settings, request, None)?
+    };
     let client = build_client_for_request(settings, request)?;
     let config = client.session_config(&options);
     let broker = parse_broker_addr(&broker, options.relay.as_deref()).map_err(op_err)?;
@@ -2061,6 +2071,32 @@ mod tests {
         assert_eq!(failure.phase, FfiFailurePhase::Connecting);
         assert!(failure.retryable);
         assert_eq!(failure.recovery_action, FfiRecoveryAction::Resume);
+    }
+
+    #[test]
+    fn wifi_aware_only_cannot_fall_through_to_a_standard_transfer() {
+        let info = crate::envoix_core_info();
+        assert_eq!(info.ffi_api_version, 30);
+        assert!(
+            info.capabilities
+                .iter()
+                .any(|cap| cap == "wifi_aware_only_data_v1")
+        );
+        let settings = EnvoixRuntimeSettings::default();
+        let mut request = nearby_request();
+        request.path_policy = FfiPathPolicy::WifiAwareOnly;
+        for direction in [FfiTransferDirection::Send, FfiTransferDirection::Receive] {
+            request.direction = direction;
+            assert!(transfer_options_for_request(&settings, &request, None).is_err());
+            assert!(
+                transfer_options_for_request(
+                    &settings,
+                    &request,
+                    Some(envoix_client::api::PathPolicy::Auto)
+                )
+                .is_err()
+            );
+        }
     }
 
     #[test]

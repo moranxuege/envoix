@@ -31,11 +31,11 @@ use crate::manifest_v2_session::{
     start_manifest_v2_send_attempt,
 };
 use crate::{
-    AuthenticationHandler, AuthenticationOutcome, BindAddrs, BoundEndpoint, CanonicalTransferJob,
-    EventSink, NoopAuthenticationHandler, PairingConfig, PendingManifestV2Receive,
-    RememberedSession, RendezvousCause, RendezvousRetryPolicy, SenderManifestV2SessionSummary,
-    SessionConfig, SessionError, TransferCancelToken, TransferEvent,
-    bind_iroh_manifest_v2_endpoint, send_manifest_v2_to_endpoint_addr_with_authentication,
+    AuthenticationHandler, AuthenticationOutcome, BindAddrs, CanonicalTransferJob, EventSink,
+    NoopAuthenticationHandler, PairingConfig, PendingManifestV2Receive, RememberedSession,
+    RendezvousCause, RendezvousRetryPolicy, SenderManifestV2SessionSummary, SessionConfig,
+    SessionError, TransferCancelToken, TransferEvent, bind_iroh_manifest_v2_endpoint,
+    send_manifest_v2_to_endpoint_addr_with_authentication,
 };
 
 const SEND_ROOM_PAIRING_TIMEOUT: Duration = Duration::from_secs(35);
@@ -440,24 +440,21 @@ pub async fn receive_manifest_v2_offer_via_room_with_authentication(
             return Err(error);
         }
     };
-    let auth = match complete_receiver_pairing(
-        control,
-        &bound,
-        &bootstrap,
-        &config,
-        events.as_ref(),
-        cancel,
-    )
-    .await
-    {
-        Ok(auth) => auth,
-        Err(error) => {
-            timeline.record(failure_stage(cancel));
-            bound.local_endpoint.close().await;
-            rdz.close().await;
-            return Err(error);
-        }
-    };
+    let address = bound
+        .ready_endpoint_addr(config.data_relay().is_some())
+        .await;
+    let auth =
+        match complete_receiver_pairing(control, &address, &bootstrap, events.as_ref(), cancel)
+            .await
+        {
+            Ok(auth) => auth,
+            Err(error) => {
+                timeline.record(failure_stage(cancel));
+                bound.local_endpoint.close().await;
+                rdz.close().await;
+                return Err(error);
+            }
+        };
     rdz.close().await;
     let authentication = TrackedAuthentication::new(authentication);
     let result = receive_manifest_v2_offer_with_authentication_and_timeline(
@@ -534,8 +531,7 @@ pub async fn receive_manifest_v2_offer_via_room_hybrid_with_authentication(
         }
     };
     events.on_event(TransferEvent::Diagnostic {
-        message: "Nearby hybrid endpoint admitted Wi-Fi Aware with iroh IP fallback discovery"
-            .into(),
+        message: datagram.route_diagnostic().into(),
     });
     let local_endpoint = datagram.bound_endpoint.local_endpoint.clone();
     let (rdz, control) =
@@ -555,25 +551,20 @@ pub async fn receive_manifest_v2_offer_via_room_hybrid_with_authentication(
         rdz.close().await;
         return Err(error);
     }
-    let auth = match complete_receiver_pairing(
-        control,
-        &datagram.bound_endpoint,
-        &bootstrap,
-        &config,
-        events.as_ref(),
-        cancel,
-    )
-    .await
-    {
-        Ok(auth) => auth,
-        Err(error) => {
-            timeline.record(failure_stage(cancel));
-            local_endpoint.close().await;
-            datagram.bridge.close().await;
-            rdz.close().await;
-            return Err(error);
-        }
-    };
+    let address = datagram.room_address(config.data_relay().is_some()).await;
+    let auth =
+        match complete_receiver_pairing(control, &address, &bootstrap, events.as_ref(), cancel)
+            .await
+        {
+            Ok(auth) => auth,
+            Err(error) => {
+                timeline.record(failure_stage(cancel));
+                local_endpoint.close().await;
+                datagram.bridge.close().await;
+                rdz.close().await;
+                return Err(error);
+            }
+        };
     rdz.close().await;
     let authentication = TrackedAuthentication::new(authentication);
     let transfer_events = Arc::new(TrackedHybridEvents::new(events));
@@ -590,7 +581,7 @@ pub async fn receive_manifest_v2_offer_via_room_hybrid_with_authentication(
         classify_hybrid_failure(
             error,
             authentication.authenticated(),
-            transfer_events.connected(),
+            datagram.wifi_aware_only || transfer_events.connected(),
         )
     });
     match result {
@@ -692,16 +683,12 @@ pub async fn receive_manifest_v2_offer_via_remembered(
 
 async fn complete_receiver_pairing(
     control: AuthenticatedControl,
-    bound: &BoundEndpoint,
+    address: &EndpointAddr,
     bootstrap: &InvitationBootstrap,
-    config: &SessionConfig,
     events: &dyn EventSink,
     cancel: &TransferCancelToken,
 ) -> Result<PairingConfig, SessionError> {
-    let my_addr = bound
-        .ready_endpoint_addr(config.data_relay().is_some())
-        .await;
-    let pairing = exchange_descriptor_or_cancel(control, Some(&my_addr), cancel).await?;
+    let pairing = exchange_descriptor_or_cancel(control, Some(address), cancel).await?;
     events.on_event(TransferEvent::Pairing {
         step: PairingStep::Exchanged,
     });
@@ -903,8 +890,7 @@ pub async fn send_manifest_v2_via_room_hybrid_with_authentication(
         }
     };
     events.on_event(TransferEvent::Diagnostic {
-        message: "Nearby hybrid endpoint admitted Wi-Fi Aware with iroh IP fallback discovery"
-            .into(),
+        message: datagram.route_diagnostic().into(),
     });
     let local_endpoint = datagram.bound_endpoint.local_endpoint.clone();
     let pairing = match pair_room_sender(broker, &bootstrap, &config, events.as_ref(), cancel).await
@@ -945,7 +931,7 @@ pub async fn send_manifest_v2_via_room_hybrid_with_authentication(
         classify_hybrid_failure(
             error,
             authentication.authenticated(),
-            transfer_events.connected(),
+            datagram.wifi_aware_only || transfer_events.connected(),
         )
     })
 }
@@ -953,15 +939,15 @@ pub async fn send_manifest_v2_via_room_hybrid_with_authentication(
 fn classify_hybrid_failure(
     error: SessionError,
     authenticated: bool,
-    connected: bool,
+    fallback_blocked: bool,
 ) -> SessionError {
-    // Authentication consumes the one-time invitation. Connected is also a
-    // public no-fallback boundary, even if authentication has not finished.
+    // Authentication consumes the invitation. Strict routing or a Connected
+    // event also rules out retrying on a different transport.
     if authenticated {
         return invitation_consumed(error);
     }
     match error {
-        CoreError::Transport(detail) if !connected => CoreError::Cause {
+        CoreError::Transport(detail) if !fallback_blocked => CoreError::Cause {
             cause: TransferCause::NearbyHybridPreAuthTransportFailure,
             detail,
         },
@@ -973,8 +959,8 @@ fn classify_hybrid_failure(
 ///
 /// The authenticated Room address is used for the identity check, but its IP
 /// and relay addresses are not raced against the already-ready custom path.
-/// Once QUIC is established, iroh's NAT traversal validates an IP backup on
-/// that same connection.
+/// When IP fallback is permitted, iroh validates backup paths after the
+/// custom handshake on that same connection.
 fn wifi_aware_first_peer(
     room_peer: &EndpointAddr,
     wifi_aware_peer: &EndpointAddr,

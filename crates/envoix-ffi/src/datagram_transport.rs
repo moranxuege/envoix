@@ -5,7 +5,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use envoix_client::api::{PlatformDatagramTransport, SessionError};
 
-use crate::FfiNativeTransportError;
+use crate::{FfiNativeTransportError, FfiPathPolicy};
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct FfiNativeDatagram {
@@ -29,16 +29,25 @@ pub trait FfiNativeDatagramTransport: Send + Sync {
 
 pub(crate) fn core_datagram_transport(
     transport: Arc<dyn FfiNativeDatagramTransport>,
+    path_policy: FfiPathPolicy,
 ) -> Arc<dyn PlatformDatagramTransport> {
-    Arc::new(ForeignDatagramTransport { transport })
+    Arc::new(ForeignDatagramTransport {
+        transport,
+        path_policy,
+    })
 }
 
 struct ForeignDatagramTransport {
     transport: Arc<dyn FfiNativeDatagramTransport>,
+    path_policy: FfiPathPolicy,
 }
 
 #[async_trait]
 impl PlatformDatagramTransport for ForeignDatagramTransport {
+    fn allows_ip_fallback(&self) -> bool {
+        self.path_policy != FfiPathPolicy::WifiAwareOnly
+    }
+
     async fn send_datagram(&self, bytes: Vec<u8>) -> Result<(), SessionError> {
         self.transport
             .send_datagram(bytes)

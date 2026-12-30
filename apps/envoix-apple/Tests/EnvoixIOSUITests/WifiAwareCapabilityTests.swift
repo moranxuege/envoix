@@ -265,6 +265,30 @@ final class WifiAwareCapabilityTests: XCTestCase {
     }
 
     @available(iOS 26.0, *)
+    func testWifiAwareOnlyIsOptInAndForbidsAutomaticFallback() throws {
+        let suite = "wifi-aware-only-" + UUID().uuidString
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        XCTAssertEqual(NearbyDiscoverySettings.nearbyPath(.auto, defaults: defaults), .auto)
+        defaults.set(true, forKey: NearbyDiscoverySettings.wifiAwareOnlyKey)
+        XCTAssertEqual(NearbyDiscoverySettings.nearbyPath(.auto, defaults: defaults), .auto)
+        defaults.set(true, forKey: NearbyDiscoverySettings.developerModeKey)
+        XCTAssertEqual(NearbyDiscoverySettings.nearbyPath(.auto, defaults: defaults), .wifiAwareOnly)
+        XCTAssertEqual(NearbyDiscoverySettings.nearbyPath(.directOnly, defaults: defaults), .wifiAwareOnly)
+        XCTAssertEqual(NearbyDiscoverySettings.nearbyPath(.relayOnly, defaults: defaults), .relayOnly)
+        XCTAssertFalse(AppleWifiAwareTransportSession.isRecoverableWifiAwareFailure(
+            AppleWifiAwareTransportError.connectionReadyTimedOut, pathPolicy: .wifiAwareOnly
+        ))
+        XCTAssertFalse(AppleWifiAwareTransportSession.isRecoverableWifiAwareFailure(
+            EnvoixError.Operation(reason: "nearby_hybrid_pre_auth_transport_failure"),
+            pathPolicy: .wifiAwareOnly
+        ))
+        defaults.set(false, forKey: NearbyDiscoverySettings.developerModeKey)
+        XCTAssertEqual(NearbyDiscoverySettings.nearbyPath(.directOnly, defaults: defaults), .directOnly)
+    }
+
+    @available(iOS 26.0, *)
     func testNearbyFallbackOnlyAdmitsWifiAwareTransportFailures() {
         XCTAssertTrue(
             AppleWifiAwareTransportSession.isRecoverableWifiAwareFailure(

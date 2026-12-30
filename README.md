@@ -41,11 +41,17 @@ restarts active discovery, clearing old results and pending nearby invitations.
 Turning off developer mode restores both sources while retaining your choices
 for the next test.
 
-These switches leave the system radios, QR and manual invitations, remembered
-connections and transfer routing alone. They do not force file data onto
-Wi-Fi Aware. On supported iOS devices an exact Wi-Fi Aware peer remains
-available. Android currently offers publisher and subscriber probes in
-developer settings, with no automatic Wi-Fi Aware provider in the nearby list.
+The discovery switches leave system radios, QR and manual invitations,
+remembered connections and transfer routing alone. Android currently offers
+publisher and subscriber probes in developer settings, with no automatic
+Wi-Fi Aware provider in the nearby list.
+
+On supported iOS 26 devices, enable **Wi-Fi Aware only for file data** to
+test a transfer to a specific paired Wi-Fi Aware peer. The authenticated
+Room still needs internet access. The file endpoint binds only the Wi-Fi Aware
+transport. A failed link stops the attempt, including during connection setup.
+The setting is off by default and has no effect on other peers or relay-only
+requests.
 
 ## CLI
 

@@ -120,6 +120,10 @@ impl IrohFrameConnection {
         }
     }
 
+    pub(crate) fn selected_data_path(&self) -> Option<DataPath> {
+        selected_path(&self.connection)
+    }
+
     /// Returns the protocol selected by the QUIC/TLS ALPN handshake.
     pub(crate) fn protocol(&self) -> TransferProtocol {
         self.protocol

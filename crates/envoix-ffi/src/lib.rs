@@ -40,7 +40,7 @@ pub use room_control::*;
 #[cfg(feature = "android-jni")]
 mod android_jni;
 
-const ENVOIX_FFI_API_VERSION: u32 = 29;
+const ENVOIX_FFI_API_VERSION: u32 = 30;
 
 static FFI_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CREATED_INVITATIONS: OnceLock<Mutex<HashMap<(String, TransferRole), PeerSource>>> =
@@ -251,6 +251,9 @@ pub enum FfiPathPolicy {
     Auto,
     RelayOnly,
     DirectOnly,
+    /// Only valid on the Nearby Wi-Fi Aware entry points. Room control
+    /// still requires a broker, but file data cannot use IP or a relay.
+    WifiAwareOnly,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, uniffi::Record)]
@@ -536,6 +539,7 @@ pub fn envoix_core_info() -> FfiCoreInfo {
             "native_duplex_transport_v1".into(),
             "wifi_aware_manifest_v2".into(),
             "wifi_aware_nearby_hybrid_v1".into(),
+            "wifi_aware_only_data_v1".into(),
             "structured_connection_path".into(),
             "structured_stage_timing_v1".into(),
             "canonical_failure_projection_v1".into(),
@@ -708,11 +712,24 @@ pub(crate) fn transfer_options_for_request(
     request: &FfiTransferRequest,
     path_override: Option<PathPolicy>,
 ) -> Result<TransferOptions, EnvoixError> {
-    let path = path_override.unwrap_or(match request.path_policy {
+    let requested = match request.path_policy {
         FfiPathPolicy::Auto => PathPolicy::Auto,
         FfiPathPolicy::RelayOnly => PathPolicy::RelayOnly,
         FfiPathPolicy::DirectOnly => PathPolicy::DirectOnly,
-    });
+        FfiPathPolicy::WifiAwareOnly => {
+            return Err(EnvoixError::Operation {
+                reason: "Wi-Fi Aware only requires a nearby datagram transport".into(),
+            });
+        }
+    };
+    transfer_options_for_path(settings, request, path_override.unwrap_or(requested))
+}
+
+fn transfer_options_for_path(
+    settings: &EnvoixRuntimeSettings,
+    request: &FfiTransferRequest,
+    path: PathPolicy,
+) -> Result<TransferOptions, EnvoixError> {
     let relay = non_empty(&request.relay)
         .or_else(|| non_empty(&settings.relay_url))
         .map(str::to_string);

@@ -291,6 +291,7 @@ private struct StoredTransferRequestV2: Codable {
         case .auto: pathPolicy = "auto"
         case .relayOnly: pathPolicy = "relay_only"
         case .directOnly: pathPolicy = "direct_only"
+        case .wifiAwareOnly: pathPolicy = "wifi_aware_only"
         }
         useRoom = request.rendezvous.useRoom
         useMdns = request.rendezvous.useMdns
@@ -320,6 +321,7 @@ private struct StoredTransferRequestV2: Codable {
         case "auto": pathPolicy = .auto
         case "relay_only": pathPolicy = .relayOnly
         case "direct_only": pathPolicy = .directOnly
+        case "wifi_aware_only": pathPolicy = .wifiAwareOnly
         default: throw RuntimeSettingsError("Stored path policy is invalid.")
         }
         return FfiTransferRequest(
@@ -2062,6 +2064,15 @@ final class TransferViewModel: ObservableObject {
         }
     }
 
+    private func nearbyDataRequest(_ original: FfiTransferRequest) -> FfiTransferRequest {
+        var request = original
+        request.pathPolicy = NearbyDiscoverySettings.nearbyPath(original.pathPolicy)
+        handleDiagnostic(request.pathPolicy == .wifiAwareOnly
+            ? "Nearby file transfer requested Wi-Fi Aware only"
+            : "Nearby file transfer requested Wi-Fi Aware with fallback")
+        return request
+    }
+
     private func performSend(
         _ operation: SendOperation,
         cancellation: FfiManifestV2Cancellation,
@@ -2071,12 +2082,11 @@ final class TransferViewModel: ObservableObject {
         #if os(iOS) && canImport(WiFiAware)
         if #available(iOS 26.0, *),
            let deviceID = operation.nearbyWifiAwareDeviceID {
-            handleDiagnostic("Nearby hybrid admitted Wi-Fi Aware route")
             return try await AppleWifiAwareTransportSession.sendNearbyHybrid(
                 sourceScopedDeviceID: deviceID,
                 job: operation.job,
                 settings: operation.settings,
-                request: operation.request,
+                request: nearbyDataRequest(operation.request),
                 stateDirectory: operation.stateDirectory,
                 cancellation: cancellation,
                 credentialVault: credentialVault,
@@ -2239,11 +2249,10 @@ final class TransferViewModel: ObservableObject {
         #if os(iOS) && canImport(WiFiAware)
         if #available(iOS 26.0, *),
            let deviceID = operation.nearbyWifiAwareDeviceID {
-            handleDiagnostic("Nearby hybrid admitted Wi-Fi Aware route")
             return try await AppleWifiAwareTransportSession.receiveNearbyHybrid(
                 sourceScopedDeviceID: deviceID,
                 settings: operation.settings,
-                request: operation.request,
+                request: nearbyDataRequest(operation.request),
                 stateDirectory: operation.stateDirectory,
                 cancellation: cancellation,
                 credentialVault: credentialVault,

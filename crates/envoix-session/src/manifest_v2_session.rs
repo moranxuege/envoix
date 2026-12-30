@@ -133,6 +133,11 @@ impl std::fmt::Debug for PendingManifestV2Receive {
 }
 
 impl PendingManifestV2Receive {
+    /// Snapshot for the offer UI. Subsequent migrations are reported via events.
+    pub fn selected_data_path(&self) -> Option<DataPath> {
+        self.connection.selected_data_path()
+    }
+
     pub(crate) fn attach_datagram_bridge(&mut self, bridge: DatagramTransportBridge) {
         self.datagram_bridge = Some(bridge);
     }

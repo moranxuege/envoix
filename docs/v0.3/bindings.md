@@ -100,6 +100,14 @@ projection let hosts disable sending without reading Engine files. Each Engine
 retains the previous route for seven days and tries it after the active route
 while an interrupted migration is repaired.
 
+FFI API 30 appends `WifiAwareOnly` to `FfiPathPolicy` and advertises
+`wifi_aware_only_data_v1`. Regenerate both mobile bindings with the core.
+Only the nearby hybrid send and receive entry points accept this policy.
+The authenticated Room broker remains reachable over the usual network,
+while the file endpoint binds no IP or relay transports. A strict request
+cannot be retried on a standard file route. Existing path policies and the
+Room wire format are unchanged.
+
 `FfiApplicationEngine` owns one ordered application snapshot. Its no-argument
 constructor is limited to contract tests and transient previews; product hosts
 open the persistent constructor. It accepts typed event envelopes, returns

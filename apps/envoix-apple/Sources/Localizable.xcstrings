@@ -3027,6 +3027,18 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "记录链路选择和打洞内部信息；日志量较大。" } }
       }
     },
+    "settings.developer.wifi_aware_only" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Wi-Fi Aware only for file data" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "文件数据仅走 Wi-Fi Aware" } }
+      }
+    },
+    "settings.developer.wifi_aware_only_detail" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "For paired Wi-Fi Aware transfers, stop if the data path fails. Joining the room still requires internet access." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "与已配对的 Wi-Fi Aware 设备传输时，链路失败即停止，不切换到局域网或中继。加入房间仍需联网。" } }
+      }
+    },
     "settings.language.title" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Language" } },

@@ -46,6 +46,12 @@ const PLATFORM_CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 /// A connected, message-preserving datagram channel owned by the platform.
 #[async_trait]
 pub trait PlatformDatagramTransport: Send + Sync {
+    /// Nearby rooms retain their authenticated control channel. This option
+    /// only governs whether the data endpoint can also bind IP and relay paths.
+    fn allows_ip_fallback(&self) -> bool {
+        true
+    }
+
     async fn send_datagram(&self, bytes: Vec<u8>) -> Result<(), SessionError>;
 
     async fn receive_datagram(&self, max_bytes: u32) -> Result<Vec<u8>, SessionError>;
@@ -63,6 +69,27 @@ pub(crate) struct BoundDatagramEndpoint {
     pub(crate) bound_endpoint: BoundEndpoint,
     pub(crate) peer_addr: EndpointAddr,
     pub(crate) bridge: DatagramTransportBridge,
+    pub(crate) wifi_aware_only: bool,
+}
+
+impl BoundDatagramEndpoint {
+    pub(crate) async fn room_address(&self, want_relay: bool) -> EndpointAddr {
+        if self.wifi_aware_only {
+            // Custom addresses aren't published by iroh's IP/relay watcher.
+            let id = self.bound_endpoint.local_endpoint.id();
+            EndpointAddr::from_parts(id, [TransportAddr::Custom(custom_addr(id))])
+        } else {
+            self.bound_endpoint.ready_endpoint_addr(want_relay).await
+        }
+    }
+
+    pub(crate) fn route_diagnostic(&self) -> &'static str {
+        if self.wifi_aware_only {
+            "Nearby file data restricted to Wi-Fi Aware (IP and relay disabled)"
+        } else {
+            "Nearby hybrid endpoint admitted Wi-Fi Aware with iroh IP fallback discovery"
+        }
+    }
 }
 
 pub(crate) async fn bind_datagram_endpoint(
@@ -127,6 +154,7 @@ pub(crate) async fn bind_datagram_endpoint(
         },
         peer_addr,
         bridge,
+        wifi_aware_only: true,
     })
 }
 
@@ -144,6 +172,16 @@ pub(crate) async fn bind_hybrid_datagram_endpoint(
         ));
     }
     let maximum_datagram_size = validate_maximum_datagram_size(maximum_datagram_size)?;
+    if !transport.allows_ip_fallback() {
+        return bind_datagram_endpoint(
+            transport,
+            role,
+            u32::from(maximum_datagram_size.min(HYBRID_DATA_MTU)),
+            config.data_stream_window,
+            cancel,
+        )
+        .await;
+    }
     let secret_key = SecretKey::generate();
     let local_id = secret_key.public();
     let (remote_id, negotiated_datagram_size) = match exchange_endpoint_ids(
@@ -194,6 +232,7 @@ pub(crate) async fn bind_hybrid_datagram_endpoint(
         },
         peer_addr,
         bridge,
+        wifi_aware_only: false,
     })
 }
 
@@ -783,6 +822,7 @@ mod tests {
         largest_send: AtomicUsize,
         maximum_datagram_size: usize,
         drop_first_send: bool,
+        allow_ip_fallback: bool,
         closed: AtomicBool,
     }
 
@@ -810,6 +850,7 @@ mod tests {
                     largest_send: AtomicUsize::new(0),
                     maximum_datagram_size: usize::from(client_maximum_datagram_size),
                     drop_first_send: drop_first_client_send,
+                    allow_ip_fallback: true,
                     closed: AtomicBool::new(false),
                 }),
                 Arc::new(Self {
@@ -819,6 +860,7 @@ mod tests {
                     largest_send: AtomicUsize::new(0),
                     maximum_datagram_size: usize::from(server_maximum_datagram_size),
                     drop_first_send: false,
+                    allow_ip_fallback: true,
                     closed: AtomicBool::new(false),
                 }),
             )
@@ -831,6 +873,10 @@ mod tests {
 
     #[async_trait]
     impl PlatformDatagramTransport for MemoryDatagramTransport {
+        fn allows_ip_fallback(&self) -> bool {
+            self.allow_ip_fallback
+        }
+
         async fn send_datagram(&self, bytes: Vec<u8>) -> Result<(), SessionError> {
             if bytes.len() > self.maximum_datagram_size {
                 return Err(CoreError::Transport(format!(
@@ -1020,9 +1066,9 @@ mod tests {
         assert!(validate_maximum_datagram_size(u32::from(u16::MAX) + 1).is_err());
     }
 
-    #[tokio::test]
-    async fn datagram_transport_completes_manifest_v2_delivery() {
-        let temporary = tempdir().unwrap();
+    async fn datagram_delivery(
+        temporary: &tempfile::TempDir,
+    ) -> (CanonicalTransferJob, DestinationRequestV2, Vec<u8>) {
         let source = temporary.path().join("wifi-aware-quic.bin");
         let source_bytes = (0..128 * 1024)
             .map(|offset| (offset % 251) as u8)
@@ -1046,6 +1092,13 @@ mod tests {
             exceptional_transfer_approved: false,
             preplanned_root_names: None,
         };
+        (job, destination, source_bytes)
+    }
+
+    #[tokio::test]
+    async fn datagram_transport_completes_manifest_v2_delivery() {
+        let temporary = tempdir().unwrap();
+        let (job, destination, source_bytes) = datagram_delivery(&temporary).await;
         let client_maximum_datagram_size = 1_402;
         let server_maximum_datagram_size = 1_452;
         let (client_transport, server_transport) = MemoryDatagramTransport::pair_with_limits(
@@ -1099,6 +1152,148 @@ mod tests {
         assert!(receiver_events.selected_wifi_aware());
         assert!(client_transport.largest_send() <= usize::from(client_maximum_datagram_size));
         assert!(server_transport.largest_send() <= usize::from(client_maximum_datagram_size));
+    }
+
+    fn strict_room_pair() -> (
+        Arc<MemoryDatagramTransport>,
+        Arc<MemoryDatagramTransport>,
+        SessionConfig,
+    ) {
+        let (mut client, mut server) = MemoryDatagramTransport::pair(false);
+        Arc::get_mut(&mut client).unwrap().allow_ip_fallback = false;
+        Arc::get_mut(&mut server).unwrap().allow_ip_fallback = false;
+        let config = SessionConfig {
+            identity: crate::IdentityConfig::Ephemeral,
+            relay: None,
+            relay_only: false,
+            direct_only: false,
+            candidates: CandidateFilter::default(),
+            data_stream_window: DEFAULT_DATA_STREAM_WINDOW,
+            rendezvous_retry: crate::RendezvousRetryPolicy::default(),
+        };
+        (client, server, config)
+    }
+
+    #[tokio::test]
+    async fn wifi_aware_only_room_has_no_ip_socket_or_relay() {
+        let (client, server, mut config) = strict_room_pair();
+        // The data endpoint must never even parse a relay in this mode.
+        config.relay = Some("invalid relay".into());
+        let cancel = TransferCancelToken::new();
+        let (client, server) = tokio::try_join!(
+            bind_hybrid_datagram_endpoint(
+                client,
+                DatagramTransportRole::Client,
+                u32::from(HYBRID_DATA_MTU),
+                None,
+                &config,
+                &cancel,
+            ),
+            bind_hybrid_datagram_endpoint(
+                server,
+                DatagramTransportRole::Server,
+                u32::from(HYBRID_DATA_MTU),
+                Some(BindAddrs::dual_stack(0)),
+                &config,
+                &cancel,
+            ),
+        )
+        .unwrap();
+        for (local, peer) in [(&client, &server), (&server, &client)] {
+            let endpoint = &local.bound_endpoint.local_endpoint;
+            assert!(endpoint.bound_sockets().is_empty());
+            assert!(endpoint.addr().relay_urls().next().is_none());
+            let descriptor = local.room_address(true).await;
+            assert_eq!(descriptor, peer.peer_addr);
+            assert!(descriptor.addrs.iter().all(TransportAddr::is_custom));
+        }
+        client.bridge.close().await;
+        server.bridge.close().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn wifi_aware_only_room_authenticates_and_delivers_the_file() {
+        use envoix_invite::{Capabilities, InviteV2, TransferRole};
+        use envoix_rendezvous::RoomRegistry;
+        use envoix_rendezvous_iroh::{build_endpoint, endpoint_addr, serve_endpoint};
+
+        let broker = build_endpoint(
+            "127.0.0.1:0".parse().unwrap(),
+            SecretKey::generate(),
+            iroh::RelayMode::Disabled,
+        )
+        .await
+        .unwrap();
+        let addr = endpoint_addr(&broker);
+        let socket = addr.ip_addrs().next().unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let creator = InviteV2::create(
+            format!("{}@{socket}", addr.id),
+            Vec::new(),
+            TransferRole::Receiver,
+            Capabilities::current(),
+            now,
+        )
+        .unwrap();
+        let joiner = InviteV2::parse_for_role(&creator.payload, TransferRole::Sender, now).unwrap();
+        let registry = Arc::new(RoomRegistry::new());
+        let broker_task = tokio::spawn(serve_endpoint(broker.clone(), registry, None));
+        let temporary = tempdir().unwrap();
+        let (job, destination, bytes) = datagram_delivery(&temporary).await;
+        let (client, server, config) = strict_room_pair();
+        let cancel = TransferCancelToken::new();
+        let sender_events = Arc::new(RecordingEvents::default());
+        let receiver_events = Arc::new(RecordingEvents::default());
+        let sender = crate::send_manifest_v2_via_room_hybrid(
+            client,
+            u32::from(HYBRID_DATA_MTU),
+            addr.clone(),
+            joiner.into_bootstrap(),
+            &job,
+            temporary.path().join("sender-state"),
+            config.clone(),
+            sender_events.clone(),
+            &cancel,
+        );
+        let receiver = async {
+            let pending = crate::receive_manifest_v2_offer_via_room_hybrid(
+                server,
+                u32::from(HYBRID_DATA_MTU),
+                addr,
+                creator.into_bootstrap(),
+                BindAddrs::dual_stack(0),
+                config,
+                receiver_events.clone(),
+                &cancel,
+            )
+            .await?;
+            assert!(matches!(
+                pending.selected_data_path(),
+                Some(envoix_types::DataPath::WifiAware)
+            ));
+            pending
+                .receive(
+                    destination,
+                    temporary.path().join("receiver-state"),
+                    &cancel,
+                )
+                .await
+        };
+        let delivery = tokio::time::timeout(HYBRID_TEST_MIGRATION_TIMEOUT, async {
+            tokio::try_join!(receiver, sender)
+        })
+        .await;
+        broker.close().await;
+        broker_task.abort();
+        let (received, sent) = delivery.expect("strict room stalled").unwrap();
+        assert!(sender_events.selected_wifi_aware());
+        assert!(receiver_events.selected_wifi_aware());
+        assert_eq!(sent.delivery_proof_digest, received.delivery_proof_digest);
+        let path = received.destination_plan.target_path_for_root(0).unwrap();
+        assert_eq!(fs::read(path).await.unwrap(), bytes);
     }
 
     #[tokio::test]
