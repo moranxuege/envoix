@@ -10,6 +10,7 @@ import UIKit
 private enum MobileTransferRoute: String, Identifiable {
     case send
     case receive
+    case browser
 
     var id: String { rawValue }
 }
@@ -1123,6 +1124,7 @@ struct MobileConnectionFlowView: View {
                         manualEntryIsPresented = true
                     }
                 },
+                onBrowserShare: { transferRoute = .browser },
                 nfcIsAvailable: nfcInvitationIsAvailable,
                 nfcIsActive: nfcInvitationIsActive,
                 onScanNFC: scanNFCInvitation,
@@ -1390,6 +1392,8 @@ struct MobileConnectionFlowView: View {
     @ViewBuilder
     private func transferContent(_ route: MobileTransferRoute) -> some View {
         switch route {
+        case .browser:
+            BrowserShareView()
         case .send:
             SendView(
                 viewModel: model.send,
@@ -1469,6 +1473,7 @@ struct MobileConnectionFlowView: View {
 
     private func transferTitle(_ route: MobileTransferRoute) -> String {
         switch route {
+        case .browser: return AppText.localized("browser_share.title", language: language)
         case .send: return flowText(.offerFiles)
         case .receive: return flowText(.receiveFiles)
         }

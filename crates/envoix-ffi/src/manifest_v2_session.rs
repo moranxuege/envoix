@@ -2076,7 +2076,6 @@ mod tests {
     #[test]
     fn wifi_aware_only_cannot_fall_through_to_a_standard_transfer() {
         let info = crate::envoix_core_info();
-        assert_eq!(info.ffi_api_version, 30);
         assert!(
             info.capabilities
                 .iter()

@@ -1,6 +1,21 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="transfer_files_title">传输文件</string>
+    <string name="browser_share_title">通过浏览器分享</string>
+    <string name="browser_share_hint">知道链接的人都能下载所选文件。HTTP 传输未加密，请仅在可信局域网内使用。</string>
+    <string name="browser_share_address">本机 IPv4 地址</string>
+    <string name="browser_share_offline">未找到私有 IPv4 地址。请连接 Wi-Fi 后刷新。</string>
+    <string name="browser_share_refresh">刷新地址</string>
+    <string name="browser_share_start">创建下载链接</string>
+    <string name="browser_share_stop">停止分享</string>
+    <string name="browser_share_failed">未能开始分享，请检查文件和网络后重试。</string>
+    <string name="browser_share_scan">请在同一网络下扫码或打开链接。</string>
+    <string name="browser_share_expires">可在 %1$s 前发起下载</string>
+    <string name="browser_share_closing">请保持此页面打开。关闭页面或将应用切到后台会中断所有下载。</string>
+    <string name="browser_share_draining">链接已过期。保持此页面打开，已开始的下载可以继续。</string>
+    <string name="browser_share_ended">分享已结束。</string>
+    <string name="browser_share_empty">请至少选择一个文件，空文件夹不会出现在下载页。</string>
+    <string name="browser_share_copy">复制链接</string>
     <string name="choose_device_action">选择这台设备要执行的操作。</string>
     <string name="send_action_title">发送</string>
     <string name="send_action_subtitle">选择文件、文件夹或照片。</string>

@@ -176,6 +176,13 @@ impl FfiTransferJobV2 {
         Ok(())
     }
 
+    /// A browser link must never seal, cancel or persist a native send.
+    pub(crate) async fn seal_browser_selection(&self) -> Result<CanonicalTransferJob, EnvoixError> {
+        let mut selection = self.job.lock().await.clone();
+        selection.seal_for_send().map_err(op_err)?;
+        Ok(selection)
+    }
+
     pub(crate) async fn clone_sealed_job(&self) -> Result<CanonicalTransferJob, EnvoixError> {
         let job = self.job.lock().await;
         if job.sendable_manifest().is_none() {

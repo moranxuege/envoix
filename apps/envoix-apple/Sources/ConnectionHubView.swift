@@ -66,6 +66,7 @@ struct ConnectionHubView: View {
     let incomingRememberedRelationshipID: String?
     let onScanQRCode: () -> Void
     let onEnterCode: () -> Void
+    let onBrowserShare: () -> Void
     let nfcIsAvailable: Bool
     let nfcIsActive: Bool
     let onScanNFC: () -> Void
@@ -93,6 +94,16 @@ struct ConnectionHubView: View {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 16) {
                 roomInvitationCard
+                Button(action: onBrowserShare) {
+                    Label(
+                        AppText.localized("browser_share.title", language: language),
+                        systemImage: "globe"
+                    )
+                    .frame(maxWidth: .infinity, minHeight: 36)
+                }
+                .buttonStyle(.bordered)
+                .tint(Theme.accentStrong)
+                .accessibilityIdentifier("connect_browser_share")
                 identityAndVisibility
                 rememberedRoomsSection
                 nearbyHeader

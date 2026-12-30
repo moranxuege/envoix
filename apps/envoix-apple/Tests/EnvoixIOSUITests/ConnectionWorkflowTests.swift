@@ -730,11 +730,76 @@ final class ConnectionWorkflowTests: XCTestCase {
         )
     }
 
+    func testBrowserSheetReleasesOnlyItsOwnTemporaryManifestDirectory() throws {
+        let root: URL
+        let second = TransferViewModel(browserShareOnly: true)
+        let other = try XCTUnwrap(second.browserShareRoot)
+        try FileManager.default.createDirectory(at: other, withIntermediateDirectories: true)
+        do {
+            let draft = TransferViewModel(browserShareOnly: true)
+            root = try XCTUnwrap(draft.browserShareRoot)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try Data("selection".utf8).write(to: root.appendingPathComponent("sample"))
+            XCTAssertNotEqual(root, other)
+            withExtendedLifetime(draft) {}
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: other.path))
+        withExtendedLifetime(second) {}
+    }
+
+    func testForegroundBrowserShareKeepsSelectionAndRevokesOnStop() async throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let contents = Data("browser fixture".utf8)
+        try contents.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let draft = TransferViewModel(browserShareOnly: true)
+        draft.prepareManifestSelection(selectedPaths: [file.path])
+        defer { draft.cancelManifestPreparation() }
+        let deadline = Date().addingTimeInterval(5)
+        while draft.isPreparingManifest, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let id = try XCTUnwrap(draft.preparedManifestJobID)
+        let session = BrowserShareSession()
+        defer { session.stop() }
+        session.start(draft: draft, address: "127.0.0.1")
+        session.stop()
+        XCTAssertFalse(session.isActive)
+
+        session.start(draft: draft, address: "127.0.0.1")
+        let startDeadline = Date().addingTimeInterval(5)
+        while session.starting, Date() < startDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        let handle = try XCTUnwrap(session.handle)
+        XCTAssertTrue(handle.isRunning())
+        XCTAssertNotNil(QRCode.image(from: handle.url()))
+        let url = try XCTUnwrap(URL(string: handle.url() + "/d/0"))
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 5
+        let client = URLSession(configuration: config)
+        defer { client.invalidateAndCancel() }
+        let (data, response) = try await client.data(from: url)
+        XCTAssertEqual((response as? HTTPURLResponse)?.statusCode, 200)
+        XCTAssertEqual(data, contents)
+        session.stop()
+        let stopDeadline = Date().addingTimeInterval(3)
+        while handle.isRunning(), Date() < stopDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertFalse(handle.isRunning())
+        XCTAssertNil(session.handle)
+        XCTAssertEqual(draft.preparedManifestJobID, id)
+        XCTAssertTrue(draft.isManifestSelectionReady)
+    }
+
     func testLinkedCoreExposesTheExpectedRoomControlContract() {
         let info = envoixCoreInfo()
 
         XCTAssertEqual(info.ffiApiVersion, expectedCoreFFIAPIVersion)
-        XCTAssertEqual(expectedCoreFFIAPIVersion, 30)
+        XCTAssertEqual(expectedCoreFFIAPIVersion, 31)
+        XCTAssertTrue(info.capabilities.contains("foreground_web_share_v1"))
         XCTAssertTrue(info.capabilities.contains(expectedWifiAwareOnlyCapability))
         XCTAssertTrue(info.capabilities.contains(expectedRoomControlCoreCapability))
         XCTAssertEqual(expectedRoomControlCoreCapability, "foreground_room_control_v5")

@@ -1,6 +1,6 @@
 import EnvoixCore
 
-let expectedCoreFFIAPIVersion: UInt32 = 30
+let expectedCoreFFIAPIVersion: UInt32 = 31
 let expectedApplicationBindingVersion: UInt32 = 1
 let expectedApplicationContractVersion: UInt16 = 6
 let expectedAgentProtocolVersion: UInt16 = 16

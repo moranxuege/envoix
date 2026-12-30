@@ -11,6 +11,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -81,6 +82,7 @@ internal fun ConnectionHubScreen(
     var scannerOpen by remember { mutableStateOf(false) }
     var codeDialogOpen by remember { mutableStateOf(false) }
     var identityDialogOpen by remember { mutableStateOf(false) }
+    var browserShareOpen by remember { mutableStateOf(false) }
     var visibilityDialogOpen by remember { mutableStateOf(false) }
     var nfcDialogOpen by remember { mutableStateOf(false) }
     var wifiAwareDialogOpen by remember { mutableStateOf(false) }
@@ -142,6 +144,14 @@ internal fun ConnectionHubScreen(
                     onEndWaiting = onEndWaitingRoom,
                     onReturnToRoom = onReturnToRoom,
                 )
+            }
+            item {
+                OutlinedButton(
+                    onClick = { browserShareOpen = true },
+                    modifier = Modifier.fillMaxWidth().testTag("connect_browser_share"),
+                ) {
+                    Text(appString(R.string.browser_share_title))
+                }
             }
             item {
                 NearbyIdentityRow(
@@ -230,6 +240,12 @@ internal fun ConnectionHubScreen(
         }
     }
 
+    if (browserShareOpen) {
+        BrowserShareSheet(
+            onExternalActivityChanged = onExternalActivityChanged,
+            onDismiss = { browserShareOpen = false },
+        )
+    }
     if (scannerOpen) {
         FullScreenScanner(
             onScanned = {

@@ -123,7 +123,7 @@ class TypedApplicationEngineTest {
     // test does, so raising the core version fails this suite first.
     @Test
     fun `expected binding versions match the current core contract`() {
-        assertEquals(30u, EXPECTED_FFI_API_VERSION)
+        assertEquals(31u, EXPECTED_FFI_API_VERSION)
         assertEquals(1u, EXPECTED_APPLICATION_BINDING_VERSION)
         assertEquals(6.toUShort(), EXPECTED_APPLICATION_CONTRACT_VERSION)
     }

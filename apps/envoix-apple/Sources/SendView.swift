@@ -37,6 +37,8 @@ struct SendView: View {
     @Environment(\.appLanguage) private var uiLanguage
     @EnvironmentObject private var model: AppModel
     @ObservedObject var viewModel: TransferViewModel
+    private var browserShareOnly: Bool { viewModel.browserShareRoot != nil }
+    @StateObject private var browserShare = BrowserShareSession()
     @State private var selectedItems: [URL]
     @State private var token = ""
     @AppStorage("envoix.concurrentTransfers") private var concurrentTransfers = true
@@ -136,7 +138,9 @@ struct SendView: View {
         VStack(spacing: 0) {
             scrollContent
         }
-        .safeAreaInset(edge: .bottom) { bottomActionBar }
+        .safeAreaInset(edge: .bottom) {
+            if !browserShareOnly { bottomActionBar }
+        }
         .sheet(isPresented: $isQRScannerPresented) {
             QRCodeScannerSheet(language: uiLanguage) { value in
                 handleScannedInvite(value)
@@ -203,9 +207,11 @@ struct SendView: View {
         #else
         VStack(spacing: 0) {
             scrollContent
-            footerMessage
-            primaryButton
-                .padding(.top, 12)
+            if !browserShareOnly {
+                footerMessage
+                primaryButton
+                    .padding(.top, 12)
+            }
         }
         .onAppear(perform: adoptSharedSelectionIfAvailable)
         .onAppear(perform: applyInitialPairingInputIfNeeded)
@@ -232,19 +238,33 @@ struct SendView: View {
                     )
                 }
                 #endif
-                fileSection
-                if roomControlOffer == nil && rememberedRoomRelationshipID == nil {
-                    connectionSection
+                if !browserShare.isActive {
+                    fileSection
+                } else if let summary = viewModel.preparedInventorySummary {
+                    Text(preparedInventorySummaryText(summary))
+                        .font(.footnote.monospacedDigit())
+                        .foregroundStyle(Theme.muted)
                 }
-                #if os(iOS)
-                if SendSelectionPresentationPolicy.showsTransferStatus(
-                    hasTransferActivity: viewModel.transferActivity != nil
-                ) {
+                if browserShareOnly {
+                    BrowserSharePanel(
+                        session: browserShare,
+                        draft: viewModel,
+                        isImporting: isPhotoImporting
+                    )
+                } else {
+                    if roomControlOffer == nil && rememberedRoomRelationshipID == nil {
+                        connectionSection
+                    }
+                    #if os(iOS)
+                    if SendSelectionPresentationPolicy.showsTransferStatus(
+                        hasTransferActivity: viewModel.transferActivity != nil
+                    ) {
+                        TransferStatusView(viewModel: viewModel)
+                    }
+                    #else
                     TransferStatusView(viewModel: viewModel)
+                    #endif
                 }
-                #else
-                TransferStatusView(viewModel: viewModel)
-                #endif
             }
             .padding(.vertical, 12)
             #if os(iOS)
@@ -253,6 +273,15 @@ struct SendView: View {
         }
         .accessibilityIdentifier("send_content_scroll")
         .onAppear { refreshPairingInviteIfNeeded() }
+        .onDisappear {
+            guard browserShareOnly else { return }
+            browserShare.stop()
+            #if os(iOS)
+            guard !externalActivityLeaseHeld else { return }
+            #endif
+            viewModel.cancelManifestPreparation()
+            try? (selectedSourceAccess as? ShareDraftLease)?.discard()
+        }
         .onChange(of: mode) { newMode in
             if newMode == .room {
                 refreshPairingInviteIfNeeded()
@@ -1234,7 +1263,8 @@ struct SendView: View {
     }
 
     private func refreshPairingInviteIfNeeded() {
-        guard roomControlOffer == nil,
+        guard !browserShareOnly,
+              roomControlOffer == nil,
               rememberedRoomRelationshipID == nil,
               mode == .room,
               pairingInvite == nil else {
@@ -1244,7 +1274,8 @@ struct SendView: View {
     }
 
     private func refreshPairingInviteForSettingsChange() {
-        guard roomControlOffer == nil,
+        guard !browserShareOnly,
+              roomControlOffer == nil,
               rememberedRoomRelationshipID == nil,
               mode == .room,
               !viewModel.isBusy else {
@@ -1315,7 +1346,8 @@ struct SendView: View {
     }
 
     private var selectionMutationDisabled: Bool {
-        viewModel.isBusy ||
+        browserShare.isActive ||
+            viewModel.isBusy ||
             viewModel.isPreparingManifest ||
             isPhotoImporting ||
             isQueueingRememberedRoom ||
@@ -1559,7 +1591,7 @@ struct SendView: View {
     #endif
 
     private func adoptSharedSelectionIfAvailable() {
-        guard !selectionMutationDisabled,
+        guard !browserShareOnly, !selectionMutationDisabled,
               let selection = model.pendingSendSelection else { return }
         if selection.id == selectedPendingSelectionID {
             model.consumePendingSendSelection(id: selection.id)

@@ -1589,6 +1589,7 @@ dependencies = [
  "envoix-rendezvous-iroh",
  "envoix-types",
  "getrandom 0.3.4",
+ "if-addrs",
  "jni 0.21.1",
  "ndk-context",
  "serde",

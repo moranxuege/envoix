@@ -55,8 +55,20 @@ requests.
 
 ## Download in a browser
 
-Use a trusted local network. Choose the sending device's private IPv4 address
-and keep the command open. To preview on the same device, use `127.0.0.1`.
+On Android, iOS or macOS, choose **Share in a browser** on the connection
+screen. Select files or folders and the private IPv4 address reachable from
+the receiving device. Tap **Create download link** to show a QR code and URL.
+Keep the sheet open. Stopping the share, dismissing the sheet or putting the
+mobile app in the background cancels all downloads. Reopening the app never
+restarts a link. Browser selections are independent of queued Room sends.
+
+Android stages the selected provider files in a temporary app cache without
+taking a lasting URI grant. Allow enough free space for those copies. Apple
+uses the selected file URLs or an imported Photos draft. Closing the sheet
+releases its temporary files and leaves originals alone.
+
+For the CLI, choose the sending device's private IPv4 address and keep the
+command open. To preview on the same device, use `127.0.0.1`.
 
 ```sh
 envoix share --bind 192.168.1.8 --port 8080 report.pdf photos/
@@ -69,6 +81,7 @@ listener and stops all downloads immediately. No Agent or cloud upload is
 involved.
 
 **Anyone with the link can read the selected files.** HTTP is unencrypted.
+Use a trusted local network with device-to-device traffic enabled.
 Keep the URL private and do not forward the port. Use the native transfer
 flow for authenticated peers, private content and delivery proofs.
 

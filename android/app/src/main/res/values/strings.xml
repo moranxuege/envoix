@@ -2,6 +2,21 @@
 <resources>
     <string name="app_name" translatable="false">Envoix</string>
     <string name="transfer_files_title">Transfer files</string>
+    <string name="browser_share_title">Share in a browser</string>
+    <string name="browser_share_hint">Anyone with the link can download these files over unencrypted HTTP. Use a trusted local network.</string>
+    <string name="browser_share_address">Local IPv4 address</string>
+    <string name="browser_share_offline">No private IPv4 address found. Connect to Wi-Fi and refresh.</string>
+    <string name="browser_share_refresh">Refresh addresses</string>
+    <string name="browser_share_start">Create download link</string>
+    <string name="browser_share_stop">Stop sharing</string>
+    <string name="browser_share_failed">Could not start sharing. Check the files and network, then try again.</string>
+    <string name="browser_share_scan">Scan or open the link on the same network.</string>
+    <string name="browser_share_expires">New downloads until %1$s</string>
+    <string name="browser_share_closing">Keep this screen open. Closing it or sending the app to the background stops all downloads.</string>
+    <string name="browser_share_draining">The link has expired. Active downloads can finish while this screen stays open.</string>
+    <string name="browser_share_ended">Sharing has ended.</string>
+    <string name="browser_share_empty">Select at least one file. Empty folders are omitted.</string>
+    <string name="browser_share_copy">Copy link</string>
     <string name="choose_device_action">Choose what this device will do.</string>
     <string name="send_action_title">Send</string>
     <string name="send_action_subtitle">Choose files, folders, or photos.</string>

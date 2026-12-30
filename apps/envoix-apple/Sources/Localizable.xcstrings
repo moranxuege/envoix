@@ -280,6 +280,96 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "分享" } }
       }
     },
+    "browser_share.address" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Local IPv4 address" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "本机 IPv4 地址" } }
+      }
+    },
+    "browser_share.choose" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Choose an address" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请选择地址" } }
+      }
+    },
+    "browser_share.closing" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Keep this screen open. Closing it or sending the app to the background stops all downloads." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请保持此页面打开。关闭页面或将应用切到后台会中断所有下载。" } }
+      }
+    },
+    "browser_share.draining" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "The link has expired. Active downloads can finish while this screen stays open." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "链接已过期。保持此页面打开，已开始的下载可以继续。" } }
+      }
+    },
+    "browser_share.empty" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Select at least one file. Empty folders are omitted." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请至少选择一个文件，空文件夹不会出现在下载页。" } }
+      }
+    },
+    "browser_share.ended" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Sharing has ended." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "分享已结束。" } }
+      }
+    },
+    "browser_share.expires" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "New downloads until %@" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "可在 %@ 前发起下载" } }
+      }
+    },
+    "browser_share.failed" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Could not start sharing. Check the files and network, then try again." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "未能开始分享，请检查文件和网络后重试。" } }
+      }
+    },
+    "browser_share.hint" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Anyone with the link can download these files over unencrypted HTTP. Use a trusted local network." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "知道链接的人都能下载所选文件。HTTP 传输未加密，请仅在可信局域网内使用。" } }
+      }
+    },
+    "browser_share.offline" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "No private IPv4 address found. Connect to Wi-Fi and refresh." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "未找到私有 IPv4 地址。请连接 Wi-Fi 后刷新。" } }
+      }
+    },
+    "browser_share.refresh" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Refresh addresses" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "刷新地址" } }
+      }
+    },
+    "browser_share.scan" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Scan or open the link on the same network." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "请在同一网络下扫码或打开链接。" } }
+      }
+    },
+    "browser_share.start" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Create download link" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "创建下载链接" } }
+      }
+    },
+    "browser_share.stop" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Stop sharing" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "停止分享" } }
+      }
+    },
+    "browser_share.title" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Share in a browser" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "通过浏览器分享" } }
+      }
+    },
     "connection.devices.drop_failed" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Envoix could not read every dropped item." } },

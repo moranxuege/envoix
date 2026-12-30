@@ -37,10 +37,12 @@ mod nearby_invite;
 pub use nearby_invite::*;
 mod room_control;
 pub use room_control::*;
+mod web_share;
+pub use web_share::*;
 #[cfg(feature = "android-jni")]
 mod android_jni;
 
-const ENVOIX_FFI_API_VERSION: u32 = 30;
+const ENVOIX_FFI_API_VERSION: u32 = 31;
 
 static FFI_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CREATED_INVITATIONS: OnceLock<Mutex<HashMap<(String, TransferRole), PeerSource>>> =
@@ -532,6 +534,7 @@ pub fn envoix_core_info() -> FfiCoreInfo {
         core_version: env!("CARGO_PKG_VERSION").to_string(),
         capabilities: vec![
             "canonical_transfer_job_v2".into(),
+            "foreground_web_share_v1".into(),
             "typed_staged_provider_job_v1".into(),
             "manifest_v2_session".into(),
             "paged_transfer_inventory_v2".into(),

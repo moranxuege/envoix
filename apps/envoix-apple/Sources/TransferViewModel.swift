@@ -725,8 +725,26 @@ final class TransferViewModel: ObservableObject {
     private static let activeReceiveSessionFileName = "active-receive.json"
     private let rememberedStore: RememberedPeerStoring
 
-    init(rememberedStore: RememberedPeerStoring = RememberedPeerStore.shared) {
+    // A browser sheet owns only this unique temporary tree. In-flight
+    // preparation holds the model until its final write has completed.
+    let browserShareRoot: URL?
+
+    init(
+        rememberedStore: RememberedPeerStoring = RememberedPeerStore.shared,
+        browserShareOnly: Bool = false
+    ) {
         self.rememberedStore = rememberedStore
+        browserShareRoot = browserShareOnly
+            ? FileManager.default.temporaryDirectory.appendingPathComponent(
+                "envoix-browser-\(UUID().uuidString)", isDirectory: true
+            )
+            : nil
+    }
+
+    deinit {
+        if let browserShareRoot {
+            try? FileManager.default.removeItem(at: browserShareRoot)
+        }
     }
 
     private struct PreparedSelection {
@@ -896,6 +914,15 @@ final class TransferViewModel: ObservableObject {
         )
     }
 
+    func startBrowserShare(address: String) async throws -> FfiWebShareV2 {
+        guard browserShareRoot != nil, !isBusy, isManifestSelectionReady,
+              let selection = preparedSelection,
+              (preparedInventorySummary?.fileCount ?? 0) > 0 else {
+            throw RuntimeSettingsError(workflowText(.sourceDecisionRequired))
+        }
+        return try await startWebShareV2(job: selection.job, bindAddress: address)
+    }
+
     func prepareManifestSelection(selectedPaths: [String], sourceAccess: AnyObject? = nil) {
         let paths = normalizedPaths(selectedPaths)
         guard !paths.isEmpty, nativeSendOperationActivityID == nil else { return }
@@ -913,7 +940,9 @@ final class TransferViewModel: ObservableObject {
             return
         }
         preparationTask?.cancel()
-        if let old = preparedSelection?.job { Task { _ = try? await old.cancelJob() } }
+        if browserShareRoot == nil, let old = preparedSelection?.job {
+            Task { _ = try? await old.cancelJob() }
+        }
         preparedSelection = nil
         preparedManifestSourcePaths = []
         preparedInventorySummary = nil
@@ -1121,7 +1150,9 @@ final class TransferViewModel: ObservableObject {
         operationID = UUID()
         preparationTask?.cancel()
         preparationTask = nil
-        if let job = preparedSelection?.job { Task { _ = try? await job.cancelJob() } }
+        if browserShareRoot == nil, let job = preparedSelection?.job {
+            Task { _ = try? await job.cancelJob() }
+        }
         preparedSelection = nil
         preparedManifestSourcePaths = []
         preparedInventorySummary = nil
@@ -2930,6 +2961,7 @@ final class TransferViewModel: ObservableObject {
     }
 
     private func manifestRootDirectory() throws -> URL {
+        if let browserShareRoot { return browserShareRoot }
         guard let support = FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask

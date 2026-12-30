@@ -6,7 +6,7 @@ Status: normative for M5 and later platform migrations.
 
 The native library exposes two independent versions:
 
-- UniFFI API `25` identifies the complete native symbol/type surface;
+- UniFFI API `31` identifies the complete native symbol/type surface.
 - application binding `1` projects application contract `6`.
 
 Callers must check both `envoixCoreInfo()` and
@@ -107,6 +107,16 @@ The authenticated Room broker remains reachable over the usual network,
 while the file endpoint binds no IP or relay transports. A strict request
 cannot be retried on a standard file route. Existing path policies and the
 Room wire format are unchanged.
+
+FFI API 31 adds `foreground_web_share_v1`. After the user chooses a private
+IPv4 address from `webShareAddresses()` and explicitly starts sharing,
+`startWebShareV2(job, bindAddress)` seals an in-memory copy of a ready
+selection. Keep the source grants alive while the handle is running.
+`FfiWebShareV2.url()` is a temporary bearer secret for unencrypted LAN HTTP.
+Never log or persist it. After `expiresUnixMs()` new requests are refused,
+while existing downloads may finish. Call `stop()` on dismissal or background
+and release the handle. Dropping it also cancels active downloads. This
+operation creates no Room, peer trust, Agent work or durable send.
 
 `FfiApplicationEngine` owns one ordered application snapshot. Its no-argument
 constructor is limited to contract tests and transient previews; product hosts

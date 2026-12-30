@@ -112,6 +112,10 @@ impl WebShare {
         })
     }
 
+    pub fn expires_at(&self) -> SystemTime {
+        self.state.wall_expiry
+    }
+
     /// A temporary bearer URL. Display it only to the sender.
     pub fn url(&self) -> String {
         format!("http://{}{}", self.state.authority, self.state.prefix)
