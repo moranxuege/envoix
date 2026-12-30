@@ -1,5 +1,9 @@
 package dev.envoix.app.ui
 
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.ViewModelStore
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.envoix.app.CreatedInvite
 import dev.envoix.app.ParsedInvite
 import dev.envoix.app.R
@@ -39,6 +43,25 @@ class ConnectionWorkflowViewModelTest {
     @After
     fun resetMainDispatcher() {
         Dispatchers.resetMain()
+    }
+
+    @Test
+    fun `clearing a workflow releases its picker even without a result callback`() {
+        val store = ViewModelStore()
+        var linksWanted = false
+        val factory =
+            viewModelFactory {
+                initializer { ConnectionWorkflowViewModel(rememberedLinkDemand = { linksWanted = it }) }
+            }
+        val workflow = ViewModelProvider(store, factory)[ConnectionWorkflowViewModel::class.java]
+        workflow.setForeground(true)
+        workflow.setExternalActivityActive(true)
+        workflow.setForeground(false)
+        assertTrue(linksWanted)
+        store.clear()
+        assertFalse(linksWanted)
+        workflow.setExternalActivityActive(true)
+        assertFalse(linksWanted)
     }
 
     @Test

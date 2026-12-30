@@ -92,8 +92,8 @@ internal class RememberedRoomConnectionManager private constructor(
     private val activeAttempts = mutableSetOf<AttemptKey>()
     private val lastAttemptEndElapsedMs = mutableMapOf<AttemptKey, Long>()
     private var nextConnectorStartElapsedMs = 0L
-    private var foreground = false
-    private var externalActivityLeases = 0
+    private val linkOwners = mutableSetOf<Any>()
+    private val forgetting = mutableSetOf<String>()
 
     init {
         scope.launch {
@@ -103,48 +103,28 @@ internal class RememberedRoomConnectionManager private constructor(
         }
     }
 
-    fun setForeground(value: Boolean) {
-        scope.launch {
-            if (foreground == value) return@launch
-            val wasRunning = shouldRunLinks()
-            foreground = value
-            updateLinkRuntime(wasRunning)
-        }
-    }
-
-    /**
-     * File and folder pickers temporarily stop the Activity, but they are part
-     * of the room workflow. Keep authenticated links alive until their result
-     * callback releases this lease.
-     */
-    fun setExternalActivityActive(active: Boolean) {
-        scope.launch {
-            val wasRunning = shouldRunLinks()
-            externalActivityLeases =
-                if (active) {
-                    externalActivityLeases + 1
+    // Each retained workflow keeps its links active while a picker covers
+    // the window. Store only its token so rotation never retains an Activity.
+    fun linkDemand(): (Boolean) -> Unit {
+        val owner = Any()
+        return { active ->
+            scope.launch {
+                val wasRunning = shouldRunLinks()
+                if (active) linkOwners.add(owner) else linkOwners.remove(owner)
+                if (wasRunning == shouldRunLinks()) return@launch
+                if (shouldRunLinks()) {
+                    reconcile()
                 } else {
-                    (externalActivityLeases - 1).coerceAtLeast(0)
+                    for (link in links.values.toList()) {
+                        if (shouldRunLinks()) break
+                        link.stop()
+                    }
                 }
-            updateLinkRuntime(wasRunning)
+            }
         }
     }
 
-    private suspend fun updateLinkRuntime(wasRunning: Boolean) {
-        val isRunning = shouldRunLinks()
-        if (wasRunning == isRunning) return
-        if (isRunning) {
-            reconcile()
-        } else {
-            links.values.forEach { it.stop() }
-        }
-    }
-
-    private fun shouldRunLinks(): Boolean =
-        shouldKeepRememberedRoomLinks(
-            foreground = foreground,
-            externalActivityLeases = externalActivityLeases,
-        )
+    private fun shouldRunLinks(): Boolean = linkOwners.isNotEmpty()
 
     fun setRoomOpen(
         relationshipId: String,
@@ -215,34 +195,25 @@ internal class RememberedRoomConnectionManager private constructor(
         }
     }
 
-    /**
-     * Stops the native control task before deleting its protected credential.
-     *
-     * The whole handoff runs on the manager's serial dispatcher, so reconcile
-     * cannot restart the relationship between native shutdown and the store
-     * deletion. If either step fails, the saved relationship is left intact
-     * and normal foreground reconciliation resumes it.
-     */
+    // Waiting for the gateway to close suspends this coroutine. Prevent a
+    // concurrent refresh from restarting the link until deletion settles.
     suspend fun forgetRelationship(relationshipId: String) {
         val completion = CompletableDeferred<Result<Unit>>()
         val job =
             scope.launch {
-                val hadQueuedWork = queuedWorkRelationships.remove(relationshipId)
-                val link = links[relationshipId]
+                if (!forgetting.add(relationshipId)) {
+                    completion.complete(Result.failure(IllegalStateException("This room is already being forgotten.")))
+                    return@launch
+                }
                 val result =
                     runCatching {
-                        link?.stopForDeletion()
+                        links[relationshipId]?.stopForDeletion()
                         store.delete(relationshipId)
-                        links.remove(relationshipId)
-                        publish(relationshipId, null)
+                        retireLink(relationshipId)
                     }
-                if (result.isFailure) {
-                    if (hadQueuedWork) queuedWorkRelationships += relationshipId
-                    if (shouldRunLinks()) {
-                        reconcile()
-                    }
-                }
+                forgetting.remove(relationshipId)
                 completion.complete(result)
+                if (result.isFailure && shouldRunLinks()) reconcile()
             }
         try {
             completion.await().getOrThrow()
@@ -275,19 +246,24 @@ internal class RememberedRoomConnectionManager private constructor(
         }
     }
 
+    private suspend fun retireLink(relationshipId: String) {
+        links.remove(relationshipId)?.retire()
+        queuedWorkRelationships.remove(relationshipId)
+        schedulerLock.withLock {
+            lastAttemptEndElapsedMs.keys.removeAll { it.relationshipId == relationshipId }
+        }
+        publish(relationshipId, null)
+    }
+
     private suspend fun reconcile() {
         val peers =
             runCatching { store.peers() }
                 .getOrElse { return }
         val liveIds = peers.mapTo(mutableSetOf()) { it.relationshipId }
-        links.keys
-            .filterNot(liveIds::contains)
-            .forEach { relationshipId ->
-                links.remove(relationshipId)?.stop()
-                queuedWorkRelationships.remove(relationshipId)
-                publish(relationshipId, null)
-            }
+        links.keys.filterNot(liveIds::contains).forEach { retireLink(it) }
         peers.forEach { peer ->
+            if (!shouldRunLinks()) return
+            if (peer.relationshipId in forgetting) return@forEach
             val link =
                 links.getOrPut(peer.relationshipId) {
                     RoomLink(peer.relationshipId)
@@ -416,14 +392,23 @@ internal class RememberedRoomConnectionManager private constructor(
         private var selectedCollisionFlipAvailable = false
         private var stopCompletion: CompletableDeferred<Unit>? = null
 
-        init {
+        private val eventCollector =
             scope.launch {
                 gateway.events.collect(::handle)
+            }
+
+        suspend fun retire() {
+            // A terminal event must still release the credential and attempt slot.
+            val terminal = beginStop(RoomCloseReason.UserEnded)
+            if (terminal == null) {
+                eventCollector.cancel()
+            } else {
+                terminal.invokeOnCompletion { eventCollector.cancel() }
             }
         }
 
         fun start() {
-            if (desired) return
+            if (desired || !shouldRunLinks() || relationshipId in forgetting || links[relationshipId] !== this) return
             desired = true
             needsAttention = false
             nextRole =
@@ -454,15 +439,6 @@ internal class RememberedRoomConnectionManager private constructor(
                         } ?: false
                     )
             if (!stopped) {
-                // A rejected/delayed close still owns the protected
-                // credential. Resume the saved relationship and let the
-                // eventual terminal callback release its lease.
-                if (!connected && !gatewayStarted) {
-                    desired = false
-                    start()
-                } else {
-                    desired = true
-                }
                 throw IllegalStateException(
                     "The room is still active. Wait for its transfer or connection to close, then try again.",
                 )
@@ -633,13 +609,13 @@ internal class RememberedRoomConnectionManager private constructor(
                             attention(error.message ?: "Room scheduler is unavailable")
                             return@launch
                         }
+                    attemptJob = null
                     if (acquired == null) {
                         releaseRelationshipLease()
                         scheduleAttempt(DEDUPLICATION_RETRY_MS)
                         return@launch
                     }
                     lease = acquired
-                    attemptJob = null
                     if (!desired || connected || needsAttention || role != nextRole) {
                         releaseCurrentLease()
                         scheduleAttempt(roleSwitchJitter())

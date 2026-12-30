@@ -24,6 +24,8 @@ import androidx.core.content.IntentCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewmodel.viewModelFactory
 import dev.envoix.app.discovery.BleVerificationInvitation
 import dev.envoix.app.discovery.DiscoveryMode
 import dev.envoix.app.discovery.DiscoveryPermissions
@@ -63,7 +65,13 @@ import kotlinx.coroutines.launch
 class MainActivity : ComponentActivity() {
     private val vm: TransferViewModel by viewModels()
     private val discoveryVm: DiscoveryViewModel by viewModels()
-    private val workflowVm: ConnectionWorkflowViewModel by viewModels()
+    private val workflowVm: ConnectionWorkflowViewModel by viewModels {
+        viewModelFactory {
+            initializer {
+                ConnectionWorkflowViewModel(rememberedLinkDemand = rememberedRoomConnections.linkDemand())
+            }
+        }
+    }
     private val rememberedRoomsVm: RememberedRoomsViewModel by viewModels()
     private val settingsDiagnosticsVm: SettingsDiagnosticsViewModel by viewModels()
     private val transferSourcePreparation by lazy {
@@ -583,7 +591,6 @@ class MainActivity : ComponentActivity() {
         workflowVm.setForeground(true)
         discoveryVm.setForeground(true)
         rememberedRoomsVm.refreshOutbox()
-        rememberedRoomConnections.setForeground(true)
     }
 
     override fun onResume() {
@@ -712,7 +719,6 @@ class MainActivity : ComponentActivity() {
             nfcInvitationController.stop()
             workflowVm.setForeground(false)
             discoveryVm.setForeground(false)
-            rememberedRoomConnections.setForeground(false)
         }
         super.onStop()
     }
@@ -795,7 +801,6 @@ class MainActivity : ComponentActivity() {
 
     private fun setExternalActivityActive(active: Boolean) {
         workflowVm.setExternalActivityActive(active)
-        rememberedRoomConnections.setExternalActivityActive(active)
     }
 
     /** Open a received file (a Downloads content Uri) in whatever app handles it. */

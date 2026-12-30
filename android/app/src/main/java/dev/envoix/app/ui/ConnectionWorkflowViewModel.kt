@@ -31,6 +31,7 @@ internal class ConnectionWorkflowViewModel(
     clockEpochMs: () -> Long = System::currentTimeMillis,
     private val invitationActivityReference: (String, String, Boolean) -> String =
         InviteCodec::activityReference,
+    private var rememberedLinkDemand: (Boolean) -> Unit = {},
 ) : ViewModel() {
     private val _uiState = MutableStateFlow(ConnectionWorkflowUiState())
     val uiState: StateFlow<ConnectionWorkflowUiState> = _uiState.asStateFlow()
@@ -621,6 +622,7 @@ internal class ConnectionWorkflowViewModel(
 
     fun setForeground(foreground: Boolean) {
         this.foreground = foreground
+        updateRememberedLinkDemand()
         if (foreground) return
         // The authenticated room survives backgrounding, but its invitation is
         // still a secret and must not remain visible in task snapshots or
@@ -629,12 +631,14 @@ internal class ConnectionWorkflowViewModel(
     }
 
     fun setExternalActivityActive(active: Boolean) {
-        if (active) {
-            externalActivityLeases += 1
-            return
-        }
-        externalActivityLeases = (externalActivityLeases - 1).coerceAtLeast(0)
+        externalActivityLeases =
+            if (active) externalActivityLeases + 1 else (externalActivityLeases - 1).coerceAtLeast(0)
+        updateRememberedLinkDemand()
         if (externalActivityLeases == 0 && !foreground) controlWorkflow.setInviteRevealed(false)
+    }
+
+    private fun updateRememberedLinkDemand() {
+        rememberedLinkDemand(shouldKeepRememberedRoomLinks(foreground, externalActivityLeases))
     }
 
     fun acceptIncomingOffer(
@@ -884,6 +888,9 @@ internal class ConnectionWorkflowViewModel(
     }
 
     override fun onCleared() {
+        // Finishing the task can discard an outstanding picker result.
+        rememberedLinkDemand(false)
+        rememberedLinkDemand = {}
         controlWorkflow.stop()
         super.onCleared()
     }
