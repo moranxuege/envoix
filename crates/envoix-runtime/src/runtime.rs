@@ -719,18 +719,10 @@ struct ActivePathCleanup {
     direction: TransferDirection,
 }
 
+#[must_use = "retain this guard for the lifetime of the transfer"]
 struct LiveTelemetryCleanup {
     runtime: Arc<AgentRuntime>,
     transfer_id: String,
-}
-
-impl LiveTelemetryCleanup {
-    fn new(runtime: Arc<AgentRuntime>, transfer_id: impl Into<String>) -> Self {
-        Self {
-            runtime,
-            transfer_id: transfer_id.into(),
-        }
-    }
 }
 
 impl Drop for LiveTelemetryCleanup {
@@ -742,6 +734,72 @@ impl Drop for LiveTelemetryCleanup {
                 "live Transfer telemetry could not be cleared"
             );
         }
+    }
+}
+
+struct OutgoingAttempt {
+    runtime: Arc<AgentRuntime>,
+    transfer_id: TransferId,
+    cancel: TransferCancelToken,
+}
+
+impl OutgoingAttempt {
+    fn start(runtime: &Arc<AgentRuntime>, transfer: &Transfer) -> Result<Self> {
+        // Use the same lock order as expiry. A busy peer must leave the next job
+        // queued, and cancellation must see the owner as soon as the job starts.
+        let mut active = lock(&runtime.active_outgoing)?;
+        let relationship_id = transfer.relationship_id.as_str();
+        if active
+            .values()
+            .any(|value| value.relationship_id == relationship_id)
+        {
+            bail!("remembered device already has an active outgoing Transfer");
+        }
+        lock(&runtime.store)?.start_outgoing_transfer(&transfer.id)?;
+        let cancel = TransferCancelToken::new();
+        active.insert(
+            transfer.id.to_string(),
+            ActiveOutgoingTransfer {
+                relationship_id: relationship_id.to_owned(),
+                cancel: cancel.clone(),
+            },
+        );
+        Ok(Self {
+            runtime: runtime.clone(),
+            transfer_id: transfer.id.clone(),
+            cancel,
+        })
+    }
+}
+
+impl Drop for OutgoingAttempt {
+    fn drop(&mut self) {
+        // A cancel or revocation can arrive after settlement but before the
+        // reader stops. Hand back the slot together with the latest state.
+        let slots = || lock_or_log(&self.runtime.active_outgoing, "active outgoing");
+        let Some(mut active) = slots() else {
+            return;
+        };
+        let finished =
+            lock_or_log(&self.runtime.store, "outgoing transfer store").and_then(|store| {
+                store
+                    .engine_snapshot_ref()
+                    .transfers
+                    .get(&self.transfer_id)
+                    .filter(|transfer| outbox::finished(transfer))
+                    .cloned()
+            });
+        if let Some(transfer) = finished {
+            // Keep this transfer registered but let other devices use the map
+            // during filesystem I/O.
+            drop(active);
+            outbox::release(&self.runtime, &transfer);
+            let Some(remaining) = slots() else {
+                return;
+            };
+            active = remaining;
+        }
+        active.remove(self.transfer_id.as_str());
     }
 }
 
@@ -997,14 +1055,14 @@ impl AgentRuntime {
     }
 
     fn start_transfer_telemetry(
-        &self,
+        self: &Arc<Self>,
         transfer_id: String,
         relationship_id: String,
         direction: TransferDirection,
         content: TransferContentSummary,
         transferred_bytes: u64,
         total_bytes: u64,
-    ) -> Result<()> {
+    ) -> Result<LiveTelemetryCleanup> {
         let now = Instant::now();
         let mut telemetry = lock(&self.telemetry)?;
         if telemetry.contains_key(&transfer_id) {
@@ -1028,7 +1086,12 @@ impl AgentRuntime {
             ),
         );
         drop(telemetry);
-        record_agent_event(self, AgentEvent::TransferTelemetryChanged { transfer_id })
+        let cleanup = LiveTelemetryCleanup {
+            runtime: self.clone(),
+            transfer_id: transfer_id.clone(),
+        };
+        record_agent_event(self, AgentEvent::TransferTelemetryChanged { transfer_id })?;
+        Ok(cleanup)
     }
 
     fn set_transfer_phase(&self, transfer_id: &str, phase: AgentTransferPhase) -> Result<()> {
@@ -3889,63 +3952,39 @@ fn start_outgoing_transfer(
     if outbox::expire(runtime, &outgoing.transfer, SystemTime::now())? {
         bail!("outgoing Transfer expired while awaiting acceptance");
     }
-    let transfer_id = outgoing.transfer.id.clone();
-    lock(&runtime.store)?.start_outgoing_transfer(&transfer_id)?;
+    let attempt = OutgoingAttempt::start(runtime, &outgoing.transfer)?;
+    let transfer_id = attempt.transfer_id.to_string();
     record_agent_event(
         runtime,
         AgentEvent::TransferChanged {
-            transfer_id: transfer_id.to_string(),
+            transfer_id: transfer_id.clone(),
         },
     )?;
-    let cancel = TransferCancelToken::new();
-    {
-        let mut active = lock(&runtime.active_outgoing)?;
-        if active
-            .values()
-            .any(|value| value.relationship_id == outgoing.transfer.relationship_id.as_str())
-        {
-            bail!("remembered device already has an active outgoing Transfer");
-        }
-        active.insert(
-            transfer_id.to_string(),
-            ActiveOutgoingTransfer {
-                relationship_id: outgoing.transfer.relationship_id.to_string(),
-                cancel: cancel.clone(),
-            },
-        );
-    }
-    if let Err(error) = runtime.start_transfer_telemetry(
-        transfer_id.to_string(),
+    let telemetry = runtime.start_transfer_telemetry(
+        transfer_id,
         outgoing.transfer.relationship_id.to_string(),
         TransferDirection::Send,
         TransferContentSummary::from(&outgoing.offer),
         outgoing.transfer.transferred_bytes,
         outgoing.transfer.total_bytes,
-    ) {
-        lock(&runtime.active_outgoing)?.remove(transfer_id.as_str());
-        return Err(error);
-    }
-    let task_runtime = runtime.clone();
-    if let Err(error) = spawn_background_task(runtime, async move {
-        run_outgoing_transfer(task_runtime, session, outgoing, cancel).await;
-    }) {
-        lock(&runtime.active_outgoing)?.remove(transfer_id.as_str());
-        runtime.clear_transfer_telemetry(transfer_id.as_str())?;
-        return Err(error);
-    }
-    Ok(())
+    )?;
+    spawn_background_task(
+        runtime,
+        run_outgoing_transfer(attempt, session, outgoing, telemetry),
+    )
 }
 
 async fn run_outgoing_transfer(
-    runtime: Arc<AgentRuntime>,
+    attempt: OutgoingAttempt,
     session: Arc<RoomControlSession>,
     outgoing: PreparedOutgoingTransfer,
-    cancel: TransferCancelToken,
+    telemetry: LiveTelemetryCleanup,
 ) {
-    let transfer_id = outgoing.transfer.id.clone();
+    let runtime = attempt.runtime.clone();
+    let transfer_id = attempt.transfer_id.clone();
+    let cancel = attempt.cancel.clone();
     let relationship_id = outgoing.transfer.relationship_id.to_string();
-    let _telemetry_cleanup = LiveTelemetryCleanup::new(runtime.clone(), transfer_id.to_string());
-    let _path_cleanup = ActivePathCleanup::new(
+    let path = ActivePathCleanup::new(
         runtime.clone(),
         transfer_id.to_string(),
         TransferDirection::Send,
@@ -4018,16 +4057,10 @@ async fn run_outgoing_transfer(
         tracing::error!(transfer_id = %transfer_id, %error, "outgoing Transfer projection failed");
     }
 
-    if let Ok(Some(transfer)) = &settlement
-        && outbox::finished(transfer)
-    {
-        outbox::release(&runtime, transfer);
-    }
-    if let Ok(mut active) = runtime.active_outgoing.lock() {
-        active.remove(transfer_id.as_str());
-    } else {
-        tracing::error!(transfer_id = %transfer_id, "active outgoing state is poisoned");
-    }
+    // A retry can publish telemetry as soon as the outgoing slot is free.
+    drop(path);
+    drop(telemetry);
+    drop(attempt);
     let should_wake = settlement.is_ok();
     match settlement {
         Ok(Some(transfer)) => {
@@ -4070,7 +4103,7 @@ async fn receive_room_offer(
 ) -> Result<InboxItem> {
     let _incoming_cleanup =
         ActiveIncomingCleanup::register(runtime.clone(), offer.offer_id.clone())?;
-    runtime.start_transfer_telemetry(
+    let _telemetry_cleanup = runtime.start_transfer_telemetry(
         offer.offer_id.clone(),
         device_id.to_string(),
         TransferDirection::Receive,
@@ -4078,7 +4111,6 @@ async fn receive_room_offer(
         0,
         offer.total_bytes,
     )?;
-    let _telemetry_cleanup = LiveTelemetryCleanup::new(runtime.clone(), offer.offer_id.clone());
     let bootstrap = api::parse_invitation_for_role(
         &offer.transfer_invite,
         TransferRole::Receiver,
@@ -5753,6 +5785,48 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn outgoing_attempt_reserves_a_slot_before_starting_the_next_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let runtime = EnvoixRuntime::open_desktop(&state, &state.join("settings"), "test").unwrap();
+        let peer = pair_for_queue(&runtime, "Tablet");
+        let source = directory.path().join("file.txt");
+        fs::write(&source, b"queued").unwrap();
+        let first = enqueue_for_test(&runtime, &peer, &source).await;
+        let next = enqueue_for_test(&runtime, &peer, &source).await;
+        let _owner = OutgoingAttempt::start(&runtime.inner, &first).unwrap();
+        assert!(OutgoingAttempt::start(&runtime.inner, &next).is_err());
+        let store = lock(&runtime.inner.store).unwrap();
+        assert_eq!(store.transfer(next.id.as_str()).unwrap(), Some(next));
+    }
+
+    #[tokio::test]
+    async fn outgoing_attempt_observes_a_cancellation_after_pause_settled() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let runtime = EnvoixRuntime::open_desktop(&state, &state.join("settings"), "test").unwrap();
+        let peer = pair_for_queue(&runtime, "Phone");
+        let source = directory.path().join("file.txt");
+        fs::write(&source, b"original").unwrap();
+        let transfer = enqueue_for_test(&runtime, &peer, &source).await;
+        let job = api::TransferJobStore::new(state.join("outbox/jobs"))
+            .job_path(agent_job_id(&transfer.content_id).unwrap());
+        let owner = OutgoingAttempt::start(&runtime.inner, &transfer).unwrap();
+        pause_agent_transfer(&runtime.inner, transfer.id.as_str()).unwrap();
+        assert!(owner.cancel.is_cancelled());
+        let settled =
+            settle_outgoing_attempt(&mut lock(&runtime.inner.store).unwrap(), &transfer.id, None)
+                .unwrap();
+        assert_eq!(settled.state, TransferState::Paused);
+        cancel_agent_transfer(&runtime.inner, transfer.id.as_str()).unwrap();
+        assert!(job.is_file() && job.with_extension("cache").is_dir());
+        drop(owner);
+        assert!(!job.exists() && !job.with_extension("cache").exists());
+        assert!(lock(&runtime.inner.active_outgoing).unwrap().is_empty());
+        assert_eq!(fs::read(source).unwrap(), b"original");
+    }
+
+    #[tokio::test]
     async fn revoked_send_keeps_its_failure_but_releases_private_bytes_and_retry() {
         let directory = tempfile::tempdir().unwrap();
         let state = directory.path().join("state");
@@ -6113,10 +6187,10 @@ mod tests {
             shutdown: TransferCancelToken::new(),
             background_tasks: Mutex::new(Vec::new()),
         });
-        runtime
-            .start_transfer_telemetry(
+        let start = || {
+            runtime.start_transfer_telemetry(
                 transfer_id.to_string(),
-                relationship_id,
+                relationship_id.clone(),
                 TransferDirection::Send,
                 TransferContentSummary {
                     root_names: vec!["fixture.bin".into()],
@@ -6126,7 +6200,10 @@ mod tests {
                 0,
                 16,
             )
-            .unwrap();
+        };
+        let cleanup = start().unwrap();
+        assert!(start().is_err());
+        assert_eq!(runtime.transfer_telemetry().unwrap().len(), 1);
         let events = AgentOutgoingEvents::new(
             runtime.clone(),
             transfer_id.clone(),
@@ -6189,6 +6266,8 @@ mod tests {
                 .transferred_bytes,
             16
         );
+        drop(cleanup);
+        assert!(runtime.transfer_telemetry().unwrap().is_empty());
     }
 
     #[cfg(unix)]
