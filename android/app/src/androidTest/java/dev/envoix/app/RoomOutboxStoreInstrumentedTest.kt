@@ -50,6 +50,27 @@ class RoomOutboxStoreInstrumentedTest {
     }
 
     @Test
+    fun interruptedAtomicWriteStillProtectsThePreviousQueue() {
+        val root = Files.createTempDirectory("envoix-room-recovery").toFile()
+        try {
+            val file = root.resolve("outbox.json")
+            val store = RoomOutboxStore.forTesting(file) { 1_000L }
+            val job = "a".repeat(32)
+            store.enqueue("offline", job, listOf("file"), 1, 0, 1L)
+            // Android 10 AtomicFile may leave only its last committed backup.
+            check(file.renameTo(root.resolve("outbox.json.bak")))
+            val restored = RoomOutboxStore.forTesting(file) { 1_000L }
+            assertEquals(job, restored.entries().single().jobId)
+            assertTrue(file.isFile)
+            file.writeText("broken")
+            assertTrue(runCatching { restored.entries() }.isFailure)
+            assertEquals("broken", file.readText())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun claimIsDurableAndStaleAttemptsRequireExplicitRetry() {
         val root = Files.createTempDirectory("envoix-room-outbox").toFile()
         var now = 1_000L

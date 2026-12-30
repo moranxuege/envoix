@@ -216,6 +216,9 @@ checking the queue. If the queue cannot be read, manual cache cleanup stops.
 Android reads each source through its temporary picker grant and resumes
 from the staged copy. It requests a persistent grant only for a custom
 destination folder. Provider staging is separate from the snapshot budget.
+On cold launch Android checks abandoned source copies against the room
+queue and resumable sessions. An unreadable index defers cleanup. Recovery
+leaves original documents, incoming files and destination receipts alone.
 
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the

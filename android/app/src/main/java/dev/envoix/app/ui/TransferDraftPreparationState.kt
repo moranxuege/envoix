@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import dev.envoix.app.CreatedInvite
 import dev.envoix.app.LogStore
+import dev.envoix.app.ManifestSourceCache
 import dev.envoix.app.ManifestV2JobGateway
 import dev.envoix.app.ManifestV2JobSnapshot
 import dev.envoix.app.PreparedManifestV2Source
@@ -152,17 +153,19 @@ internal class TransferDraftPreparationState(
                     BrowserShareCache.discard(temporaryRoot)
                     return@withLock
                 }
-                val jobId = preparedJobId.value
-                val store = jobStoreDirectory.value
-                if (!jobId.isNullOrBlank() && !store.isNullOrBlank()) {
-                    runCatching { jobGateway.cancel(store, jobId) }
-                }
-                val stagingRoot = stagingRootDirectory.value?.let(::File)
-                if (jobId != null &&
-                    stagingRoot?.name == jobId &&
-                    stagingRoot.parentFile?.name == "source-staging"
+                val jobId = preparedJobId.value ?: return@withLock
+                val store = jobStoreDirectory.value ?: return@withLock
+                val files = File(store).parentFile?.parentFile ?: return@withLock
+                if (files.resolve("manifest-v2/jobs").absolutePath != store ||
+                    files.resolve("manifest-v2/source-staging/$jobId").absolutePath != stagingRootDirectory.value
                 ) {
-                    stagingRoot.deleteRecursively()
+                    return@withLock
+                }
+                try {
+                    jobGateway.cancel(store, jobId)
+                    ManifestSourceCache.discard(files, jobId)
+                } catch (error: Exception) {
+                    LogStore.append("manifest_sources cancellation_deferred kind=${error.javaClass.simpleName}")
                 }
             }
         }

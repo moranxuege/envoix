@@ -9,6 +9,8 @@ import kotlinx.coroutines.flow.asSharedFlow
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
 
 internal enum class RoomOutboxState(
@@ -442,9 +444,15 @@ internal class RoomOutboxStore private constructor(
     }
 
     private fun readEntries(): List<RoomOutboxEntry> {
-        if (!file.exists()) return emptyList()
+        // An interrupted AtomicFile replacement can leave just the previous
+        // queue in its backup. Let AtomicFile restore it before taking owners.
+        if (Files.notExists(file.toPath(), NOFOLLOW_LINKS) &&
+            Files.notExists(File("$file.bak").toPath(), NOFOLLOW_LINKS)
+        ) {
+            return emptyList()
+        }
         return try {
-            val envelope = JSONObject(file.readText())
+            val envelope = JSONObject(AtomicFile(file).openRead().bufferedReader().use { it.readText() })
             check(envelope.getInt("version") == FORMAT_VERSION)
             val values = envelope.getJSONArray("entries")
             (0 until values.length()).map { values.getJSONObject(it).toEntry() }

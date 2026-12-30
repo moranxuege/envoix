@@ -44,14 +44,21 @@ class TransferService : Service() {
             .ofPattern("HH:mm:ss")
             .withZone(ZoneId.systemDefault())
     private var foreground = false
+    private var sessionsLoaded = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        val storedSpecs = readSpecs()
-        storedSpecs.filter(ManifestSpec::restorable).forEach { specs[it.id] = it }
-        writeSpecs(storedSpecs)
+        // Never overwrite an unreadable retry index with an empty list.
+        // In-memory attempts can still run in this service.
+        try {
+            val stored = readSessionFile(this)
+            stored.filter(ManifestSpec::restorable).forEach { specs[it.id] = it }
+            sessionsLoaded = true
+        } catch (error: Exception) {
+            LogStore.append("transfer_sessions read_failed kind=${error.javaClass.simpleName}")
+        }
         getSystemService(NotificationManager::class.java).createNotificationChannel(
             NotificationChannel(
                 CHANNEL,
@@ -1098,7 +1105,7 @@ class TransferService : Service() {
 
     @Synchronized
     private fun persistSpecs() {
-        writeSpecs(specs.values.sortedBy(ManifestSpec::id))
+        if (sessionsLoaded) writeSpecs(specs.values.sortedBy(ManifestSpec::id))
     }
 
     private fun writeSpecs(specs: Collection<ManifestSpec>) {
@@ -1123,8 +1130,6 @@ class TransferService : Service() {
             )
         }
     }
-
-    private fun readSpecs(): List<ManifestSpec> = runCatching { readSessionFile(this) }.getOrDefault(emptyList())
 
     private fun enterForeground() {
         if (!foreground) {
@@ -1424,7 +1429,15 @@ class TransferService : Service() {
             val file = specFile(context)
             if (Files.notExists(file.toPath())) return emptyList()
             val values = JSONArray(file.readText())
-            return (0 until values.length()).map { ManifestSpec.fromJson(values.getJSONObject(it)) }
+            return (0 until values.length()).map {
+                val value = values.getJSONObject(it)
+                val spec = ManifestSpec.fromJson(value)
+                if (spec.restorable) {
+                    check(value.getString("direction") == spec.direction.name.lowercase())
+                    if (spec.direction == Direction.Send) check(spec.jobId?.let(ManifestSourceCache::validJobId) == true)
+                }
+                spec
+            }
         }
 
         private fun specFile(context: Context) = File(context.filesDir, "manifest-v2/android-sessions.json")
@@ -1462,11 +1475,8 @@ internal fun deleteManifestJobArtifacts(
     filesDirectory: File,
     jobId: String,
 ) {
-    if (jobId.length != 32 || !jobId.all(Char::isLowerCaseHexDigit)) return
-    File(filesDirectory, "manifest-v2/source-staging/$jobId").deleteRecursively()
-    File(filesDirectory, "manifest-v2/jobs/.envoix-staging/$jobId").deleteRecursively()
-    File(filesDirectory, "manifest-v2/jobs/job-$jobId.json").delete()
-    File(filesDirectory, "manifest-v2/jobs/.job-$jobId.tmp").delete()
+    if (!ManifestSourceCache.validJobId(jobId)) return
+    ManifestSourceCache.discard(filesDirectory, jobId)
     File(filesDirectory, "manifest-v2/destination-save")
         .listFiles()
         ?.filter { file ->
@@ -1483,8 +1493,6 @@ internal fun manifestJobHasRemainingOwner(
 ): Boolean =
     otherTransferJobIds.any { it == jobId } ||
         roomOutboxJobIds.any { it == jobId }
-
-private fun Char.isLowerCaseHexDigit(): Boolean = this in '0'..'9' || this in 'a'..'f'
 
 private data class ManifestSpec(
     val id: Long,
