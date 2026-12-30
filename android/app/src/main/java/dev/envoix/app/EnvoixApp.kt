@@ -15,10 +15,7 @@ class EnvoixApp : Application() {
         SettingsStore.init(this)
         LogStore.init(filesDir)
         BrowserShareCache.cleanAtLaunch(cacheDir)
-        ManifestSourceCache.cleanAtLaunch(filesDir) {
-            val queued = RoomOutboxStore.get(this).entries().mapTo(mutableSetOf(), RoomOutboxEntry::jobId)
-            queued + TransferService.restorableJobIds(this) + TransferRepository.transfers.value.mapNotNull(Transfer::jobId)
-        }
+        ManifestSourceCache.cleanAtLaunch(filesDir) { ManifestSourceCache.retainedJobs(this) }
         OpLog.init(filesDir)
         TransferLogs.init(filesDir)
         Diagnostics.init(filesDir)

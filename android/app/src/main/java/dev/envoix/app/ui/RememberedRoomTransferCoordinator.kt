@@ -3,6 +3,7 @@ package dev.envoix.app.ui
 import android.content.Context
 import dev.envoix.app.Direction
 import dev.envoix.app.InviteCodec
+import dev.envoix.app.ManifestSourceCache
 import dev.envoix.app.ManifestV2JobGateway
 import dev.envoix.app.ManifestV2JobState
 import dev.envoix.app.RememberedPeerStore
@@ -14,8 +15,6 @@ import dev.envoix.app.Transfer
 import dev.envoix.app.TransferActivityGroup
 import dev.envoix.app.TransferRepository
 import dev.envoix.app.TransferService
-import dev.envoix.app.deleteManifestJobArtifacts
-import dev.envoix.app.manifestJobHasRemainingOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -35,7 +34,6 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
-import java.io.File
 
 internal data class RememberedRoomTransferState(
     val outbox: List<RoomOutboxEntry> = emptyList(),
@@ -706,8 +704,9 @@ internal class RememberedRoomTransferCoordinator private constructor(
                 val transfer = byId[transferId] ?: return@forEach
                 when (transfer.status) {
                     Status.Delivered -> {
-                        if (outbox.remove(entry.id, expectedTransferId = transferId) != null) {
+                        outbox.remove(entry.id, expectedTransferId = transferId)?.let { removed ->
                             changed = true
+                            releaseArtifacts(removed)
                         }
                         transferRelationships.remove(transferId)
                     }
@@ -836,41 +835,7 @@ internal class RememberedRoomTransferCoordinator private constructor(
     }
 
     private fun deleteOwnedManifestArtifacts(entry: RoomOutboxEntry) {
-        // Failed activity cards can retry the same job independently of the
-        // room queue. Keep their sources even if the service is not running.
-        val sessions = TransferService.restorableJobIds(appContext)
-        val activities = TransferRepository.transfers.value.map(Transfer::jobId)
-        val otherEntries = outbox.entries().filterNot { it.id == entry.id }
-        val retained =
-            manifestJobHasRemainingOwner(
-                jobId = entry.jobId,
-                otherTransferJobIds = sessions + activities,
-                roomOutboxJobIds = otherEntries.map(RoomOutboxEntry::jobId),
-            )
-        if (retained) {
-            return
-        }
-        deleteManifestJobArtifacts(appContext.filesDir, entry.jobId)
-        val direct =
-            listOf(
-                appContext.filesDir.resolve("manifest-v2/source-staging/${entry.jobId}"),
-                appContext.filesDir.resolve("manifest-v2/jobs/.envoix-staging/${entry.jobId}"),
-                appContext.filesDir.resolve("manifest-v2/jobs/job-${entry.jobId}.json"),
-                appContext.filesDir.resolve("manifest-v2/jobs/.job-${entry.jobId}.tmp"),
-            )
-        val destinationReceipts =
-            appContext.filesDir
-                .resolve("manifest-v2/destination-save")
-                .listFiles()
-                .orEmpty()
-                .filter {
-                    it.isFile &&
-                        it.name.startsWith("${entry.jobId}-") &&
-                        (it.name.endsWith(".json") || it.name.endsWith(".json.tmp"))
-                }
-        check((direct + destinationReceipts).none(File::exists)) {
-            "Local files for ${entry.rootNames.firstOrNull() ?: "a queued transfer"} could not be deleted."
-        }
+        ManifestSourceCache.releaseIfUnused(appContext, entry.jobId, excludingEntryId = entry.id)
     }
 
     private data class PendingOutgoing(

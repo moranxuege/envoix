@@ -433,7 +433,10 @@ class ManifestV2CrossDeviceInstrumentedTest {
                     cleanupProductTransfer(requireNotNull(model), requireNotNull(transferId))
                 }
                 transientUris.forEach { check(MediaStoreSaver.delete(context, it)) }
-                jobId?.let { deleteManifestJobArtifacts(context.filesDir, it) }
+                transferId?.let { id ->
+                    runBlocking { withTimeout(PRODUCT_CLEANUP_TIMEOUT_MS) { ManifestAttempts.awaitRelease(id) } }
+                }
+                jobId?.let { ManifestSourceCache.releaseIfUnused(context, it) }
                 check(testRoot.deleteRecursively())
                 evidence.cleanupCompleted = true
             }

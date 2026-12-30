@@ -13,6 +13,7 @@ import androidx.core.app.NotificationCompat
 import dev.envoix.app.ffi.registerProtectedRememberedCredential
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
@@ -21,6 +22,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption
 import java.time.Instant
 import java.time.ZoneId
@@ -343,13 +345,19 @@ class TransferService : Service() {
                 receiveGateway.newCancellation()
             }
         callback.bindTypedCancellation(cancellation)
-        scope.launch {
-            if (spec.direction == Direction.Send) {
-                runTypedSend(spec, callback, credentialVault, cancellation)
-            } else {
-                runTypedReceive(spec, callback, credentialVault, cancellation)
+        val attempt =
+            scope.launch(start = CoroutineStart.LAZY) {
+                if (spec.direction == Direction.Send) {
+                    runTypedSend(spec, callback, credentialVault, cancellation)
+                } else {
+                    runTypedReceive(spec, callback, credentialVault, cancellation)
+                }
             }
+        val app = applicationContext
+        ManifestAttempts.track(attempt, spec.id, spec.jobId.takeIf { spec.direction == Direction.Send }) {
+            ManifestSourceCache.scheduleRelease(app, it)
         }
+        attempt.start()
         updateNotification()
     }
 
@@ -850,6 +858,9 @@ class TransferService : Service() {
         TransferRepository.update(id) {
             if (it.status.isTerminal) it else it.copy(status = Status.Canceled, error = null)
         }
+        if (transfer.direction == Direction.Send) {
+            transfer.jobId?.let { ManifestSourceCache.scheduleRelease(this, it) }
+        }
         leaveForegroundIfIdle()
     }
 
@@ -860,38 +871,27 @@ class TransferService : Service() {
         progressTrackers.remove(id)
         val spec = specs.remove(id)
         releaseRememberedSession(spec)
-        val jobId =
-            spec?.jobId ?: TransferRepository.transfers.value
-                .firstOrNull { it.id == id }
-                ?.jobId
-        // Only job-owned private/incomplete artifacts are discarded. Public
-        // saved URIs returned by the result gate are never deleted here.
-        receiveBase(id).deleteRecursively()
-        jobId?.let { ownedJobId ->
-            // A failed room send and its durable outbox entry intentionally
-            // share the sealed job. Removing the old Activity card must not
-            // delete that job underneath a queued or already-running retry.
-            // If the outbox cannot be read, retain the private artifacts; a
-            // later explicit queue removal can safely reclaim them.
-            val roomOutboxJobIds =
-                runCatching {
-                    RoomOutboxStore
-                        .get(this)
-                        .entries()
-                        .map(RoomOutboxEntry::jobId)
-                }.getOrElse { listOf(ownedJobId) }
-            if (!manifestJobHasRemainingOwner(
-                    jobId = ownedJobId,
-                    otherTransferJobIds = specs.values.map(ManifestSpec::jobId),
-                    roomOutboxJobIds = roomOutboxJobIds,
-                )
-            ) {
-                deleteManifestJobArtifacts(filesDir, ownedJobId)
-            }
-        }
+        val jobId = spec?.jobId ?: transfer.jobId
         TransferLogs.delete(id)
         persistSpecs()
         TransferRepository.remove(id)
+        val app = applicationContext
+        // Native cancellation is asynchronous. Never remove an open workspace
+        // or a job still held by another send, retry, or queued room offer.
+        CoroutineScope(Dispatchers.IO).launch {
+            ManifestAttempts.awaitRelease(id)
+            try {
+                deleteManifestWorkspace(app.filesDir, id)
+                if (jobId == null) return@launch
+                if (transfer.direction == Direction.Send) {
+                    ManifestSourceCache.releaseIfUnused(app, jobId)
+                } else if (TransferRepository.transfers.value.none { it.direction == Direction.Receive && it.jobId == jobId }) {
+                    deleteManifestDestinationReceipts(app.filesDir, jobId)
+                }
+            } catch (error: Exception) {
+                LogStore.append("manifest_artifacts removal_deferred kind=${error.javaClass.simpleName}")
+            }
+        }
         leaveForegroundIfIdle()
     }
 
@@ -1423,11 +1423,17 @@ class TransferService : Service() {
         // Before service startup, the disk record may be the only indication
         // of a pending transfer. An unreadable record must block reclamation.
         internal fun restorableJobIds(context: Context): List<String> =
-            readSessionFile(context).filter(ManifestSpec::restorable).mapNotNull(ManifestSpec::jobId)
+            readSessionFile(context)
+                .filter { it.restorable && it.direction == Direction.Send }
+                .mapNotNull(ManifestSpec::jobId)
 
         private fun readSessionFile(context: Context): List<ManifestSpec> {
             val file = specFile(context)
-            if (Files.notExists(file.toPath())) return emptyList()
+            val directory = requireNotNull(file.parentFile).toPath()
+            if (Files.notExists(directory, NOFOLLOW_LINKS)) return emptyList()
+            check(Files.isDirectory(directory, NOFOLLOW_LINKS))
+            if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return emptyList()
+            check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS))
             val values = JSONArray(file.readText())
             return (0 until values.length()).map {
                 val value = values.getJSONObject(it)
@@ -1470,29 +1476,6 @@ internal fun nextManifestSessionIdFloor(
             ?: 0L
     return highest + 1L
 }
-
-internal fun deleteManifestJobArtifacts(
-    filesDirectory: File,
-    jobId: String,
-) {
-    if (!ManifestSourceCache.validJobId(jobId)) return
-    ManifestSourceCache.discard(filesDirectory, jobId)
-    File(filesDirectory, "manifest-v2/destination-save")
-        .listFiles()
-        ?.filter { file ->
-            file.isFile &&
-                file.name.startsWith("$jobId-") &&
-                (file.name.endsWith(".json") || file.name.endsWith(".json.tmp"))
-        }?.forEach(File::delete)
-}
-
-internal fun manifestJobHasRemainingOwner(
-    jobId: String,
-    otherTransferJobIds: Iterable<String?>,
-    roomOutboxJobIds: Iterable<String>,
-): Boolean =
-    otherTransferJobIds.any { it == jobId } ||
-        roomOutboxJobIds.any { it == jobId }
 
 private data class ManifestSpec(
     val id: Long,

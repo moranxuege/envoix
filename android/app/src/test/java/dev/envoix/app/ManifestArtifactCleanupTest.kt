@@ -1,6 +1,10 @@
 package dev.envoix.app
 
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -8,7 +12,7 @@ import java.nio.file.Files
 
 class ManifestArtifactCleanupTest {
     @Test
-    fun removesExactPrivateJobArtifactsAndEveryGenerationJournal() {
+    fun removingAReceivedJobLeavesTheLocalSendOfTheSameNameIntact() {
         val root = Files.createTempDirectory("envoix-artifact-cleanup").toFile()
         val jobId = "0123456789abcdef0123456789abcdef"
         val otherJobId = "fedcba9876543210fedcba9876543210"
@@ -32,7 +36,10 @@ class ManifestArtifactCleanupTest {
                 file.writeText("test")
             }
 
-            deleteManifestJobArtifacts(root, jobId)
+            deleteManifestDestinationReceipts(root, jobId)
+            owned.take(4).forEach { assertTrue(it.isFile) }
+            owned.drop(4).forEach { assertFalse(it.exists()) }
+            assertTrue(ManifestSourceCache.discard(root, jobId))
 
             owned.forEach { assertFalse("owned artifact remained: $it", it.exists()) }
             unrelated.forEach { assertTrue("unrelated artifact was deleted: $it", it.exists()) }
@@ -46,7 +53,8 @@ class ManifestArtifactCleanupTest {
         val root = Files.createTempDirectory("envoix-artifact-cleanup-invalid").toFile()
         val sentinel = root.resolve("sentinel").apply { writeText("keep") }
         try {
-            deleteManifestJobArtifacts(root, "../../sentinel")
+            deleteManifestDestinationReceipts(root, "../../sentinel")
+            assertFalse(ManifestSourceCache.discard(root, "../../sentinel"))
             assertTrue(sentinel.exists())
         } finally {
             root.deleteRecursively()
@@ -129,7 +137,7 @@ class ManifestArtifactCleanupTest {
             try {
                 Files.createSymbolicLink(alias, root.resolve("other").toPath())
                 ManifestSourceCache.cleanAtLaunch(root) { emptySet() }?.join()
-                deleteManifestJobArtifacts(root, job)
+                assertFalse(ManifestSourceCache.discard(root, job))
                 assertTrue(source.exists())
             } finally {
                 Files.deleteIfExists(alias)
@@ -138,29 +146,153 @@ class ManifestArtifactCleanupTest {
         }
 
     @Test
-    fun sharedRetryJobIsRetainedUntilEveryOwnerReleasesIt() {
-        val jobId = "0123456789abcdef0123456789abcdef"
+    fun launchRecoversJobsInterruptedBeforeOrAfterStaging() =
+        runBlocking {
+            val root = Files.createTempDirectory("envoix-record-recovery").toFile()
+            val jobs = root.resolve("manifest-v2/jobs").apply { mkdirs() }
+            val id = "9".repeat(32)
+            val queued = "5".repeat(32)
+            val received = root.resolve("manifest-v2/destination-save/$id-0.json")
+            val incomplete = jobs.resolve(".job-$id.tmp")
+            val record = jobs.resolve("job-$id.json")
+            val partial = jobs.resolve(".envoix-staging/$id/payload")
+            val kept = jobs.resolve("job-$queued.json")
+            val unknown = jobs.resolve("job-$id.json.bak")
+            val fresh = jobs.resolve("job-${"3".repeat(32)}.json")
+            try {
+                for (path in listOf(received, incomplete, record, partial, kept, unknown)) {
+                    path.parentFile?.mkdirs()
+                    path.writeText("fixture")
+                }
+                ManifestSourceCache.cleanAtLaunch(root) { error("locked owner index") }?.join()
+                assertTrue(record.isFile)
+                assertTrue(partial.isFile)
+                ManifestSourceCache
+                    .cleanAtLaunch(root) {
+                        fresh.writeText("new selection")
+                        setOf(queued)
+                    }?.join()
+                for (path in listOf(kept, unknown, fresh, received)) assertTrue(path.name, path.isFile)
+                for (path in listOf(record, incomplete, partial)) assertFalse(path.name, path.exists())
+            } finally {
+                root.deleteRecursively()
+            }
+        }
 
-        assertTrue(
-            manifestJobHasRemainingOwner(
-                jobId,
-                otherTransferJobIds = listOf(null, jobId),
-                roomOutboxJobIds = emptyList(),
-            ),
-        )
-        assertTrue(
-            manifestJobHasRemainingOwner(
-                jobId,
-                otherTransferJobIds = emptyList(),
-                roomOutboxJobIds = listOf(jobId),
-            ),
-        )
-        assertFalse(
-            manifestJobHasRemainingOwner(
-                jobId,
-                otherTransferJobIds = listOf(null, "fedcba9876543210fedcba9876543210"),
-                roomOutboxJobIds = emptyList(),
-            ),
-        )
+    @Test
+    fun deletionNeverTraversesALinkedReceiptDirectoryOrMatchesUnrelatedSuffixes() {
+        val root = Files.createTempDirectory("envoix-private-receipts").toFile()
+        val manifest = root.resolve("manifest-v2").apply { mkdirs() }
+        val link = manifest.resolve("destination-save")
+        val originals = root.resolve("originals").apply { mkdirs() }
+        val job = "a".repeat(32)
+        val sentinel = originals.resolve("$job-0.json").apply { writeText("personal") }
+        try {
+            Files.createSymbolicLink(link.toPath(), originals.toPath())
+            deleteManifestDestinationReceipts(root, job)
+            assertTrue(sentinel.isFile)
+            Files.delete(link.toPath())
+            link.mkdir()
+            val unknown = link.resolve("$job-not-a-generation.json").apply { writeText("keep") }
+            val alias = link.resolve("$job-6.json")
+            Files.createSymbolicLink(alias.toPath(), sentinel.toPath())
+            deleteManifestDestinationReceipts(root, job)
+            assertTrue(unknown.isFile)
+            assertTrue(Files.isSymbolicLink(alias.toPath()))
+        } finally {
+            if (Files.isSymbolicLink(link.toPath())) Files.deleteIfExists(link.toPath())
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun activeSendsRetryOwnersAndTheOutboxKeepTheirOwnJobs() {
+        val jobId = "a".repeat(32)
+        val active = Transfer(1, Direction.Send, "room", jobId = jobId)
+        val received = Transfer(2, Direction.Receive, "room", jobId = jobId)
+        val retry = active.copy(status = Status.Failed, retryable = true)
+        val done = active.copy(status = Status.Delivered)
+        val canceled = active.copy(status = Status.Canceled)
+
+        fun retained(
+            vararg transfers: Transfer,
+            queued: List<String> = emptyList(),
+            sessions: List<String> = emptyList(),
+        ) = jobId in ManifestSourceCache.retainedJobs(queued, sessions, transfers.toList())
+
+        assertTrue(retained(active, done))
+        assertTrue(retained(active.copy(status = Status.Paused)))
+        assertTrue(retained(retry, canceled))
+        assertTrue(retained(done, queued = listOf(jobId)))
+        assertTrue(retained(sessions = listOf(jobId)))
+        assertFalse(retained(done, canceled, received, retry.copy(retryable = false)))
+    }
+
+    @Test
+    fun cancellationAndHistoryRemovalWaitForTheLastNativeReader() =
+        runBlocking {
+            val root = Files.createTempDirectory("envoix-canceled-readers").toFile()
+            val jobId = "3".repeat(32)
+            val source = root.resolve("manifest-v2/source-staging/$jobId/payload")
+            val receipt = root.resolve("manifest-v2/destination-save/$jobId-1.json")
+            val first = Job()
+            val second = Job()
+            val released = mutableListOf<String>()
+            try {
+                for (file in listOf(source, receipt)) {
+                    file.parentFile?.mkdirs()
+                    file.writeText("fixture")
+                }
+                ManifestAttempts.track(first, 1, jobId, released::add)
+                ManifestAttempts.track(second, 2, jobId, released::add)
+                val removal = async(start = CoroutineStart.UNDISPATCHED) { ManifestAttempts.awaitRelease(1) }
+                assertFalse(removal.isCompleted)
+                assertFalse(ManifestSourceCache.discard(root, jobId))
+                first.cancel()
+                removal.await()
+                assertTrue(released.isEmpty())
+                assertFalse(ManifestSourceCache.discard(root, jobId))
+                assertTrue(source.isFile)
+                second.complete()
+                assertEquals(listOf(jobId), released)
+                assertTrue(ManifestSourceCache.discard(root, jobId))
+                assertFalse(source.exists())
+                assertTrue(receipt.isFile)
+            } finally {
+                first.cancel()
+                second.cancel()
+                root.deleteRecursively()
+            }
+        }
+
+    @Test
+    fun workspaceRemovalDoesNotTraverseLinkedParentsOrChildren() {
+        val root = Files.createTempDirectory("envoix-workspace-alias").toFile()
+        val workspace = root.resolve("manifest-v2/receiver")
+        val original = root.resolve("original").apply { mkdirs() }
+        val sentinel = original.resolve("7/payload")
+        val alias = workspace.resolve("7")
+        try {
+            workspace.parentFile?.mkdirs()
+            sentinel.parentFile?.mkdirs()
+            sentinel.writeText("original")
+            Files.createSymbolicLink(workspace.toPath(), original.toPath())
+            deleteManifestWorkspace(root, 7)
+            assertTrue(sentinel.isFile)
+            Files.delete(workspace.toPath())
+            workspace.mkdir()
+            Files.createSymbolicLink(alias.toPath(), original.toPath())
+            deleteManifestWorkspace(root, 7)
+            assertTrue(Files.isSymbolicLink(alias.toPath()))
+            Files.delete(alias.toPath())
+            alias.mkdir()
+            Files.createSymbolicLink(alias.resolve("nested").toPath(), original.toPath())
+            deleteManifestWorkspace(root, 7)
+            assertTrue(sentinel.isFile)
+            assertFalse(alias.exists())
+        } finally {
+            if (Files.isSymbolicLink(workspace.toPath())) Files.deleteIfExists(workspace.toPath())
+            root.deleteRecursively()
+        }
     }
 }
