@@ -67,7 +67,7 @@ Android stages the selected provider files in a temporary app cache without
 taking a lasting URI grant. Allow enough free space for those copies. Apple
 uses the selected file URLs. On iOS a Photos import stays in the sheet's own
 directory, separate from files waiting in the Share extension. Closing the
-sheet releases temporary files and leaves originals alone. iOS also removes
+sheet releases temporary files and leaves originals alone. Both mobile apps remove
 abandoned browser drafts at the next launch after a forced exit.
 
 For the CLI, choose the sending device's private IPv4 address and keep the
@@ -204,6 +204,9 @@ already in progress can finish. After a full exit the next launch handles
 overdue entries. Cleanup keeps the original files and any private copies
 still owned by another transfer. This queue uses the platform's source
 access or staging mechanism, independently of the desktop snapshot budget.
+Android reads each source through its temporary picker grant and resumes
+from the staged copy. It requests a persistent grant only for a custom
+destination folder.
 
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the

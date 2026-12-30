@@ -2,6 +2,7 @@ package dev.envoix.app
 
 import android.net.Uri
 import androidx.test.ext.junit.runners.AndroidJUnit4
+import androidx.test.platform.app.InstrumentationRegistry
 import com.google.zxing.common.BitMatrix
 import com.google.zxing.qrcode.decoder.Decoder
 import dev.envoix.app.ffi.FfiApplicationEngine
@@ -44,22 +45,26 @@ class TypedApplicationBindingInstrumentedTest {
                 val file = File(root, "note.txt").apply { writeText("browser fixture") }
                 val gateway = ManifestV2JobGateway.shared
                 val job = gateway.create(store, "never")
+                val context = InstrumentationRegistry.getInstrumentation().targetContext
+                val source = ManifestV2Source(Uri.fromFile(file), false, file.name, file.length())
+                val truncated = source.copy(expectedSize = file.length() + 1)
+                val failed =
+                    runCatching { ManifestV2SourceStager.stage(context, job.jobId, truncated, temporaryRoot) }
+                assertTrue(failed.exceptionOrNull() is IllegalStateException)
+                assertTrue(ManifestV2SourceStager.stagingRoot(context, job.jobId, temporaryRoot).list().isNullOrEmpty())
+
+                val staged = ManifestV2SourceStager.stage(context, job.jobId, source, temporaryRoot)
                 val snapshot =
                     gateway.addStagedProviderRoot(
                         store,
                         job.jobId,
-                        ManifestV2StagedProviderRoot(file.path, file.name, ManifestV2SourceOrigin.ContentUri, emptyList()),
+                        ManifestV2SourceStager.stagedProviderRoot(source, staged),
                     )
                 draft.jobStoreDirectory.value = store
                 draft.preparedJobId.value = job.jobId
                 draft.summary.value = snapshot
                 assertFalse(session.ready)
-                draft.preparedSources +=
-                    ManifestV2SourceStager.preparedSource(
-                        ManifestV2Source(Uri.fromFile(file), false, file.name),
-                        file,
-                        snapshot.selections.single(),
-                    )
+                draft.preparedSources += ManifestV2SourceStager.preparedSource(source, staged.root, snapshot.selections.single())
                 assertTrue(session.ready)
                 val local = "127.0.0.1"
                 session.start(local)

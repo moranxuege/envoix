@@ -32,6 +32,7 @@ internal fun providerComponent(raw: String?): String? {
 internal suspend fun stageProviderTree(
     rootId: String,
     destination: File,
+    durable: Boolean = true,
     children: (String, Int) -> List<ProviderDocument>,
     openFile: (String) -> InputStream?,
 ): List<ManifestV2ProviderIssue> {
@@ -95,7 +96,7 @@ internal suspend fun stageProviderTree(
                 }
                 else -> {
                     try {
-                        copyProviderFile(file, child.size, buffer) { openFile(id) }
+                        copyProviderFile(file, child.size, buffer, durable) { openFile(id) }
                     } catch (error: Exception) {
                         check(!file.exists()) { "Could not discard incomplete staged file" }
                         issues += providerFailure(path, error)
@@ -127,6 +128,7 @@ internal suspend fun copyProviderFile(
     target: File,
     size: Long? = null,
     buffer: ByteArray = ByteArray(COPY_BUFFER_BYTES),
+    durable: Boolean = true,
     open: () -> InputStream?,
 ) {
     check(target.createNewFile()) { "Could not create private source file" }
@@ -144,7 +146,9 @@ internal suspend fun copyProviderFile(
                     output.write(buffer, 0, read)
                 }
                 check(size == null || copied == size) { "Source size changed" }
-                output.fd.sync()
+                // Browser drafts are discarded on process death. Closing
+                // suffices for readers and avoids a disk barrier per file.
+                if (durable) output.fd.sync()
             }
         }
     } catch (error: Throwable) {

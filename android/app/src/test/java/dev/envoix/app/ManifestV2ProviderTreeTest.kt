@@ -113,6 +113,44 @@ class ManifestV2ProviderTreeTest {
         }
 
     @Test
+    fun bothDurabilityModesRejectSizeDriftAndAcceptUnknownOrEmptyFiles() =
+        runTest {
+            for (durable in listOf(false, true)) {
+                val folder = staging.newFolder()
+                val file = File(folder, "payload")
+                for (wrongSize in listOf(0L, 2L, 4L)) {
+                    val failure =
+                        runCatching {
+                            copyProviderFile(file, wrongSize, durable = durable) { "abc".byteInputStream() }
+                        }
+                    assertTrue(failure.exceptionOrNull() is IllegalStateException)
+                    assertFalse(file.exists())
+                }
+                copyProviderFile(file, durable = durable) { "abc".byteInputStream() }
+                assertEquals("abc", file.readText())
+                val empty = File(folder, "empty")
+                copyProviderFile(empty, 0L, durable = durable) { "".byteInputStream() }
+                assertTrue(empty.isFile && empty.length() == 0L)
+            }
+        }
+
+    @Test
+    fun temporaryFolderStillRejectsIncompleteChildren() =
+        runTest {
+            val target = staging.newFolder()
+            val issues =
+                stageProviderTree(
+                    "root",
+                    target,
+                    durable = false,
+                    children = { _, _ -> listOf(child("short", "short").copy(size = 9), child("ok", "ok")) },
+                    openFile = { id -> id.byteInputStream() },
+                )
+            assertEquals(listOf(ManifestV2ProviderIssue(listOf("short"), ManifestV2ProviderIssueKind.Unavailable)), issues)
+            assertEquals(listOf("ok"), target.list()?.toList())
+        }
+
+    @Test
     fun cancellationPropagatesWithoutApprovingPartialTransfer() =
         runTest {
             val target = staging.newFolder()

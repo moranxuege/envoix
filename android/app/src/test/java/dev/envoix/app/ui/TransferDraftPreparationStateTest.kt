@@ -1,12 +1,42 @@
 package dev.envoix.app.ui
 
 import dev.envoix.app.CreatedInvite
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.file.Files
 
 class TransferDraftPreparationStateTest {
+    @Test
+    fun `cold start removes abandoned browser drafts without following links or touching new selections`() =
+        runBlocking {
+            val cache = Files.createTempDirectory("browser-drafts").toFile()
+            try {
+                val stale = BrowserShareCache.newRoot(cache).apply { mkdir() }
+                val unrelated = cache.resolve("envoix-browser-unrelated").apply { mkdir() }
+                val original = unrelated.resolve("original").apply { writeText("original") }
+                val ordinary = BrowserShareCache.newRoot(cache).apply { writeText("file") }
+                val link = BrowserShareCache.newRoot(cache)
+                Files.createSymbolicLink(link.toPath(), unrelated.toPath())
+                Files.createSymbolicLink(stale.resolve("link").toPath(), unrelated.toPath())
+                stale.resolve("partial").writeText("partial selection")
+
+                val cleanup = checkNotNull(BrowserShareCache.cleanAtLaunch(cache))
+                val current = BrowserShareCache.newRoot(cache).apply { mkdir() }
+                cleanup.join()
+
+                assertFalse(stale.exists())
+                assertTrue(current.isDirectory)
+                assertTrue(Files.isSymbolicLink(link.toPath()))
+                assertEquals("original", original.readText())
+                assertEquals("file", ordinary.readText())
+            } finally {
+                cache.deleteRecursively()
+            }
+        }
+
     @Test
     fun `discard schedules cleanup exactly once and prevents a late start`() {
         var cleanupCalls = 0

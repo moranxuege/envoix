@@ -51,7 +51,8 @@ class ManifestV2AppUiInstrumentedTest {
                     FlowCopy(
                         activity = "Activity",
                         settings = "Settings",
-                        revealInvite = "Tap to reveal your room QR and code",
+                        createRoom = "Create room",
+                        browserShare = "Share in a browser",
                         roomTitle = "ROOM",
                         roomStatus = "Authenticated for this room",
                         roomEnded = "ROOM ENDED",
@@ -71,7 +72,8 @@ class ManifestV2AppUiInstrumentedTest {
                     FlowCopy(
                         activity = "活动",
                         settings = "设置",
-                        revealInvite = "轻触显示房间二维码和房间码",
+                        createRoom = "创建房间",
+                        browserShare = "通过浏览器分享",
                         roomTitle = "房间",
                         roomStatus = "已为此房间认证",
                         roomEnded = "房间已结束",
@@ -103,7 +105,17 @@ class ManifestV2AppUiInstrumentedTest {
         device.pressBack()
         resource(device, CONNECTION_HUB)
 
-        text(device, copy.revealInvite)
+        val browser = clickResourceUntilResource(device, HUB_BROWSER_SHARE, BROWSER_SHEET)
+        text(device, copy.browserShare)
+        textAfterScroll(browser, copy.inventoryFiles)
+        textAfterScroll(browser, copy.inventoryFolder)
+        assertFalse(resource(device, BROWSER_START).isEnabled)
+        assertFalse(device.hasObject(By.res(TRANSFER_START)))
+        text(device, copy.done).click()
+        check(device.wait(Until.gone(By.res(BROWSER_SHEET)), WAIT_TIMEOUT_MS))
+        resource(device, CONNECTION_HUB)
+
+        text(device, copy.createRoom)
         clickResourceUntilText(device, HUB_ROOM_QR_TOGGLE, copy.roomTitle)
 
         text(device, copy.roomStatus)
@@ -224,6 +236,9 @@ class ManifestV2AppUiInstrumentedTest {
     }
 
     private companion object {
+        const val HUB_BROWSER_SHARE = "connect_browser_share"
+        const val BROWSER_SHEET = "browser_share_sheet"
+        const val BROWSER_START = "browser_share_start"
         const val TRANSFER_SHEET = "transfer_sheet"
         const val TRANSFER_START = "transfer_start"
         const val CONNECTION_HUB = "connection_hub"
@@ -247,7 +262,8 @@ class ManifestV2AppUiInstrumentedTest {
     private data class FlowCopy(
         val activity: String,
         val settings: String,
-        val revealInvite: String,
+        val createRoom: String,
+        val browserShare: String,
         val roomTitle: String,
         val roomStatus: String,
         val roomEnded: String,

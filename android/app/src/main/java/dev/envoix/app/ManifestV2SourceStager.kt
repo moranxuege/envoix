@@ -1,7 +1,7 @@
 package dev.envoix.app
 
 import android.content.Context
-import android.content.Intent
+import android.database.Cursor
 import android.net.Uri
 import android.provider.DocumentsContract
 import android.provider.DocumentsContract.Document
@@ -16,6 +16,7 @@ data class ManifestV2Source(
     val uri: Uri,
     val directory: Boolean,
     val displayName: String,
+    val expectedSize: Long? = null,
 )
 
 data class PreparedManifestV2Source(
@@ -56,7 +57,9 @@ internal object ManifestV2SourceStager {
         withContext(Dispatchers.IO) {
             val stagingRoot = stagingRoot(context, jobId, temporaryRoot)
             require(providerComponent(source.displayName) != null) { "Source has an unsafe display name" }
-            if (temporaryRoot == null) takeReadPermission(context, source.uri)
+            // Both flows read the picker grant only while making the private
+            // copy. Native jobs resume from that copy, never from the URI.
+            val durable = temporaryRoot == null
             val sourceDirectory = stagingRoot.resolve(UUID.randomUUID().toString())
             check(sourceDirectory.mkdirs()) { "Could not create source staging" }
             val root = File(sourceDirectory, source.displayName)
@@ -68,13 +71,16 @@ internal object ManifestV2SourceStager {
                         stageProviderTree(
                             DocumentsContract.getTreeDocumentId(tree),
                             root,
+                            durable = durable,
                             children = { id, limit -> listChildren(context, tree, id, limit) },
                             openFile = { id ->
                                 context.contentResolver.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, id))
                             },
                         )
                     } else {
-                        copyProviderFile(root) { context.contentResolver.openInputStream(source.uri) }
+                        copyProviderFile(root, source.expectedSize, durable = durable) {
+                            context.contentResolver.openInputStream(source.uri)
+                        }
                         emptyList()
                     }
                 ManifestV2StageResult(root, issues)
@@ -89,18 +95,30 @@ internal object ManifestV2SourceStager {
         uri: Uri,
         directory: Boolean,
     ): ManifestV2Source {
-        val rawName =
-            if (directory) {
-                DocumentFile.fromTreeUri(context, uri)?.name
-            } else {
-                context.contentResolver
-                    .query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
-                    ?.use { cursor ->
-                        if (cursor.moveToFirst()) cursor.getString(0) else null
-                    }
+        if (directory) {
+            val name = providerComponent(DocumentFile.fromTreeUri(context, uri)?.name) ?: "Folder"
+            return ManifestV2Source(uri, true, name)
+        }
+        val resolver = context.contentResolver
+        val cursor =
+            try {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME, OpenableColumns.SIZE), null, null, null)
+            } catch (_: IllegalArgumentException) {
+                // Some providers reject a projection containing the optional size.
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             }
-        val name = providerComponent(rawName) ?: if (directory) "Folder" else "File"
-        return ManifestV2Source(uri, directory, name)
+        return cursor?.use {
+            if (!it.moveToFirst()) return@use null
+            val name = it.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+            val raw = if (name >= 0) it.getString(name) else null
+            val size = it.reportedSize(it.getColumnIndex(OpenableColumns.SIZE))
+            ManifestV2Source(uri, false, providerComponent(raw) ?: "File", size)
+        } ?: ManifestV2Source(uri, false, "File")
+    }
+
+    private fun Cursor.reportedSize(column: Int): Long? {
+        if (column < 0 || isNull(column)) return null
+        return getLong(column).takeIf { it >= 0 }
     }
 
     fun parsePreparedSnapshot(
@@ -169,7 +187,7 @@ internal object ManifestV2SourceStager {
             val size = cursor.getColumnIndex(Document.COLUMN_SIZE)
             while (rows.size < limit && cursor.moveToNext()) {
                 val type = cursor.getString(mime)?.takeIf { it.isNotBlank() }
-                val bytes = if (size >= 0 && !cursor.isNull(size)) cursor.getLong(size).takeIf { it >= 0 } else null
+                val bytes = cursor.reportedSize(size)
                 rows +=
                     ProviderDocument(
                         id = cursor.getString(document),
@@ -183,18 +201,6 @@ internal object ManifestV2SourceStager {
             check(!extras.getBoolean(DocumentsContract.EXTRA_LOADING) && extras.getString(DocumentsContract.EXTRA_ERROR) == null)
         }
         return rows
-    }
-
-    private fun takeReadPermission(
-        context: Context,
-        uri: Uri,
-    ) {
-        runCatching {
-            context.contentResolver.takePersistableUriPermission(
-                uri,
-                Intent.FLAG_GRANT_READ_URI_PERMISSION,
-            )
-        }
     }
 
     private fun canApprovePartial(issues: List<ManifestV2JobIssue>): Boolean =

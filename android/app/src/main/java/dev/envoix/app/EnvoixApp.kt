@@ -2,6 +2,7 @@ package dev.envoix.app
 
 import android.app.Application
 import dev.envoix.app.ffi.initLogging
+import dev.envoix.app.ui.BrowserShareCache
 import dev.envoix.app.ui.NativeRoomControlGateway
 import dev.envoix.app.ui.RememberedRoomConnectionManager
 import dev.envoix.app.ui.RememberedRoomTransferCoordinator
@@ -13,6 +14,7 @@ class EnvoixApp : Application() {
         super.onCreate()
         SettingsStore.init(this)
         LogStore.init(filesDir)
+        BrowserShareCache.cleanAtLaunch(cacheDir)
         OpLog.init(filesDir)
         TransferLogs.init(filesDir)
         Diagnostics.init(filesDir)

@@ -3,17 +3,55 @@ package dev.envoix.app.ui
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import dev.envoix.app.CreatedInvite
+import dev.envoix.app.LogStore
 import dev.envoix.app.ManifestV2JobGateway
 import dev.envoix.app.ManifestV2JobSnapshot
 import dev.envoix.app.PreparedManifestV2Source
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.util.UUID
+import kotlin.io.path.ExperimentalPathApi
+import kotlin.io.path.deleteRecursively
+
+/** Only app-private browser drafts can be abandoned when Android kills
+ * the process. A new foreground sheet always has a different root. */
+internal object BrowserShareCache {
+    private const val PREFIX = "envoix-browser-"
+
+    fun newRoot(cache: File): File = cache.resolve(PREFIX + UUID.randomUUID())
+
+    fun cleanAtLaunch(cache: File): Job? {
+        // Capture names before any Activity starts. Never rescan on the
+        // worker, which could then see a newly opened sheet.
+        val abandoned = cache.listFiles { _, name -> name.startsWith(PREFIX) }
+        if (abandoned.isNullOrEmpty()) return null
+        return CoroutineScope(Dispatchers.IO).launch { abandoned.forEach(::discard) }
+    }
+
+    @OptIn(ExperimentalPathApi::class)
+    fun discard(root: File) {
+        val name = root.name
+        if (!name.startsWith(PREFIX)) return
+        val id = runCatching { UUID.fromString(name.removePrefix(PREFIX)) }.getOrNull() ?: return
+        if (name != PREFIX + id) return
+        val path = root.toPath()
+        if (!Files.isDirectory(path, LinkOption.NOFOLLOW_LINKS)) return
+        try {
+            path.deleteRecursively()
+        } catch (error: IOException) {
+            LogStore.append("browser_share cleanup_deferred kind=${error.javaClass.simpleName}")
+        }
+    }
+}
 
 /**
  * Scoped ownership for an unstarted Manifest v2 job.
@@ -26,7 +64,7 @@ internal class TransferDraftPreparationState(
     temporaryCache: File? = null,
     private val onDiscard: (TransferDraftPreparationState) -> Unit = { it.launchCleanup() },
 ) {
-    val temporaryRoot = temporaryCache?.resolve("envoix-browser-${UUID.randomUUID()}")
+    val temporaryRoot = temporaryCache?.let(BrowserShareCache::newRoot)
     val preparedSources = mutableStateListOf<PreparedManifestV2Source>()
     val preparedJobId = mutableStateOf<String?>(null)
     val jobStoreDirectory = mutableStateOf<String?>(null)
@@ -111,7 +149,7 @@ internal class TransferDraftPreparationState(
             mutex.withLock {
                 if (temporaryRoot != null) {
                     // A temporary share owns this entire generated subtree.
-                    temporaryRoot.deleteRecursively()
+                    BrowserShareCache.discard(temporaryRoot)
                     return@withLock
                 }
                 val jobId = preparedJobId.value
