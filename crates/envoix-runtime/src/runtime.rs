@@ -4863,7 +4863,7 @@ mod tests {
             AgentResponse::Status { status } if status.paired_devices == 1 && status.active_receivers == 1));
         let path = jobs.job_path(id);
         let created = fs::metadata(&path).unwrap().modified().unwrap();
-        let deadline = created + Duration::from_secs(7 * 24 * 3600);
+        let deadline = created + outbox::RETENTION;
         outbox::sweep(&reopened.inner, deadline - Duration::from_secs(1), false).unwrap();
         assert!(path.exists());
         lock(&reopened.inner.active_outgoing).unwrap().insert(
@@ -5782,6 +5782,58 @@ mod tests {
             panic!("unexpected response: {response:?}");
         };
         transfer
+    }
+
+    #[tokio::test]
+    async fn missing_queue_records_cannot_keep_orphaned_copies_forever() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let runtime = EnvoixRuntime::open_desktop(&state, &state.join("settings"), "test").unwrap();
+        let peer = pair_for_queue(&runtime, "Tablet");
+        let source = directory.path().join("file.txt");
+        fs::write(&source, b"original").unwrap();
+        let transfer = enqueue_for_test(&runtime, &peer, &source).await;
+        let job = api::TransferJobStore::new(state.join("outbox/jobs"))
+            .job_path(agent_job_id(&transfer.content_id).unwrap());
+        let cache = job.with_extension("cache");
+        let created = fs::metadata(&cache).unwrap().modified().unwrap();
+        let deadline = created + outbox::RETENTION;
+        fs::rename(&job, directory.path().join("missing.json")).unwrap();
+
+        outbox::sweep(&runtime.inner, deadline - Duration::from_secs(1), true).unwrap();
+        assert!(cache.is_dir());
+        outbox::sweep(&runtime.inner, deadline, false).unwrap();
+        assert!(!cache.exists());
+        let stored = lock(&runtime.inner.store).unwrap();
+        let expired = stored.transfer(transfer.id.as_str()).unwrap().unwrap();
+        assert_eq!(expired.state, TransferState::Canceled);
+        assert_eq!(fs::read(&source).unwrap(), b"original");
+    }
+
+    #[tokio::test]
+    async fn unavailable_outbox_directory_is_not_an_empty_job() {
+        let directory = tempfile::tempdir().unwrap();
+        let state = directory.path().join("state");
+        let runtime = EnvoixRuntime::open_desktop(&state, &state.join("settings"), "test").unwrap();
+        let peer = pair_for_queue(&runtime, "Phone");
+        let source = directory.path().join("file.txt");
+        fs::write(&source, b"original").unwrap();
+        let transfer = enqueue_for_test(&runtime, &peer, &source).await;
+        let jobs = state.join("outbox/jobs");
+        let unavailable = directory.path().join("unavailable");
+        fs::rename(&jobs, &unavailable).unwrap();
+        assert!(
+            !outbox::expire(
+                &runtime.inner,
+                &transfer,
+                SystemTime::now() + outbox::RETENTION
+            )
+            .unwrap()
+        );
+        fs::create_dir(&jobs).unwrap();
+        // An accessible queue with neither the record nor any payload cannot resume.
+        assert!(outbox::expire(&runtime.inner, &transfer, SystemTime::now()).unwrap());
+        assert_eq!(fs::read(&source).unwrap(), b"original");
     }
 
     #[tokio::test]

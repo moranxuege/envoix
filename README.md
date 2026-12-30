@@ -202,7 +202,10 @@ paused and retryable desktop sends expire seven days after enqueue,
 measured from the sealed job file's modification time. Envoix checks on
 startup, hourly while running and before dispatch. Active transfers are
 exempt. No cleanup process runs after quit. Expired pending sends appear
-as canceled. Expired retryable failures are removed.
+as canceled. Expired retryable failures are removed. If the sealed record
+is missing, the private copy's directory timestamp provides the fallback
+deadline. When both are missing from an accessible queue the job expires
+immediately. An unavailable queue directory defers cleanup.
 
 The Apple and Android remembered-room queues show the local removal time.
 Waiting entries and those needing attention expire seven days after they

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) const TRANSFER_STATE: &str = "outbox/transfer-state-v2";
-const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
+pub(super) const RETENTION: Duration = Duration::from_secs(7 * 24 * 3600);
 const SWEEP_INTERVAL: Duration = Duration::from_secs(3600);
 
 fn jobs(runtime: &AgentRuntime) -> PathBuf {
@@ -86,11 +86,24 @@ pub(super) fn expire(runtime: &AgentRuntime, transfer: &Transfer, now: SystemTim
     let Some(path) = job_path(runtime, transfer) else {
         return Ok(false);
     };
-    let expired = fs::metadata(&path)
-        .and_then(|m| m.modified())
-        .ok()
-        .and_then(|time| now.duration_since(time).ok())
-        .is_some_and(|age| age >= RETENTION);
+    // Only a missing sealed record permits a fallback. Don't expire jobs
+    // on a transient I/O error or while the entire directory is unavailable.
+    let metadata = match fs::metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::metadata(path.with_extension("cache"))
+        }
+        result => result,
+    };
+    let expired = match metadata {
+        Ok(record) => record
+            .modified()
+            .ok()
+            .and_then(|time| now.duration_since(time).ok())
+            .is_some_and(|age| age >= RETENTION),
+        Err(error) => {
+            error.kind() == io::ErrorKind::NotFound && fs::read_dir(jobs(runtime)).is_ok()
+        }
+    };
     if !expired {
         return Ok(false);
     }
