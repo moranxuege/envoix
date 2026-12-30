@@ -1229,6 +1229,9 @@ impl ManifestV2DataPlane {
                 ));
             }
         };
+        // File digests were checked inline. Expose one verification phase
+        // for the whole job when checking the sender's completion set.
+        progress.on_phase(ManifestV2ProgressPhase::Verifying);
         let expected = ContentDigestV2(*completion_hasher.finalize().as_bytes());
         if sender_digest != expected {
             return Err(ManifestV2DataError::DigestConflict);
@@ -1863,8 +1866,7 @@ where
         return Err(ManifestV2DataError::FinalMismatch);
     }
     ledger.entries[checkpoint_index].completion = Some(completion);
-    progress.on_phase(ManifestV2ProgressPhase::Verifying);
-    let result = receive_file_completion(
+    receive_file_completion(
         entry,
         checkpoint_index,
         ledger,
@@ -1872,9 +1874,7 @@ where
         sink,
         completion.final_digest,
     )
-    .await;
-    progress.on_phase(ManifestV2ProgressPhase::Transferring);
-    result?;
+    .await?;
     if pending_bytes > 0
         && ledger
             .entries

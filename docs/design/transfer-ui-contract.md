@@ -30,6 +30,11 @@ machine.
 a separate lifecycle state. `idle` belongs to the setup screen, not to a
 transfer Activity.
 
+The receiver stays in `transferring` during per-file digest checks. Once
+`JobComplete` arrives it enters `verifying` once to check the complete set
+of entries. A file that fails verification still stops the attempt before
+saving. Durable byte progress remains independent of phase events.
+
 ## Actions
 
 | State | Actions |

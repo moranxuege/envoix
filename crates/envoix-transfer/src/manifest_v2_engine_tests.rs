@@ -930,16 +930,14 @@ async fn transfer_prepared_job(
         sender_record.phase(),
         SenderTransferPhaseV2::WaitingForReceiverSave
     );
-    assert!(
-        receiver_progress
-            .phases
-            .lock()
-            .unwrap()
-            .contains(&ManifestV2ProgressPhase::Saving)
-    );
     assert_eq!(
-        receiver_progress.phases.lock().unwrap().last(),
-        Some(&ManifestV2ProgressPhase::FinalizingDelivery)
+        *receiver_progress.phases.lock().unwrap(),
+        [
+            ManifestV2ProgressPhase::Transferring,
+            ManifestV2ProgressPhase::Verifying,
+            ManifestV2ProgressPhase::Saving,
+            ManifestV2ProgressPhase::FinalizingDelivery,
+        ]
     );
     (sender_connection, sender_result.entry_results)
 }
@@ -1532,6 +1530,10 @@ async fn single_block_retires_invalid_contents_with_an_immediate_or_delayed_comp
         assert_eq!(retired.entries[0].next_plaintext_block, 0);
         assert!(retired.entries[0].completion.is_none());
         assert!(retired.entries[0].payload_retired);
+        assert_eq!(
+            *progress.phases.lock().unwrap(),
+            [ManifestV2ProgressPhase::Transferring]
+        );
         if ready {
             assert_eq!(*progress.payload.borrow(), 0);
         }
