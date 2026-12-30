@@ -93,6 +93,36 @@ class ManifestV2AppUiInstrumentedTest {
         }
     }
 
+    @Test(timeout = TEST_TIMEOUT_MS)
+    fun visibleTransferCanBeRemovedAsSoonAsItBecomesTerminal() {
+        val instrumentation = InstrumentationRegistry.getInstrumentation()
+        val device = UiDevice.getInstance(instrumentation)
+        val id = TransferRepository.create(dev.envoix.app.Direction.Send, "swipe-fixture")
+        val row = "activity_transfer_$id"
+        try {
+            TransferRepository.update(id) { it.copy(status = Status.Paused) }
+            device.executeShellCommand("am start -W -n ${instrumentation.targetContext.packageName}/.MainActivity")
+            val group = "activity_room_transfer_$id"
+            clickResourceUntilResource(device, HUB_ACTIVITY, group)
+            clickResourceUntilResource(device, group, row)
+            device.waitForIdle()
+            resource(device, row).swipe(Direction.LEFT, SCROLL_PERCENT)
+            device.waitForIdle()
+            resource(device, row)
+            TransferRepository.update(id) { it.copy(status = Status.Canceled) }
+            device.waitForIdle()
+            resource(device, row).swipe(Direction.LEFT, SCROLL_PERCENT)
+            check(device.wait(Until.gone(By.res(row)), WAIT_TIMEOUT_MS)) {
+                "A completed card still required leaving and reopening the room before removal"
+            }
+            check(TransferRepository.transfers.value.none { it.id == id })
+        } finally {
+            TransferRepository.remove(id)
+            finishTargetActivities(instrumentation)
+            device.pressHome()
+        }
+    }
+
     private fun exerciseConnectionFirstFlow(
         device: UiDevice,
         gateway: ImmediatelyConnectedRoomGateway,

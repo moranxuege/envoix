@@ -42,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -101,11 +102,14 @@ internal fun TransferCard(
     val failed = t.status == Status.Failed
     val canceled = t.status == Status.Canceled
     val progressPresentation = TransferPresentationPolicy.progress(t.status)
+    // The gesture state survives progress and status changes on this row.
+    val currentTransfer by rememberUpdatedState(t)
+    val currentRemove by rememberUpdatedState(onRemove)
     val dismissState =
         rememberSwipeToDismissBoxState(
             confirmValueChange = {
-                if (t.status.isTerminal && it == SwipeToDismissBoxValue.EndToStart) {
-                    onRemove(t.id)
+                if (currentTransfer.status.isTerminal && it == SwipeToDismissBoxValue.EndToStart) {
+                    currentRemove(currentTransfer.id)
                     true
                 } else {
                     false
