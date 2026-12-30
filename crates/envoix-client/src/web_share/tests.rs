@@ -192,28 +192,32 @@ async fn links_are_temporary_and_never_listen_on_all_interfaces() {
     let mut canceled = job.clone();
     canceled.cancel().unwrap();
     assert!(WebShare::bind(canceled, local).await.is_err());
-    let a = WebShare::bind(job.clone(), local).await.unwrap();
+    let mut a = WebShare::bind(job.clone(), local).await.unwrap();
     let mut b = WebShare::bind(job, local).await.unwrap();
     assert_ne!(a.state.prefix, b.state.prefix);
     Arc::get_mut(&mut b.state).unwrap().wall_expiry = SystemTime::now();
-    let stale_link = b.state.prefix.clone();
-    let other = b.address;
-    let sleeping = tokio::spawn(b.serve());
-    assert!(
-        get(other, &stale_link, "")
-            .await
-            .0
-            .starts_with("HTTP/1.1 404")
-    );
-    sleeping.abort();
-    let address = a.address;
-    let mut a = a;
+
+    // Even a client already accepted before expiry needs a fresh request
+    // check. Model the late request without keeping the listener open.
+    let accepted = async {
+        let (socket, _) = b.listener.accept().await.unwrap();
+        serve_client(socket, b.state.clone()).await;
+    };
+    let (_, late) = tokio::join!(accepted, get(b.address, &b.state.prefix, ""));
+    assert!(late.0.starts_with("HTTP/1.1 404"));
+
+    // Exercise either clock expiring on its own. No client needs to wake
+    // the listener for it to close and release its foreground owner.
     Arc::get_mut(&mut a.state).unwrap().expires = Instant::now();
-    tokio::time::timeout(Duration::from_secs(2), a.serve())
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(TcpStream::connect(address).await.is_err());
+    Arc::get_mut(&mut b.state).unwrap().wall_expiry = SystemTime::now() + Duration::from_millis(30);
+    for share in [a, b] {
+        let address = share.address;
+        tokio::time::timeout(Duration::from_secs(2), share.serve())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(TcpStream::connect(address).await.is_err());
+    }
 }
 
 #[test]

@@ -30,6 +30,9 @@ use tokio::task::JoinSet;
 use tokio::time::Instant;
 
 pub const LINK_LIFETIME: Duration = Duration::from_secs(15 * 60);
+// Monotonic time can pause during system suspend. Even idle listeners
+// should notice a wall-clock expiry soon after the device wakes.
+const CLOCK_RECHECK: Duration = Duration::from_secs(15);
 const MAX_CLIENTS: usize = 12;
 const CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
@@ -159,9 +162,13 @@ impl WebShare {
     pub async fn serve(self) -> io::Result<()> {
         let mut clients = JoinSet::new();
         loop {
+            let remaining = self.state.remaining();
+            if remaining.is_zero() {
+                break;
+            }
             tokio::select! {
                 biased;
-                _ = tokio::time::sleep_until(self.state.expires) => break,
+                _ = tokio::time::sleep(remaining.min(CLOCK_RECHECK)) => continue,
                 Some(result) = clients.join_next(), if !clients.is_empty() => result?,
                 incoming = self.listener.accept(), if clients.len() < MAX_CLIENTS => {
                     let (socket, peer) = incoming?;
@@ -238,12 +245,18 @@ fn error(status: StatusCode) -> Response<Body> {
 }
 
 impl ShareState {
+    fn remaining(&self) -> Duration {
+        self.expires.saturating_duration_since(Instant::now()).min(
+            self.wall_expiry
+                .duration_since(SystemTime::now())
+                .unwrap_or_default(),
+        )
+    }
+
     async fn handle(&self, request: Request<hyper::body::Incoming>) -> Response<Body> {
         let headers = request.headers();
         let uri = request.uri();
-        // Some monotonic clocks pause while a laptop sleeps.
-        if Instant::now() >= self.expires
-            || SystemTime::now() >= self.wall_expiry
+        if self.remaining().is_zero()
             || uri.authority().is_some()
             || headers.get_all(header::HOST).iter().count() != 1
             || headers
