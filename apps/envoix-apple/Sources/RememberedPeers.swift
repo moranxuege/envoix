@@ -22,7 +22,7 @@ struct RememberedPeerSessionMaterial: Equatable {
     let opaqueCredential: Data
 }
 
-private struct RememberedPeerRecord: Codable {
+private struct RememberedPeerRecord: Codable, Equatable {
     let relationshipID: String
     var label: String
     let credentialReference: String
@@ -101,7 +101,15 @@ protocol RememberedPeerStoring: AnyObject, Sendable {
         opaqueCredential: Data,
         generation: UInt64
     ) throws
+    func advanceGeneration(relationshipID: String, generation: UInt64) throws
     func delete(_ peer: RememberedPeerSummary) throws
+}
+
+extension RememberedPeerStoring {
+    func advanceGeneration(relationshipID: String, generation: UInt64) throws {
+        let current = try sessionMaterial(relationshipID: relationshipID)
+        try rotate(relationshipID: relationshipID, opaqueCredential: current.opaqueCredential, generation: generation)
+    }
 }
 
 final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
@@ -190,24 +198,31 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
                 throw RememberedPeerStoreError.inactiveSession
             }
             var peers = try readMetadata()
-            try credentialStore.put(pending.credentialReference, opaqueCredential)
-            do {
-                peers.removeAll { $0.relationshipID == pending.relationshipID }
-                peers.append(RememberedPeerRecord(
-                    relationshipID: pending.relationshipID,
-                    label: pending.label,
-                    credentialReference: pending.credentialReference,
-                    generation: generation,
-                    previousGeneration: nil,
-                    broker: pending.broker,
-                    relay: pending.relay
-                ))
-                try writeMetadata(peers)
-            } catch {
-                try? credentialStore.delete(pending.credentialReference)
-                throw error
+            let record = RememberedPeerRecord(
+                relationshipID: pending.relationshipID,
+                label: pending.label,
+                credentialReference: pending.credentialReference,
+                generation: generation,
+                previousGeneration: nil,
+                broker: pending.broker,
+                relay: pending.relay
+            )
+            if let existing = peers.first(where: {
+                $0.relationshipID == record.relationshipID || $0.credentialReference == record.credentialReference
+            }) {
+                guard existing == record,
+                      try credentialStore.get(record.credentialReference) == opaqueCredential else {
+                    throw RememberedPeerStoreError.corruptMetadata
+                }
+                return
             }
+            peers.append(record)
+            try commit(peers, reference: record.credentialReference, from: nil, to: opaqueCredential)
         }
+    }
+
+    func advanceGeneration(relationshipID: String, generation: UInt64) throws {
+        try updateGeneration(relationshipID: relationshipID, generation: generation, replacement: nil)
     }
 
     func rotate(
@@ -215,6 +230,10 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
         opaqueCredential: Data,
         generation: UInt64
     ) throws {
+        try updateGeneration(relationshipID: relationshipID, generation: generation, replacement: opaqueCredential)
+    }
+
+    private func updateGeneration(relationshipID: String, generation: UInt64, replacement: Data?) throws {
         try lock.withEnvoixLock {
             guard activeRelationships.contains(relationshipID) else {
                 throw RememberedPeerStoreError.inactiveSession
@@ -227,13 +246,12 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
             guard generation >= oldGeneration else {
                 throw RememberedPeerStoreError.corruptMetadata
             }
-            if generation == oldGeneration {
-                return
-            }
-            try credentialStore.put(peers[index].credentialReference, opaqueCredential)
+            if generation == oldGeneration { return }
+            let reference = peers[index].credentialReference
+            let current = try credentialStore.get(reference)
             peers[index].previousGeneration = oldGeneration
             peers[index].generation = generation
-            try writeMetadata(peers)
+            try commit(peers, reference: reference, from: current, to: replacement ?? current)
         }
     }
 
@@ -243,14 +261,37 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
                 throw RememberedPeerStoreError.activeTransfer
             }
             var peers = try readMetadata()
-            guard let record = peers.first(where: {
+            guard let index = peers.firstIndex(where: {
                 $0.relationshipID == peer.relationshipID
-            }) else {
-                return
+            }) else { return }
+            let reference = peers.remove(at: index).credentialReference
+            let previous: Data?
+            do {
+                previous = try credentialStore.get(reference)
+            } catch RememberedPeerStoreError.missingCredential {
+                previous = nil
             }
-            try credentialStore.delete(record.credentialReference)
-            peers.removeAll { $0.relationshipID == peer.relationshipID }
+            try commit(peers, reference: reference, from: previous, to: nil)
+        }
+    }
+
+    /// Keep the existing Keychain reference and access policy. Roll back
+    /// changed bytes if the protected index cannot publish the new state.
+    private func commit(_ peers: [RememberedPeerRecord], reference: String, from old: Data?, to new: Data?) throws {
+        func replace(_ credential: Data?) throws {
+            if let credential {
+                try credentialStore.put(reference, credential)
+            } else {
+                try credentialStore.delete(reference)
+            }
+        }
+        let changed = old != new
+        if changed { try replace(new) }
+        do {
             try writeMetadata(peers)
+        } catch {
+            if changed { try replace(old) }
+            throw error
         }
     }
 
@@ -279,7 +320,12 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
 
     private func writeMetadata(_ peers: [RememberedPeerRecord]) throws {
         let data = try JSONEncoder().encode(peers)
-        try data.write(to: metadataURL(), options: [.atomic, .completeFileProtection])
+        let url = try metadataURL()
+        do {
+            try data.write(to: url, options: [.atomic, .completeFileProtection])
+        } catch {
+            throw RememberedPeerStoreError.credentialStorageUnavailable
+        }
     }
 
     private func metadataURL() throws -> URL {

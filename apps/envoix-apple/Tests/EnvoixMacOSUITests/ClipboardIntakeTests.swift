@@ -98,8 +98,30 @@ final class ClipboardIntakeTests: XCTestCase {
         XCTAssertEqual(draft.descriptor.items.count, 1)
         XCTAssertEqual(draft.descriptor.mediaKind, .image)
         XCTAssertEqual(draft.descriptor.fileName, "Clipboard Image.png")
-        XCTAssertEqual(try Data(contentsOf: try XCTUnwrap(draft.fileURLs.first)), png)
-        XCTAssertEqual(try store.load(id: draft.descriptor.id), draft)
+        let file = try XCTUnwrap(draft.fileURLs.first)
+        if try canReopenProtectedDraft(in: root) {
+            XCTAssertEqual(try Data(contentsOf: file), png)
+            XCTAssertEqual(try store.load(id: draft.descriptor.id), draft)
+        } else {
+            XCTAssertEqual(try file.resourceValues(forKeys: [.fileSizeKey]).fileSize, png.count)
+            XCTAssertThrowsError(try Data(contentsOf: file)) { error in
+                XCTAssertEqual((error as? CocoaError)?.code, .fileReadNoPermission)
+            }
+            XCTAssertThrowsError(try store.load(id: draft.descriptor.id)) { error in
+                XCTAssertEqual(error as? ShareDraftStoreError, .draftUnavailable)
+            }
+        }
+    }
+
+    private func canReopenProtectedDraft(in root: URL) throws -> Bool {
+        let control = root.appendingPathComponent("control")
+        try Data([1]).write(to: control, options: [.atomic, .completeFileProtectionUnlessOpen])
+        do {
+            _ = try Data(contentsOf: control)
+            return true
+        } catch CocoaError.fileReadNoPermission {
+            return false
+        }
     }
 
     func testPendingDraftRemainsAvailableAcrossProtectedFileReadFailures() throws {
@@ -114,14 +136,9 @@ final class ClipboardIntakeTests: XCTestCase {
             preferredFileName: "pending.png"
         )
         let marker = root.appendingPathComponent("pending.json")
-        // Use an independent protected file to distinguish a locked test
-        // machine from a broken draft. Neither state consumes the marker.
-        let probe = root.appendingPathComponent("control")
-        try Data([1]).write(to: probe, options: [.atomic, .completeFileProtectionUnlessOpen])
-        do {
-            _ = try Data(contentsOf: probe)
+        if try canReopenProtectedDraft(in: root) {
             XCTAssertEqual(try store.pending(), draft)
-        } catch CocoaError.fileReadNoPermission {
+        } else {
             XCTAssertThrowsError(try store.pending()) { error in
                 XCTAssertEqual(error as? ShareDraftStoreError, .draftUnavailable)
             }

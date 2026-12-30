@@ -827,12 +827,8 @@ final class ConnectionWorkflowState: ObservableObject {
                                 "Could not renew this secure device connection."
                             )
                         }
-                        let rotationMaterial = try rememberedStore.sessionMaterial(
-                            relationshipID: peer.relationshipID
-                        )
-                        try rememberedStore.rotate(
+                        try rememberedStore.advanceGeneration(
                             relationshipID: peer.relationshipID,
-                            opaqueCredential: rotationMaterial.opaqueCredential,
                             generation: authenticatedGeneration + 1
                         )
                     },
