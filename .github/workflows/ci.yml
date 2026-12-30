@@ -223,6 +223,7 @@ jobs:
           :app:lintDebug
           :app:testDebugUnitTest
           :app:assembleDebug
+          :app:assembleDebugAndroidTest
           :app:cyclonedxDirectBom
           --no-daemon
           --stacktrace

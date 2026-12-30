@@ -287,3 +287,11 @@ can identify the installed build:
 - Android: `android/app/src/main/java/dev/envoix/app/DebugBuild.kt`
 
 UDP GSO remains disabled on Android for emulator and device compatibility.
+
+Run `ANDROID_SERIAL=emulator-5554 scripts/android-instrument-smoke.sh` on
+a running test emulator. Substitute its serial and match the build ABI to
+the image. The script installs the debug app and test APK, checks startup,
+then runs the typed binding, queue, remembered device and NFC codec suites.
+It requires a positive passing test count. Set `ENVOIX_ANDROID_TEST_CLASS`
+to run a specific class or method. Set `ENVOIX_SKIP_BUILD=1` only when both
+debug APKs have already been built.
