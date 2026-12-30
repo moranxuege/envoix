@@ -357,7 +357,7 @@ final class RememberedPeerStore: RememberedPeerStoring, @unchecked Sendable {
 final class RememberPersistenceContext: @unchecked Sendable {
     private enum Target {
         case pending(PendingRememberedPeer)
-        case relationship(String)
+        case relationship(String, handle: String, release: @Sendable (String) -> Void)
     }
 
     private let lock = NSLock()
@@ -378,12 +378,25 @@ final class RememberPersistenceContext: @unchecked Sendable {
 
     init(
         peer: RememberedPeerSummary,
-        store: RememberedPeerStoring = RememberedPeerStore.shared
+        store: RememberedPeerStoring,
+        register: (Data) throws -> String,
+        release: @escaping @Sendable (String) -> Void
     ) throws {
         try store.acquireSession(peer.relationshipID)
+        do {
+            let handle = try register(store.credential(for: peer))
+            target = .relationship(peer.relationshipID, handle: handle, release: release)
+        } catch {
+            store.releaseSession(peer.relationshipID)
+            throw error
+        }
         self.store = store
-        target = .relationship(peer.relationshipID)
         relationshipLease = peer.relationshipID
+    }
+
+    var credentialReference: String? {
+        guard case let .relationship(_, handle, _) = target else { return nil }
+        return handle
     }
 
     deinit {
@@ -396,6 +409,9 @@ final class RememberPersistenceContext: @unchecked Sendable {
         }
         if let pending {
             try? store.discardPrepared(pending)
+        }
+        if case let .relationship(_, handle, release) = target {
+            release(handle)
         }
         if let relationshipLease {
             store.releaseSession(relationshipLease)
@@ -420,7 +436,7 @@ final class RememberPersistenceContext: @unchecked Sendable {
                             generation: generation
                         )
                         createdRelationshipID = pending.relationshipID
-                    case let .relationship(relationshipID):
+                    case let .relationship(relationshipID, _, _):
                         try store.rotate(
                             relationshipID: relationshipID,
                             opaqueCredential: opaqueCredential,

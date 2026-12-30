@@ -195,6 +195,13 @@ impl RememberedCredentialStore {
         Ok(RememberedCredentialRef(reference))
     }
 
+    fn release(&self, credential_ref: &RememberedCredentialRef) -> bool {
+        let Ok(mut entries) = self.entries.lock() else {
+            return false;
+        };
+        entries.remove(credential_ref.as_str()).is_some()
+    }
+
     fn get(
         &self,
         credential_ref: &RememberedCredentialRef,
@@ -382,6 +389,12 @@ pub fn acquire_remembered_credential(
     credential_ref: &RememberedCredentialRef,
 ) -> Result<RememberedCredential, super::TransferError> {
     remembered_credential_store().get(credential_ref)
+}
+
+/// Retire exactly one process handle. Other sessions may have registered the
+/// same protected credential independently.
+pub fn release_remembered_credential(credential_ref: &RememberedCredentialRef) -> bool {
+    remembered_credential_store().release(credential_ref)
 }
 
 pub fn register_remembered_credential(

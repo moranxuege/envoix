@@ -690,6 +690,10 @@ final class ConnectionWorkflowTests: XCTestCase {
 
         let gateway = RecordingRoomControlGateway()
         gateway.rememberedConnectHandler = { attempt, _, _, _ in
+            XCTAssertNoThrow(try deriveRememberedPresenceTag(
+                rememberedCredentialRef: attempt.credentialReference,
+                rememberedGeneration: attempt.generation
+            ))
             throw RememberedRoomConnectFailure(
                 reason: attempt.generation == 11 ? "expired" : "not found",
                 peerAuthenticated: false,
@@ -722,6 +726,11 @@ final class ConnectionWorkflowTests: XCTestCase {
             gateway.rememberedAttempts.map(\.generation),
             [11, 10]
         )
+        let handles = Set(gateway.rememberedAttempts.map(\.credentialReference))
+        XCTAssertEqual(handles.count, 1)
+        for handle in handles {
+            XCTAssertFalse(releaseProtectedRememberedCredential(credentialReference: handle))
+        }
         workflow.setRememberedReconnectEnabled(
             false,
             displayName: "My iPhone",
@@ -858,7 +867,8 @@ final class ConnectionWorkflowTests: XCTestCase {
         let info = envoixCoreInfo()
 
         XCTAssertEqual(info.ffiApiVersion, expectedCoreFFIAPIVersion)
-        XCTAssertEqual(expectedCoreFFIAPIVersion, 32)
+        XCTAssertEqual(expectedCoreFFIAPIVersion, 33)
+        XCTAssertTrue(info.capabilities.contains(expectedCredentialReleaseCapability))
         XCTAssertTrue(info.capabilities.contains(expectedOutboxSnapshotCapability))
         XCTAssertTrue(info.capabilities.contains("foreground_web_share_v1"))
         XCTAssertTrue(info.capabilities.contains(expectedWifiAwareOnlyCapability))

@@ -5,7 +5,6 @@ import android.os.SystemClock
 import dev.envoix.app.LoadedRememberedPeer
 import dev.envoix.app.RememberedPeerStore
 import dev.envoix.app.SettingsStore
-import dev.envoix.app.ffi.registerProtectedRememberedCredential
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -403,7 +402,6 @@ internal class RememberedRoomConnectionManager private constructor(
         private var failures = 0
         private var attemptGeneration: Long? = null
         private var attemptCredential: ByteArray? = null
-        private var credentialReference: String? = null
         private var attemptJob: Job? = null
         private var timeoutJob: Job? = null
         private var retryJob: Job? = null
@@ -680,7 +678,13 @@ internal class RememberedRoomConnectionManager private constructor(
             generation: Long,
             role: RememberedRoomConnectRole,
         ) {
-            val reference = credentialReference(loaded) ?: return
+            val reference =
+                runCatching { store.registerSessionCredential(loaded) }.getOrElse {
+                    releaseCurrentLease()
+                    releaseRelationshipLease()
+                    attention("Remembered credential could not be registered")
+                    return
+                }
             attemptGeneration = generation
             attemptCredential = loaded.opaqueCredential
             gatewayStarted = true
@@ -727,27 +731,6 @@ internal class RememberedRoomConnectionManager private constructor(
                         runCatching { gateway.close(RoomCloseReason.NetworkLost) }
                     }
                 }
-        }
-
-        private suspend fun credentialReference(loaded: LoadedRememberedPeer): String? {
-            credentialReference?.let { return it }
-            val reference =
-                runCatching {
-                    registerProtectedRememberedCredential(loaded.opaqueCredential)
-                }.getOrElse {
-                    releaseCurrentLease()
-                    releaseRelationshipLease()
-                    attention(it.message ?: "Remembered credential could not be registered")
-                    return null
-                }
-            return reference.takeIf(String::isNotBlank)?.also {
-                credentialReference = it
-            } ?: run {
-                releaseCurrentLease()
-                releaseRelationshipLease()
-                attention("Remembered credential could not be registered")
-                null
-            }
         }
 
         private suspend fun handle(event: RoomControlEvent) {
@@ -946,6 +929,7 @@ internal class RememberedRoomConnectionManager private constructor(
         private fun releaseRelationshipLease() {
             if (!relationshipLeaseHeld) return
             relationshipLeaseHeld = false
+            attemptCredential = null
             store.releaseSession(relationshipId)
         }
 

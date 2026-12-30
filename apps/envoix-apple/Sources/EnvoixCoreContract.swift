@@ -1,6 +1,6 @@
 import EnvoixCore
 
-let expectedCoreFFIAPIVersion: UInt32 = 32
+let expectedCoreFFIAPIVersion: UInt32 = 33
 let expectedApplicationBindingVersion: UInt32 = 1
 let expectedApplicationContractVersion: UInt16 = 6
 let expectedAgentProtocolVersion: UInt16 = 16
@@ -16,6 +16,7 @@ let expectedAgentHostControlCapability = "agent_host_control_v6"
 let expectedDeploymentEndpointsCapability = "deployment_endpoints_v1"
 let expectedWifiAwareOnlyCapability = "wifi_aware_only_data_v1"
 let expectedOutboxSnapshotCapability = "outbox_snapshot_v1"
+let expectedCredentialReleaseCapability = "remembered_credential_release_v1"
 
 func coreMatchesExpectedRoomControlContract(_ info: FfiCoreInfo) -> Bool {
     info.ffiApiVersion == expectedCoreFFIAPIVersion
@@ -30,4 +31,5 @@ func coreMatchesExpectedRoomControlContract(_ info: FfiCoreInfo) -> Bool {
         && info.capabilities.contains(expectedDeploymentEndpointsCapability)
         && info.capabilities.contains(expectedWifiAwareOnlyCapability)
         && info.capabilities.contains(expectedOutboxSnapshotCapability)
+        && info.capabilities.contains(expectedCredentialReleaseCapability)
 }

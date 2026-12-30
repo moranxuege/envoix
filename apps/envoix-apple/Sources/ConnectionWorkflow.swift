@@ -320,7 +320,6 @@ final class ConnectionWorkflowState: ObservableObject {
     private var leasedRememberedRelationshipID: String?
     private var rememberedFailureCounts: [String: Int] = [:]
     private var nextRememberedMode: [String: RememberedRoomConnectMode] = [:]
-    private var rememberedCredentialReferences: [String: String] = [:]
     private var rememberedRetryNotBefore: [String: Date] = [:]
     private var blockedRememberedRelationships = Set<String>()
     private var suppressedRememberedRelationships = Set<String>()
@@ -399,9 +398,6 @@ final class ConnectionWorkflowState: ObservableObject {
             suppressedRememberedRelationships.formIntersection(known)
             queuedRememberedRelationships.formIntersection(known)
             nextRememberedMode = nextRememberedMode.filter { known.contains($0.key) }
-            rememberedCredentialReferences = rememberedCredentialReferences.filter {
-                known.contains($0.key)
-            }
             rememberedFailureCounts = rememberedFailureCounts.filter { known.contains($0.key) }
             rememberedRetryNotBefore = rememberedRetryNotBefore.filter {
                 known.contains($0.key)
@@ -577,7 +573,6 @@ final class ConnectionWorkflowState: ObservableObject {
             blockedRememberedRelationships.remove(relationshipID)
             suppressedRememberedRelationships.remove(relationshipID)
             nextRememberedMode.removeValue(forKey: relationshipID)
-            rememberedCredentialReferences.removeValue(forKey: relationshipID)
             rememberedFailureCounts.removeValue(forKey: relationshipID)
             rememberedRetryNotBefore.removeValue(forKey: relationshipID)
             refreshRememberedRooms()
@@ -781,14 +776,9 @@ final class ConnectionWorkflowState: ObservableObject {
                 relationshipID: peer.relationshipID
             )
             relationship = material.summary
-            if let existing = rememberedCredentialReferences[peer.relationshipID] {
-                credentialReference = existing
-            } else {
-                credentialReference = try registerProtectedRememberedCredential(
-                    opaqueCredential: material.opaqueCredential
-                )
-                rememberedCredentialReferences[peer.relationshipID] = credentialReference
-            }
+            credentialReference = try registerProtectedRememberedCredential(
+                opaqueCredential: material.opaqueCredential
+            )
         } catch RememberedPeerStoreError.credentialInteractionRequired {
             return .credentialUnavailable(
                 RememberedPeerStoreError.credentialInteractionRequired.localizedDescription
@@ -805,6 +795,7 @@ final class ConnectionWorkflowState: ObservableObject {
             return .authenticatedFailure(error.localizedDescription)
         }
 
+        defer { _ = releaseProtectedRememberedCredential(credentialReference: credentialReference) }
         activeRememberedRelationshipID = peer.relationshipID
         controlPhase = mode == .connector
             ? .connectingRemembered

@@ -1075,26 +1075,20 @@ final class TransferViewModel: ObservableObject {
     ) {
         do {
             let persistence = try RememberPersistenceContext(peer: peer, store: rememberedStore)
-            do {
-                let credential = try rememberedStore.credential(for: peer)
-                let handle = try registerProtectedRememberedCredential(opaqueCredential: credential)
-                startSend(
-                    selectedPaths: selectedPaths,
+            startSend(
+                selectedPaths: selectedPaths,
+                settings: settings,
+                request: request(
+                    direction: .send,
+                    mode: .remembered,
                     settings: settings,
-                    request: request(
-                        direction: .send,
-                        mode: .remembered,
-                        settings: settings,
-                        rememberedCredentialRef: handle,
-                        rememberedGeneration: peer.generation,
-                        rememberedPreviousGeneration: peer.previousGeneration
-                    ),
-                    sourceAccess: sourceAccess,
-                    rememberPersistence: persistence
-                )
-            } catch {
-                handleFailed(error.localizedDescription)
-            }
+                    rememberedCredentialRef: persistence.credentialReference,
+                    rememberedGeneration: peer.generation,
+                    rememberedPreviousGeneration: peer.previousGeneration
+                ),
+                sourceAccess: sourceAccess,
+                rememberPersistence: persistence
+            )
         } catch {
             handleFailed(error.localizedDescription)
         }
@@ -1421,26 +1415,20 @@ final class TransferViewModel: ObservableObject {
     ) {
         do {
             let persistence = try RememberPersistenceContext(peer: peer, store: rememberedStore)
-            do {
-                let credential = try rememberedStore.credential(for: peer)
-                let handle = try registerProtectedRememberedCredential(opaqueCredential: credential)
-                startReceive(
-                    targetDirectory: outputDir,
+            startReceive(
+                targetDirectory: outputDir,
+                settings: settings,
+                request: request(
+                    direction: .receive,
+                    mode: .remembered,
                     settings: settings,
-                    request: request(
-                        direction: .receive,
-                        mode: .remembered,
-                        settings: settings,
-                        rememberedCredentialRef: handle,
-                        rememberedGeneration: peer.generation,
-                        rememberedPreviousGeneration: peer.previousGeneration
-                    ),
-                    destinationAccess: destinationAccess,
-                    rememberPersistence: persistence
-                )
-            } catch {
-                handleFailed(error.localizedDescription)
-            }
+                    rememberedCredentialRef: persistence.credentialReference,
+                    rememberedGeneration: peer.generation,
+                    rememberedPreviousGeneration: peer.previousGeneration
+                ),
+                destinationAccess: destinationAccess,
+                rememberPersistence: persistence
+            )
         } catch {
             handleFailed(error.localizedDescription)
         }
@@ -2467,7 +2455,7 @@ final class TransferViewModel: ObservableObject {
         code: String = "",
         token: String = "",
         rememberConsent: Bool = false,
-        rememberedCredentialRef: String = "",
+        rememberedCredentialRef: String? = nil,
         rememberedGeneration: UInt64 = 0,
         rememberedPreviousGeneration: UInt64? = nil,
         pathPolicy: FfiPathPolicy = .auto
@@ -2485,7 +2473,7 @@ final class TransferViewModel: ObservableObject {
             code: code,
             token: effectiveToken,
             rememberConsent: rememberConsent,
-            rememberedCredentialRef: rememberedCredentialRef,
+            rememberedCredentialRef: rememberedCredentialRef ?? "",
             rememberedGeneration: rememberedGeneration,
             rememberedPreviousGeneration: rememberedPreviousGeneration,
             broker: settings.serverUrl,
@@ -2661,6 +2649,17 @@ final class Observer: TransferObserver, @unchecked Sendable {
             guard let viewModel, viewModel.operationID == operationID else { return }
             body(viewModel)
         }
+    }
+}
+
+extension RememberPersistenceContext {
+    convenience init(peer: RememberedPeerSummary, store: RememberedPeerStoring) throws {
+        try self.init(
+            peer: peer,
+            store: store,
+            register: { try registerProtectedRememberedCredential(opaqueCredential: $0) },
+            release: { _ = releaseProtectedRememberedCredential(credentialReference: $0) }
+        )
     }
 }
 

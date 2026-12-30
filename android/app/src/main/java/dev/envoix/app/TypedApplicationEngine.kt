@@ -17,11 +17,12 @@ import kotlinx.coroutines.withContext
 import java.io.Closeable
 import java.util.concurrent.atomic.AtomicBoolean
 
-internal const val EXPECTED_FFI_API_VERSION: UInt = 32u
+internal const val EXPECTED_FFI_API_VERSION: UInt = 33u
 internal const val EXPECTED_APPLICATION_BINDING_VERSION: UInt = 1u
 internal const val EXPECTED_APPLICATION_CONTRACT_VERSION: UShort = 6u
 private const val TYPED_APPLICATION_CAPABILITY = "typed_application_contract_v6"
 private const val PERSISTENT_APPLICATION_CAPABILITY = "persistent_application_engine_v1"
+private const val CREDENTIAL_RELEASE_CAPABILITY = "remembered_credential_release_v1"
 
 internal class IncompatibleApplicationBinding(
     message: String,
@@ -35,12 +36,13 @@ internal fun validateApplicationBinding(
         binding.bindingVersion != EXPECTED_APPLICATION_BINDING_VERSION ||
         binding.contractVersion != EXPECTED_APPLICATION_CONTRACT_VERSION ||
         TYPED_APPLICATION_CAPABILITY !in core.capabilities ||
-        PERSISTENT_APPLICATION_CAPABILITY !in core.capabilities
+        PERSISTENT_APPLICATION_CAPABILITY !in core.capabilities ||
+        CREDENTIAL_RELEASE_CAPABILITY !in core.capabilities
     ) {
         throw IncompatibleApplicationBinding(
             "Unsupported Envoix binding: FFI ${core.ffiApiVersion}, " +
                 "binding ${binding.bindingVersion}, contract ${binding.contractVersion}; " +
-                "requires typed application and persistent Engine capabilities",
+                "requires typed application, persistent Engine and credential release capabilities",
         )
     }
 }

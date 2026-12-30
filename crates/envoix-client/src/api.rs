@@ -58,7 +58,7 @@ pub use options::{PathPolicy, TransferOptions};
 pub use source::{
     InvitationConsumption, InvitationLease, InviteSecretRef, PeerSource, RememberedCredentialRef,
     SharedTokenRef, TransferMode, acquire_invitation, acquire_remembered_credential,
-    acquire_shared_token, register_remembered_credential,
+    acquire_shared_token, register_remembered_credential, release_remembered_credential,
 };
 
 /// Runtime settings shared by every Manifest v2 route.

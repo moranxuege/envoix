@@ -11,7 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use envoix_client::api::{
     Capabilities, Client, CreatedInvitation, InvitationError, InvitationErrorCode, InviteV2,
     PathPolicy, PeerSource, RememberedCredentialRef, RoomCode, TransferOptions, TransferRole,
-    ValidatedInvitation, register_remembered_credential,
+    ValidatedInvitation, register_remembered_credential, release_remembered_credential,
 };
 use envoix_client::{DEFAULT_RELAY_URL, DEFAULT_RENDEZVOUS_BROKER, PeerDescriptor};
 
@@ -42,7 +42,7 @@ pub use web_share::*;
 #[cfg(feature = "android-jni")]
 mod android_jni;
 
-const ENVOIX_FFI_API_VERSION: u32 = 32;
+const ENVOIX_FFI_API_VERSION: u32 = 33;
 
 static FFI_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CREATED_INVITATIONS: OnceLock<Mutex<HashMap<(String, TransferRole), PeerSource>>> =
@@ -535,6 +535,7 @@ pub fn envoix_core_info() -> FfiCoreInfo {
         capabilities: vec![
             "canonical_transfer_job_v2".into(),
             "outbox_snapshot_v1".into(),
+            "remembered_credential_release_v1".into(),
             "foreground_web_share_v1".into(),
             "typed_staged_provider_job_v1".into(),
             "manifest_v2_session".into(),
@@ -666,6 +667,15 @@ pub fn register_protected_remembered_credential(
     register_remembered_credential(&opaque_credential)
         .map(|reference| reference.as_str().to_string())
         .map_err(op_err)
+}
+
+/// Release a registration after its last connection or transfer attempt.
+/// Returns false for an unknown or already released reference.
+#[uniffi::export]
+pub fn release_protected_remembered_credential(credential_reference: String) -> bool {
+    release_remembered_credential(&RememberedCredentialRef::from_process_handle(
+        credential_reference,
+    ))
 }
 
 impl FfiPairingInvite {

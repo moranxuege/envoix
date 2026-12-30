@@ -10,7 +10,6 @@ import android.content.pm.ServiceInfo
 import android.os.IBinder
 import androidx.annotation.StringRes
 import androidx.core.app.NotificationCompat
-import dev.envoix.app.ffi.registerProtectedRememberedCredential
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -73,9 +72,9 @@ class TransferService : Service() {
     override fun onDestroy() {
         val activeAttempts = callbacks.values.toList()
         callbacks.clear()
+        activeAttempts.forEach(ManifestCallback::cancelAttempt)
         specs.values.forEach(::releaseRememberedSession)
         progressTrackers.clear()
-        activeAttempts.forEach(ManifestCallback::cancelAttempt)
         scope.cancel()
         super.onDestroy()
     }
@@ -118,7 +117,7 @@ class TransferService : Service() {
                 "start_failed",
                 RecoveryAction.Retry,
             )
-            OpLog.add("manifest-v2 start rejected: ${error.message ?: error::class.java.simpleName}")
+            OpLog.add("manifest-v2 start rejected kind=${error.javaClass.simpleName}")
         } finally {
             leaveForegroundIfIdle()
         }
@@ -149,6 +148,53 @@ class TransferService : Service() {
         val reservedId = intent.getLongExtra(EXTRA_ID, -1L)
         val rememberedRelationshipId =
             intent.getStringExtra(EXTRA_REMEMBERED_RELATIONSHIP_ID)?.takeIf(String::isNotBlank)
+        val store = RememberedPeerStore.get(this)
+        if (rememberedRelationshipId != null && !store.acquireSession(rememberedRelationshipId)) {
+            failReservedStart(
+                reservedId,
+                uiText(R.string.service_remembered_device_busy),
+                "remembered_device_busy",
+                RecoveryAction.Retry,
+            )
+            return
+        }
+        // Acquire before reading the credential so revocation cannot race setup.
+        // Only a successfully installed spec takes ownership across retries.
+        var spec: ManifestSpec? = null
+        try {
+            spec = prepareNew(intent, direction, reservedId, rememberedRelationshipId) ?: return
+        } finally {
+            if (spec == null && rememberedRelationshipId != null) store.releaseSession(rememberedRelationshipId)
+        }
+        val id = spec.id
+        specs[id] = spec
+        try {
+            persistSpecs()
+            startNative(spec)
+        } catch (error: Throwable) {
+            callbacks.remove(id)?.cancelAttempt()
+            progressTrackers.remove(id)
+            releaseRememberedSession(specs.remove(id))
+            throw error
+        }
+        // Keep launch metadata visible without publishing synthetic readiness.
+        // The native Joining event is the authoritative waiting-for-peer
+        // barrier used before room control acknowledges an incoming offer.
+        TransferRepository.update(id) {
+            it.copy(
+                qrPayload = spec.qrPayload,
+                jobId = spec.jobId,
+                log = addLog(it.log, "canonical Manifest v2 session started"),
+            )
+        }
+    }
+
+    private fun prepareNew(
+        intent: Intent,
+        direction: Direction,
+        reservedId: Long,
+        rememberedRelationshipId: String?,
+    ): ManifestSpec? {
         val remembered =
             rememberedRelationshipId?.let { RememberedPeerStore.get(this).load(it) }
         if (rememberedRelationshipId != null && remembered == null) {
@@ -158,7 +204,7 @@ class TransferService : Service() {
                 "remembered_device_missing",
                 RecoveryAction.RePair,
             )
-            return
+            return null
         }
         val room =
             remembered?.summary?.label
@@ -170,7 +216,7 @@ class TransferService : Service() {
                         "room_unavailable",
                         RecoveryAction.RePair,
                     )
-                    return
+                    return null
                 }
         val broker = remembered?.summary?.broker ?: intent.getStringExtra(EXTRA_BROKER).orEmpty()
         val relay = remembered?.summary?.relay ?: intent.getStringExtra(EXTRA_RELAY).orEmpty()
@@ -179,23 +225,6 @@ class TransferService : Service() {
             intent.getBooleanExtra(EXTRA_INVITATION_CREATOR, qrPayload != null)
         val useRoom = intent.getBooleanExtra(EXTRA_USE_ROOM, true)
         val useMdns = intent.getBooleanExtra(EXTRA_USE_MDNS, true)
-        val protectedReference =
-            remembered?.let {
-                val reference =
-                    runCatching {
-                        registerProtectedRememberedCredential(it.opaqueCredential)
-                    }.getOrNull()
-                if (reference.isNullOrBlank()) {
-                    failReservedStart(
-                        reservedId,
-                        uiText(R.string.service_remembered_device_unlock_failed),
-                        "remembered_credential_unavailable",
-                        RecoveryAction.Retry,
-                    )
-                    return
-                }
-                reference
-            }
         val rememberLabel =
             intent
                 .getStringExtra(EXTRA_REMEMBER_LABEL)
@@ -235,7 +264,7 @@ class TransferService : Service() {
                     error = uiText(R.string.service_pairing_route_required),
                 )
             }
-            return
+            return null
         }
         if (useRoom && broker.isBlank()) {
             TransferRepository.update(id) {
@@ -244,7 +273,7 @@ class TransferService : Service() {
                     error = uiText(R.string.service_room_broker_required),
                 )
             }
-            return
+            return null
         }
         if (direction == Direction.Send && jobId.isNullOrBlank()) {
             TransferRepository.update(id) {
@@ -253,10 +282,10 @@ class TransferService : Service() {
                     error = uiText(R.string.service_prepared_job_missing),
                 )
             }
-            return
+            return null
         }
         val pendingRemember =
-            if (rememberLabel == null) {
+            if (remembered != null || rememberLabel == null) {
                 null
             } else {
                 try {
@@ -268,7 +297,7 @@ class TransferService : Service() {
                         "relationship_prepare_failed",
                         RecoveryAction.Retry,
                     )
-                    return
+                    return null
                 }
             }
         val sessionRelationshipId =
@@ -280,6 +309,23 @@ class TransferService : Service() {
                 groupLabel = remembered?.summary?.label ?: pendingRemember?.label,
             )
         }
+        val protectedReference =
+            remembered?.let {
+                val reference =
+                    runCatching {
+                        RememberedPeerStore.get(this).registerSessionCredential(it)
+                    }.getOrNull()
+                if (reference.isNullOrBlank()) {
+                    failReservedStart(
+                        id,
+                        uiText(R.string.service_remembered_device_unlock_failed),
+                        "remembered_credential_unavailable",
+                        RecoveryAction.Retry,
+                    )
+                    return null
+                }
+                reference
+            }
         val spec =
             ManifestSpec(
                 id = id,
@@ -304,31 +350,19 @@ class TransferService : Service() {
                 restorable = false,
             )
         if (
-            sessionRelationshipId != null &&
-            !RememberedPeerStore.get(this).acquireSession(sessionRelationshipId)
+            pendingRemember != null &&
+            !RememberedPeerStore.get(this).acquireSession(pendingRemember.relationshipId)
         ) {
-            pendingRemember?.let { RememberedPeerStore.get(this).discard(it) }
+            RememberedPeerStore.get(this).discard(pendingRemember)
             TransferRepository.update(id) {
                 it.copy(
                     status = Status.Failed,
                     error = uiText(R.string.service_remembered_device_busy),
                 )
             }
-            return
+            return null
         }
-        specs[id] = spec
-        persistSpecs()
-        startNative(spec)
-        // Keep launch metadata visible without publishing synthetic readiness.
-        // The native Joining event is the authoritative waiting-for-peer
-        // barrier used before room control acknowledges an incoming offer.
-        TransferRepository.update(id) {
-            it.copy(
-                qrPayload = spec.qrPayload,
-                jobId = spec.jobId,
-                log = addLog(it.log, "canonical Manifest v2 session started"),
-            )
-        }
+        return spec
     }
 
     private fun startNative(spec: ManifestSpec) {
@@ -899,9 +933,15 @@ class TransferService : Service() {
     }
 
     private fun releaseRememberedSession(spec: ManifestSpec?) {
+        if (spec == null) return
         val store = RememberedPeerStore.get(this)
-        spec?.pendingRemember?.let(store::discard)
-        spec?.rememberedRelationshipId?.let(store::releaseSession)
+        try {
+            spec.pendingRemember?.let(store::discard)
+        } catch (error: Exception) {
+            OpLog.add("remembered pairing discard failed kind=${error.javaClass.simpleName}")
+        } finally {
+            spec.rememberedRelationshipId?.let(store::releaseSession)
+        }
     }
 
     private fun restoreSessions() {

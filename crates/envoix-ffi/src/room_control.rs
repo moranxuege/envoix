@@ -1250,6 +1250,28 @@ mod tests {
     }
 
     #[test]
+    fn releasing_a_registration_only_retires_its_own_process_handle() {
+        let mut opaque = b"ENVR\x01".to_vec();
+        opaque.extend_from_slice(&[0x5a; 32]);
+        let register = || crate::register_protected_remembered_credential(opaque.clone()).unwrap();
+        let first = register();
+        let other = register();
+        let tag = derive_remembered_presence_tag(first.clone(), 3).unwrap();
+        assert!(crate::release_protected_remembered_credential(
+            first.clone()
+        ));
+        assert!(!crate::release_protected_remembered_credential(
+            first.clone()
+        ));
+        assert!(derive_remembered_presence_tag(first, 3).is_err());
+        assert_eq!(
+            derive_remembered_presence_tag(other.clone(), 3).unwrap(),
+            tag
+        );
+        assert!(crate::release_protected_remembered_credential(other));
+    }
+
+    #[test]
     fn remembered_presence_tag_uses_registered_credential_without_exposing_it() {
         let mut opaque = b"ENVR".to_vec();
         opaque.push(1);
@@ -1259,7 +1281,8 @@ mod tests {
 
         let current =
             derive_remembered_presence_tag(reference.clone(), 7).expect("current presence tag");
-        let next = derive_remembered_presence_tag(reference, 8).expect("next presence tag");
+        let next = derive_remembered_presence_tag(reference.clone(), 8).expect("next presence tag");
+        assert!(crate::release_protected_remembered_credential(reference));
 
         assert_eq!(
             current.len(),

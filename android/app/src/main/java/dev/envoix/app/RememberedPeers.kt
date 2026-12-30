@@ -11,6 +11,8 @@ import dev.envoix.app.ffi.FfiApplicationVaultException
 import dev.envoix.app.ffi.FfiRememberedRelationship
 import dev.envoix.app.ffi.envoixApplicationBindingInfo
 import dev.envoix.app.ffi.envoixCoreInfo
+import dev.envoix.app.ffi.registerProtectedRememberedCredential
+import dev.envoix.app.ffi.releaseProtectedRememberedCredential
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -65,7 +67,10 @@ internal class RememberedPeerStore private constructor(
             check(!closed) { "Saved device storage is closed" }
             return owner.value
         }
-    private val activeRelationships = mutableSetOf<String>()
+
+    // A session reserves its relationship before opening the vault. Only
+    // sessions using an existing pairing need a process credential handle.
+    private val activeRelationships = mutableMapOf<String, String?>()
     private val mutableChanges =
         MutableSharedFlow<Unit>(
             replay = 1,
@@ -192,11 +197,26 @@ internal class RememberedPeerStore private constructor(
     }
 
     @Synchronized
-    fun acquireSession(relationshipId: String): Boolean = activeRelationships.add(relationshipId)
+    fun acquireSession(relationshipId: String): Boolean {
+        if (closed || relationshipId in activeRelationships) return false
+        activeRelationships[relationshipId] = null
+        return true
+    }
+
+    @Synchronized
+    fun registerSessionCredential(peer: LoadedRememberedPeer): String {
+        val id = peer.summary.relationshipId
+        check(id in activeRelationships) { "Remembered session is not active" }
+        activeRelationships[id]?.let { return it }
+        val reference = registerProtectedRememberedCredential(peer.opaqueCredential)
+        check(reference.isNotBlank()) { "Remembered credential could not be registered" }
+        activeRelationships[id] = reference
+        return reference
+    }
 
     @Synchronized
     fun releaseSession(relationshipId: String) {
-        activeRelationships.remove(relationshipId)
+        activeRelationships.remove(relationshipId)?.let(::releaseProtectedRememberedCredential)
     }
 
     fun requestRefresh() {
@@ -207,6 +227,7 @@ internal class RememberedPeerStore private constructor(
     override fun close() {
         if (closed) return
         closed = true
+        activeRelationships.keys.toList().forEach(::releaseSession)
         if (owner.isInitialized()) owner.value.close()
     }
 

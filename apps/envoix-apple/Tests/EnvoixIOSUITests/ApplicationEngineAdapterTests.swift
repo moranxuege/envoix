@@ -418,6 +418,39 @@ final class ApplicationEngineAdapterTests: XCTestCase {
         await reopened.close()
     }
 
+    func testTransferRegistrationEndsWithItsOwnerAndLeavesTheSavedPeerUsable() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let adapter = try ApplicationEngineAdapter.openPersistent(
+            stateDirectory: directory,
+            vault: MemoryApplicationVault()
+        )
+        let store = adapter.relationshipStore
+        let peer = try commitRelationship(in: store)
+        XCTAssertThrowsError(try RememberPersistenceContext(
+            peer: peer,
+            store: store,
+            register: { _ in throw CocoaError(.fileReadUnknown) },
+            release: { _ in XCTFail("A failed registration has no handle to release") }
+        ))
+
+        var owner: RememberPersistenceContext? = try RememberPersistenceContext(peer: peer, store: store)
+        let handle = try XCTUnwrap(owner?.credentialReference)
+        XCTAssertNoThrow(try deriveRememberedPresenceTag(
+            rememberedCredentialRef: handle, rememberedGeneration: peer.generation
+        ))
+        XCTAssertThrowsError(try store.acquireSession(peer.relationshipID))
+        owner = nil
+        XCTAssertThrowsError(try deriveRememberedPresenceTag(
+            rememberedCredentialRef: handle, rememberedGeneration: peer.generation
+        ))
+        XCTAssertEqual(try store.credential(for: peer), opaqueCredential(seed: 0x43))
+        try store.acquireSession(peer.relationshipID)
+        store.releaseSession(peer.relationshipID)
+        await adapter.close()
+    }
+
     func testCredentialVaultCallbacksCommitThenRotateOnTheSameOwner() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)

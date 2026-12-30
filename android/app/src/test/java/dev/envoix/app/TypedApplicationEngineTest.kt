@@ -48,17 +48,10 @@ class TypedApplicationEngineTest {
         assertThrows(IncompatibleApplicationBinding::class.java) {
             validateApplicationBinding(core.copy(capabilities = emptyList()), binding)
         }
-        assertThrows(IncompatibleApplicationBinding::class.java) {
-            validateApplicationBinding(
-                core.copy(capabilities = listOf("persistent_application_engine_v1")),
-                binding,
-            )
-        }
-        assertThrows(IncompatibleApplicationBinding::class.java) {
-            validateApplicationBinding(
-                core.copy(capabilities = listOf("typed_application_contract_v6")),
-                binding,
-            )
+        core.capabilities.forEach { missing ->
+            assertThrows(IncompatibleApplicationBinding::class.java) {
+                validateApplicationBinding(core.copy(capabilities = core.capabilities - missing), binding)
+            }
         }
     }
 
@@ -123,7 +116,7 @@ class TypedApplicationEngineTest {
     // test does, so raising the core version fails this suite first.
     @Test
     fun `expected binding versions match the current core contract`() {
-        assertEquals(32u, EXPECTED_FFI_API_VERSION)
+        assertEquals(33u, EXPECTED_FFI_API_VERSION)
         assertEquals(1u, EXPECTED_APPLICATION_BINDING_VERSION)
         assertEquals(6.toUShort(), EXPECTED_APPLICATION_CONTRACT_VERSION)
     }
@@ -136,6 +129,7 @@ class TypedApplicationEngineTest {
                 listOf(
                     "typed_application_contract_v6",
                     "persistent_application_engine_v1",
+                    "remembered_credential_release_v1",
                 ),
         )
 

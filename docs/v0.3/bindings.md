@@ -6,7 +6,7 @@ Status: normative for M5 and later platform migrations.
 
 The native library exposes two independent versions:
 
-- UniFFI API `32` identifies the complete native symbol/type surface.
+- UniFFI API `33` identifies the complete native symbol/type surface.
 - application binding `1` projects application contract `6`.
 
 Callers must check both `envoixCoreInfo()` and
@@ -139,6 +139,13 @@ with a 100 MiB limit on each complete selection. A repeated seal preserves
 the original decision. Persist the queue record only after this call
 succeeds. A successful cancellation releases that job's snapshot.
 Immediate sends continue to use `sealForSend()`.
+
+FFI API 33 adds `remembered_credential_release_v1`. Each successful call to
+`registerProtectedRememberedCredential` creates an independent process
+reference. Its owner calls `releaseProtectedRememberedCredential` after the
+last attempt, including cancellation and setup failures. Releasing the same
+reference twice returns false on the second call. Other registrations and
+the saved device in protected storage remain intact.
 
 The binding intentionally uses sorted record arrays instead of foreign maps so
 Swift and Kotlin receive identical ordering. Bulk file bytes, endpoint details,

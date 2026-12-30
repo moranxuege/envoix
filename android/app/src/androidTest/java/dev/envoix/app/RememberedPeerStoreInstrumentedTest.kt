@@ -6,6 +6,8 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import dev.envoix.app.ffi.FfiApplicationErrorCode
 import dev.envoix.app.ffi.FfiApplicationException
 import dev.envoix.app.ffi.FfiApplicationVaultException
+import dev.envoix.app.ffi.deriveRememberedPresenceTag
+import dev.envoix.app.ffi.releaseProtectedRememberedCredential
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -22,6 +24,38 @@ import java.util.UUID
 @RunWith(AndroidJUnit4::class)
 class RememberedPeerStoreInstrumentedTest {
     private val context = ApplicationProvider.getApplicationContext<Context>()
+
+    @Test
+    fun sessionOwnsTheProcessHandleAndKeepsTheProtectedRecord() {
+        val environment = TestEnvironment(context)
+        val store = environment.open()
+        try {
+            val peer = store.prepare("phone", "broker", "relay")
+            val id = peer.relationshipId
+            val initial = opaqueCredential(0x33)
+            assertTrue(store.create(peer, initial, 0))
+            val loaded = checkNotNull(store.load(id))
+            assertThrows(IllegalStateException::class.java) { store.registerSessionCredential(loaded) }
+            assertTrue(store.acquireSession(id))
+            val first = store.registerSessionCredential(loaded)
+            assertEquals(first, store.registerSessionCredential(loaded))
+            assertFalse(store.acquireSession(id))
+            val tag = deriveRememberedPresenceTag(first, 0uL)
+            store.releaseSession(id)
+            assertFalse(releaseProtectedRememberedCredential(first))
+            assertArrayEquals(initial, store.load(id)?.opaqueCredential)
+
+            assertTrue(store.acquireSession(id))
+            val next = store.registerSessionCredential(checkNotNull(store.load(id)))
+            assertNotEquals(first, next)
+            assertEquals(tag, deriveRememberedPresenceTag(next, 0uL))
+            store.close()
+            assertFalse(releaseProtectedRememberedCredential(next))
+        } finally {
+            store.close()
+            environment.cleanup()
+        }
+    }
 
     @Test
     fun engineOwnsRoundTripRotationRestartAndRevocation() {
