@@ -187,23 +187,30 @@ jobs:
       - name: Test Android production-signing guard
         working-directory: android
         run: |
-          partial_log="$RUNNER_TEMP/android-signing-partial.log"
-          if ENVOIX_ANDROID_KEY_ALIAS=incomplete \
-            ../scripts/with-build-cache-guard.sh ./gradlew help --no-daemon \
-            >"$partial_log" 2>&1; then
-            echo 'partial Android signing configuration was accepted' >&2
-            exit 1
-          fi
-          grep -F 'Android production signing configuration is incomplete' "$partial_log"
+          unset ENVOIX_ANDROID_KEYSTORE_PATH ENVOIX_ANDROID_KEYSTORE_PASSWORD \
+            ENVOIX_ANDROID_KEY_ALIAS ENVOIX_ANDROID_KEY_PASSWORD
 
-          required_log="$RUNNER_TEMP/android-signing-required.log"
-          if ../scripts/with-build-cache-guard.sh ./gradlew help \
-            -Penvoix.requireProductionSigning=true --no-daemon \
-            >"$required_log" 2>&1; then
-            echo 'required Android production signing was accepted without credentials' >&2
-            exit 1
-          fi
-          grep -F 'Android production signing is required' "$required_log"
+          expect_signing_rejection() {
+            local scenario="$1" expected="$2" output
+            shift 2
+            if output=$("$@" 2>&1); then
+              echo "::error::Android accepted the $scenario signing configuration" >&2
+              exit 1
+            fi
+            if [[ "$output" != *"$expected"* ]]; then
+              echo "::error::Android $scenario signing check failed without the expected diagnostic" >&2
+              printf '%s\n' "$output" | tail -n 40 | sed 's/^/Gradle | /' >&2
+              exit 1
+            fi
+            echo "$expected"
+          }
+
+          expect_signing_rejection partial 'Android production signing configuration is incomplete' \
+            env ENVOIX_ANDROID_KEY_ALIAS=incomplete \
+            ../scripts/with-build-cache-guard.sh ./gradlew help --no-daemon
+          expect_signing_rejection missing 'Android production signing is required' \
+            ../scripts/with-build-cache-guard.sh ./gradlew help \
+            -Penvoix.requireProductionSigning=true --no-daemon
       - name: Lint, test, and build Android
         working-directory: android
         env:
