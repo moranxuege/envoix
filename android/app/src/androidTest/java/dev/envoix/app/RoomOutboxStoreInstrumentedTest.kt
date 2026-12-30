@@ -50,6 +50,33 @@ class RoomOutboxStoreInstrumentedTest {
     }
 
     @Test
+    fun queueDemandFollowsOnlyRoomsWaitingForAnOfferOrReply() {
+        val root = Files.createTempDirectory("envoix-room-outbox-demand").toFile()
+        try {
+            var now = 1_000L
+            val store = RoomOutboxStore.forTesting(root.resolve("outbox.json")) { now }
+
+            fun demand() = store.refreshForExpiry().queuedRelationships
+
+            val first = store.enqueue("one", "1".repeat(32), listOf("first"), 1, 0, 1L)
+            now++
+            val second = store.enqueue("one", "2".repeat(32), listOf("second"), 1, 0, 1L)
+            store.enqueue("two", "3".repeat(32), listOf("third"), 1, 0, 1L)
+            store.reserveForSeal("draft", "4".repeat(32), listOf("draft"), 1, 0, 1L)
+            assertEquals(setOf("one", "two"), demand())
+            val offer = requireNotNull(store.claimNext("one")?.offerId)
+            assertTrue(store.markNeedsAttention(second.id, "retry"))
+            assertEquals(setOf("one", "two"), demand())
+            assertTrue(store.markTransferring(first.id, offer, 42L))
+            assertEquals(setOf("two"), demand())
+            now += RoomOutboxEntry.LIFETIME_MS
+            assertTrue(demand().isEmpty())
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun interruptedAtomicWriteStillProtectsThePreviousQueue() {
         val root = Files.createTempDirectory("envoix-room-recovery").toFile()
         try {
@@ -212,12 +239,27 @@ class RoomOutboxStoreInstrumentedTest {
                 )
             requireNotNull(store.claimNext("relationship-a"))
 
-            assertTrue(runCatching { store.removeAllInactive("relationship-a") }.isFailure)
+            val released = mutableSetOf<String>()
+
+            fun removeRoom() =
+                store.removeAllInactive("relationship-a") { entries ->
+                    entries.mapTo(released, RoomOutboxEntry::id)
+                }
+
+            assertTrue(runCatching { removeRoom() }.isFailure)
+            assertTrue(released.isEmpty())
             assertEquals(2, store.entries("relationship-a").size)
 
             assertTrue(store.requeue(active.id, requireNotNull(store.entries().first { it.id == active.id }.offerId)))
             assertTrue(store.markNeedsAttention(queued.id, "review"))
-            assertEquals(2, store.removeAllInactive("relationship-a").size)
+            val interrupted =
+                runCatching {
+                    store.removeAllInactive("relationship-a") { error("Storage unavailable") }
+                }
+            assertTrue(interrupted.isFailure)
+            assertEquals(2, store.entries("relationship-a").size)
+            assertEquals(2, removeRoom().size)
+            assertEquals(setOf(active.id, queued.id), released)
             assertTrue(store.entries("relationship-a").isEmpty())
         } finally {
             root.deleteRecursively()

@@ -77,7 +77,13 @@ internal data class RoomOutboxSnapshot(
     val entries: List<RoomOutboxEntry>,
     val expired: List<RoomOutboxEntry>,
     val nextExpiryMs: Long?,
-)
+) {
+    val queuedRelationships: Set<String>
+        get() =
+            entries
+                .filter { it.state == RoomOutboxState.Queued || it.state == RoomOutboxState.Offering }
+                .mapTo(mutableSetOf(), RoomOutboxEntry::relationshipId)
+}
 
 internal class RoomOutboxStore private constructor(
     private val file: File,
@@ -372,13 +378,15 @@ internal class RoomOutboxStore private constructor(
     }
 
     /**
-     * Atomically removes every inactive entry owned by one relationship.
-     *
-     * An active preparation, offer, or transfer blocks the whole operation;
-     * callers never get a partially emptied room.
+     * Validate the entire room before releasing any files. Keep the same
+     * snapshot under the store lock until cleanup and the index write finish.
+     * If cleanup fails, retain ownership records for a later removal attempt.
      */
     @Synchronized
-    fun removeAllInactive(relationshipId: String): List<RoomOutboxEntry> {
+    fun removeAllInactive(
+        relationshipId: String,
+        beforeRemove: (List<RoomOutboxEntry>) -> Unit = {},
+    ): List<RoomOutboxEntry> {
         val current = readEntries().toMutableList()
         val owned = current.filter { it.relationshipId == relationshipId }
         check(
@@ -391,6 +399,7 @@ internal class RoomOutboxStore private constructor(
             "This room still has an active queued transfer."
         }
         if (owned.isEmpty()) return emptyList()
+        beforeRemove(owned)
         current.removeAll { it.relationshipId == relationshipId }
         persist(current)
         return owned

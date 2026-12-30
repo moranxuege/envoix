@@ -137,20 +137,14 @@ internal class RememberedRoomConnectionManager private constructor(
         }
     }
 
-    fun setQueuedWork(
-        relationshipId: String,
-        queued: Boolean,
-    ) {
+    fun setQueuedWork(relationships: Set<String>) {
         scope.launch {
-            if (queued) {
-                queuedWorkRelationships += relationshipId
-            } else {
-                queuedWorkRelationships -= relationshipId
-            }
-            if (shouldRunLinks()) {
-                reconcile()
-                links[relationshipId]?.setQueuedWork(queued)
-            }
+            // Apply one complete outbox snapshot so refreshes never switch
+            // roles based on a partially updated queue.
+            if (queuedWorkRelationships == relationships) return@launch
+            queuedWorkRelationships.clear()
+            queuedWorkRelationships.addAll(relationships)
+            if (shouldRunLinks()) reconcile()
         }
     }
 

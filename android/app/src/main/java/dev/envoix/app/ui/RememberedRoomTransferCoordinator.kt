@@ -237,21 +237,17 @@ internal class RememberedRoomTransferCoordinator private constructor(
                             ) {
                                 "This room is still offering files."
                             }
-                            val currentTransfers =
-                                TransferRepository.transfers.value.associateBy { it.id }
-                            val entries = outbox.entries(relationshipId)
-                            entries.forEach { entry ->
-                                val transfer =
-                                    entry.transferId?.let(currentTransfers::get)
-                                check(transfer == null || transfer.status.isTerminalState()) {
-                                    "This room still has an active file transfer."
+                            outbox.removeAllInactive(relationshipId) { entries ->
+                                val currentTransfers =
+                                    TransferRepository.transfers.value.associateBy { it.id }
+                                entries.forEach { entry ->
+                                    val transfer = entry.transferId?.let(currentTransfers::get)
+                                    check(transfer == null || transfer.status.isTerminalState()) {
+                                        "This room still has an active file transfer."
+                                    }
                                 }
+                                entries.forEach(::deleteOwnedManifestArtifacts)
                             }
-                            // Keep the durable rows until every app-owned job
-                            // artifact is gone, so a storage failure remains
-                            // retryable instead of orphaning hidden data.
-                            entries.forEach(::deleteOwnedManifestArtifacts)
-                            outbox.removeAllInactive(relationshipId)
                             Unit
                         } catch (error: Throwable) {
                             forgettingRelationships.remove(relationshipId)
@@ -472,24 +468,15 @@ internal class RememberedRoomTransferCoordinator private constructor(
         val loaded = snapshot.entries
         cachedOutbox = loaded
         val grouped = loaded.groupBy(RoomOutboxEntry::relationshipId)
-        val relationships = mutableStates.value.keys + grouped.keys
+        val previous = mutableStates.value
         mutableStates.value =
-            relationships.associateWith { relationshipId ->
-                (mutableStates.value[relationshipId] ?: RememberedRoomTransferState())
-                    .copy(outbox = grouped[relationshipId].orEmpty())
+            buildMap {
+                for (id in previous.keys + grouped.keys) {
+                    val state = (previous[id] ?: EMPTY_STATE).copy(outbox = grouped[id].orEmpty())
+                    if (state != EMPTY_STATE) put(id, state)
+                }
             }
-        val queuedRelationships =
-            loaded
-                .filter {
-                    it.state == RoomOutboxState.Queued ||
-                        it.state == RoomOutboxState.Offering
-                }.mapTo(mutableSetOf(), RoomOutboxEntry::relationshipId)
-        (relationships + queuedRelationships).forEach { relationshipId ->
-            manager.setQueuedWork(
-                relationshipId,
-                relationshipId in queuedRelationships,
-            )
-        }
+        manager.setQueuedWork(snapshot.queuedRelationships)
         dispatchIfPossible()
     }
 
@@ -801,10 +788,8 @@ internal class RememberedRoomTransferCoordinator private constructor(
     ) {
         mutableStates.value =
             mutableStates.value.toMutableMap().apply {
-                put(
-                    relationshipId,
-                    transform(get(relationshipId) ?: RememberedRoomTransferState()),
-                )
+                val state = transform(get(relationshipId) ?: EMPTY_STATE)
+                if (state == EMPTY_STATE) remove(relationshipId) else put(relationshipId, state)
             }
     }
 
@@ -846,6 +831,7 @@ internal class RememberedRoomTransferCoordinator private constructor(
     )
 
     companion object {
+        private val EMPTY_STATE = RememberedRoomTransferState()
         private const val RECEIVER_START_TIMEOUT_MS = 10_000L
         private const val INCOMING_OFFER_TIMEOUT_MS = 60_000L
 
