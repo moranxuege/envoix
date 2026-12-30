@@ -734,11 +734,7 @@ final class TransferViewModel: ObservableObject {
         browserShareOnly: Bool = false
     ) {
         self.rememberedStore = rememberedStore
-        browserShareRoot = browserShareOnly
-            ? FileManager.default.temporaryDirectory.appendingPathComponent(
-                "envoix-browser-\(UUID().uuidString)", isDirectory: true
-            )
-            : nil
+        browserShareRoot = browserShareOnly ? BrowserShareWorkspace.makeRoot() : nil
     }
 
     deinit {
@@ -746,6 +742,17 @@ final class TransferViewModel: ObservableObject {
             try? FileManager.default.removeItem(at: browserShareRoot)
         }
     }
+
+    #if os(iOS)
+    func photoDraftStore() throws -> ShareDraftStore {
+        guard let browserShareRoot else { return try ShareDraftStore.live() }
+        // Finalizing Photos writes a pending marker. Never overwrite the
+        // Share extension's pending delivery with a browser-only selection.
+        return ShareDraftStore(
+            rootDirectory: browserShareRoot.appendingPathComponent("photos", isDirectory: true)
+        )
+    }
+    #endif
 
     private struct PreparedSelection {
         let job: FfiTransferJobV2

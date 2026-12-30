@@ -1,4 +1,6 @@
+import CoreImage
 import EnvoixCore
+import SwiftUI
 import XCTest
 @testable import Envoix_iOS
 
@@ -730,6 +732,54 @@ final class ConnectionWorkflowTests: XCTestCase {
         )
     }
 
+    func testBrowserPhotosArePrivateToTheSheetAndReleasedWithIt() throws {
+        let image = Data("selected image".utf8)
+        let second = TransferViewModel(browserShareOnly: true)
+        let secondStore = try second.photoDraftStore()
+        let other = try secondStore.stage(
+            data: image, contentTypeIdentifier: "public.jpeg", mediaKind: .image, preferredFileName: "other.jpg"
+        )
+        let staged: URL
+        do {
+            let draft = TransferViewModel(browserShareOnly: true)
+            let root = try XCTUnwrap(draft.browserShareRoot)
+            let store = try draft.photoDraftStore()
+            let item = try store.stage(
+                data: image, contentTypeIdentifier: "public.jpeg", mediaKind: .image, preferredFileName: "photo.jpg"
+            )
+            staged = try XCTUnwrap(item.fileURLs.first)
+            XCTAssertTrue(staged.standardizedFileURL.path.hasPrefix(root.standardizedFileURL.path + "/"))
+            XCTAssertEqual(try Data(contentsOf: staged), image)
+            _ = try store.claimPending()
+            withExtendedLifetime(draft) {}
+        }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staged.path))
+        XCTAssertEqual(try secondStore.pending()?.descriptor.id, other.descriptor.id)
+        withExtendedLifetime(second) {}
+    }
+
+    func testBrowserColdStartCleanupSkipsNewDraftsAndUnrelatedItems() async throws {
+        let manager = FileManager.default
+        let cache = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: cache) }
+        let stale = BrowserShareWorkspace.makeRoot(in: cache)
+        let current = BrowserShareWorkspace.makeRoot(in: cache)
+        let unrelated = cache.appendingPathComponent("envoix-browser-unrelated")
+        let link = BrowserShareWorkspace.makeRoot(in: cache)
+        let ordinaryFile = URL(fileURLWithPath: BrowserShareWorkspace.makeRoot(in: cache).path)
+        try manager.createDirectory(at: stale, withIntermediateDirectories: true)
+        try manager.createDirectory(at: unrelated, withIntermediateDirectories: true)
+        try manager.createSymbolicLink(at: link, withDestinationURL: unrelated)
+        try Data("original".utf8).write(to: ordinaryFile)
+        let cleanup = BrowserShareWorkspace.cleanAtLaunch(in: cache)
+        try manager.createDirectory(at: current, withIntermediateDirectories: true)
+        await cleanup.value
+        XCTAssertFalse(manager.fileExists(atPath: stale.path))
+        for kept in [unrelated, current, link, ordinaryFile] {
+            XCTAssertTrue(manager.fileExists(atPath: kept.path))
+        }
+    }
+
     func testBrowserSheetReleasesOnlyItsOwnTemporaryManifestDirectory() throws {
         let root: URL
         let second = TransferViewModel(browserShareOnly: true)
@@ -774,7 +824,17 @@ final class ConnectionWorkflowTests: XCTestCase {
         }
         let handle = try XCTUnwrap(session.handle)
         XCTAssertTrue(handle.isRunning())
-        XCTAssertNotNil(QRCode.image(from: handle.url()))
+        let image = try XCTUnwrap(QRCode.image(from: handle.url()))
+        let renderer = ImageRenderer(content: QRCard(image: image, size: 184))
+        renderer.scale = 3
+        let code = try XCTUnwrap(renderer.cgImage)
+        let detector = try XCTUnwrap(CIDetector(
+            ofType: CIDetectorTypeQRCode,
+            context: CIContext(options: [.useSoftwareRenderer: true]),
+            options: [CIDetectorAccuracy: CIDetectorAccuracyHigh]
+        ))
+        let feature = detector.features(in: CIImage(cgImage: code)).first as? CIQRCodeFeature
+        XCTAssertTrue(feature?.messageString == handle.url(), "QR card must encode the exact link")
         let url = try XCTUnwrap(URL(string: handle.url() + "/d/0"))
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 5

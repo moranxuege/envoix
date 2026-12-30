@@ -5,6 +5,34 @@ import UniformTypeIdentifiers
 import UIKit
 #endif
 
+/// Only the iOS app's private temporary directory is eligible for a
+/// cold-start sweep. The macOS temporary directory may host other processes.
+enum BrowserShareWorkspace {
+    private static let prefix = "envoix-browser-"
+
+    static func makeRoot(in directory: URL = FileManager.default.temporaryDirectory) -> URL {
+        directory.appendingPathComponent(prefix + UUID().uuidString, isDirectory: true)
+    }
+
+    #if os(iOS)
+    @discardableResult
+    static func cleanAtLaunch(in directory: URL = FileManager.default.temporaryDirectory) -> Task<Void, Never> {
+        // Snapshot names before the first scene can create a new selection.
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: directory.path)) ?? []
+        return Task.detached(priority: .utility) {
+            for name in names where name.hasPrefix(prefix) {
+                guard let id = UUID(uuidString: String(name.dropFirst(prefix.count))),
+                      name == prefix + id.uuidString else { continue }
+                let root = directory.appendingPathComponent(name, isDirectory: true)
+                let values = try? root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+                guard values?.isDirectory == true, values?.isSymbolicLink == false else { continue }
+                try? FileManager.default.removeItem(at: root)
+            }
+        }
+    }
+    #endif
+}
+
 /// The browser gets its own selection. A pending native send or inbound
 /// share-extension draft must never be published by opening this sheet.
 struct BrowserShareView: View {

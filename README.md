@@ -65,8 +65,10 @@ restarts a link. Browser selections are independent of queued Room sends.
 
 Android stages the selected provider files in a temporary app cache without
 taking a lasting URI grant. Allow enough free space for those copies. Apple
-uses the selected file URLs or an imported Photos draft. Closing the sheet
-releases its temporary files and leaves originals alone.
+uses the selected file URLs. On iOS a Photos import stays in the sheet's own
+directory, separate from files waiting in the Share extension. Closing the
+sheet releases temporary files and leaves originals alone. iOS also removes
+abandoned browser drafts at the next launch after a forced exit.
 
 For the CLI, choose the sending device's private IPv4 address and keep the
 command open. To preview on the same device, use `127.0.0.1`.

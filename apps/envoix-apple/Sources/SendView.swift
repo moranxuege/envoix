@@ -1515,7 +1515,7 @@ struct SendView: View {
         }
 
         do {
-            let store = try ShareDraftStore.live()
+            let store = try viewModel.photoDraftStore()
             let importer = PhotoDraftImporter(store: store)
             photoImporter = importer
             try importer.start(

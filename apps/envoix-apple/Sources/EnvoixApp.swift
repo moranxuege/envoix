@@ -10,6 +10,9 @@ struct EnvoixApp: App {
     #endif
 
     init() {
+        #if os(iOS)
+        BrowserShareWorkspace.cleanAtLaunch()
+        #endif
         migrateRetiredDeploymentDefaults()
         UserDefaults.standard.removeObject(forKey: "envoix.token")
     }
