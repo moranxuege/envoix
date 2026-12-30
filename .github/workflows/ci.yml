@@ -225,9 +225,28 @@ jobs:
           android/app/build/reports/cyclonedx-direct/envoix-android.cdx.json
       - name: Verify packaged JNI library
         run: |
-          test -s android/app/build/outputs/apk/debug/app-debug.apk
-          unzip -Z1 android/app/build/outputs/apk/debug/app-debug.apk | grep -Fx 'lib/arm64-v8a/libenvoix_ffi.so'
-          if unzip -Z1 android/app/build/outputs/apk/debug/app-debug.apk | grep -Fq 'libenvoix_jni.so'; then
+          set -euo pipefail
+          apk=android/app/build/outputs/apk/debug/app-debug.apk
+          original=android/app/build/generated/envoix/jniLibs/arm64-v8a/libenvoix_ffi.so
+          packaged="$RUNNER_TEMP/libenvoix_ffi.so"
+          test -s "$apk"
+          unzip -Z1 "$apk" > "$RUNNER_TEMP/apk-entries"
+          if grep -Fq 'libenvoix_jni.so' "$RUNNER_TEMP/apk-entries"; then
             echo 'legacy libenvoix_jni.so must not be packaged' >&2
             exit 1
           fi
+          unzip -p "$apk" lib/arm64-v8a/libenvoix_ffi.so > "$packaged"
+          readelf --sections --wide "$packaged" > "$RUNNER_TEMP/apk-sections"
+          if grep -Fq ' .symtab ' "$RUNNER_TEMP/apk-sections"; then
+            echo 'Packaged Rust library still contains the static symbol table' >&2
+            exit 1
+          fi
+          exported_symbols() {
+            readelf --dyn-syms --wide "$1" |
+              awk '$7 != "UND" && ($5 == "GLOBAL" || $5 == "WEAK") { print $4, $5, $6, $8 }' |
+              LC_ALL=C sort
+          }
+          exported_symbols "$original" > "$RUNNER_TEMP/native-exports"
+          exported_symbols "$packaged" > "$RUNNER_TEMP/apk-exports"
+          test -s "$RUNNER_TEMP/native-exports"
+          diff -u "$RUNNER_TEMP/native-exports" "$RUNNER_TEMP/apk-exports"

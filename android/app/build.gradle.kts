@@ -1,5 +1,6 @@
 import org.cyclonedx.gradle.CyclonedxDirectTask
 import org.cyclonedx.model.Component
+import java.util.Properties
 
 plugins {
     id("com.android.application")
@@ -212,6 +213,19 @@ val buildEnvoixNativeAndroid by tasks.registering {
 android {
     namespace = "dev.envoix.app"
     compileSdk = 34
+    // Use the same NDK as cargo-ndk so AGP can strip the packaged copy
+    // while leaving the original Rust library available for symbolication.
+    providers.environmentVariable("ANDROID_NDK_HOME").orNull?.takeIf { it.isNotBlank() }?.let { home ->
+        val metadata = File(home, "source.properties")
+        if (metadata.isFile) {
+            val properties = Properties()
+            metadata.inputStream().use(properties::load)
+            properties.getProperty("Pkg.Revision")?.trim()?.takeIf { it.isNotEmpty() }?.let { revision ->
+                ndkPath = home
+                ndkVersion = revision
+            }
+        }
+    }
     testBuildType =
         providers
             .gradleProperty("envoix.testBuildType")
