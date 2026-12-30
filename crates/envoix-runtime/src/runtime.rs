@@ -2100,10 +2100,8 @@ async fn create_agent_transfer(
     device: String,
     paths: Vec<PathBuf>,
 ) -> Result<AgentResponse> {
-    {
-        let store = lock(&runtime.store)?;
-        store.resolve_device(&device)?;
-    }
+    // Preparing a folder may outlive a rename, unpairing or replacement under the same label.
+    let recipient = lock(&runtime.store)?.resolve_device(&device)?;
     let mut job = api::CanonicalTransferJob::new(api::CompressionPolicyV2::Smart)?;
     for path in paths {
         if !path.is_absolute() {
@@ -2121,7 +2119,7 @@ async fn create_agent_transfer(
     if job.lifecycle() != api::JobLifecycle::ReadyToSend {
         bail!("Transfer source preparation requires a user decision");
     }
-    let transfer = outbox::enqueue(&runtime, &device, job).await?;
+    let transfer = outbox::enqueue(&runtime, &recipient, job).await?;
     let transfer_id = &transfer.id;
     record_agent_event(
         &runtime,
@@ -5720,6 +5718,84 @@ mod tests {
                 }
             ]
         ));
+    }
+
+    #[test]
+    fn queued_send_keeps_its_recipient_after_rename_during_preparation() {
+        check_recipient_during_preparation(false);
+    }
+
+    #[test]
+    fn queued_send_stops_on_revocation_during_preparation() {
+        check_recipient_during_preparation(true);
+    }
+
+    fn check_recipient_during_preparation(revoke: bool) {
+        let executor = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .unwrap();
+        executor.block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let state = directory.path().join("state");
+            let runtime =
+                EnvoixRuntime::open_desktop(&state, &state.join("settings"), "test").unwrap();
+            let source = directory.path().join("private.txt");
+            fs::write(&source, b"for the original recipient").unwrap();
+            let pair = || {
+                let mut store = lock(&runtime.inner.store).unwrap();
+                let device = store
+                    .prepare_device("Tablet", DEFAULT_RENDEZVOUS_BROKER, None)
+                    .unwrap();
+                let id = device.id().to_owned();
+                store
+                    .commit_device(device, &opaque_credential(), 0)
+                    .unwrap();
+                lock(&runtime.inner.active_rooms)
+                    .unwrap()
+                    .insert(id.clone(), Arc::new(ActiveRoomControl::new()));
+                id
+            };
+            let original = pair();
+            // Resolve the selector, then hold the first filesystem operation without timing sleeps.
+            let (release, hold) = oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || hold.blocking_recv());
+            let send = runtime.call(AgentRequest::CreateTransfer {
+                device: "tablet".into(),
+                paths: vec![source.clone()],
+            });
+            tokio::pin!(send);
+            tokio::select! {
+                biased;
+                response = &mut send => panic!("expected pending file preparation: {response:?}"),
+                _ = std::future::ready(()) => {}
+            }
+            {
+                let mut store = lock(&runtime.inner.store).unwrap();
+                if revoke {
+                    store.forget_device(&original).unwrap();
+                } else {
+                    store.rename_device(&original, "Original").unwrap();
+                }
+            }
+            let replacement = pair();
+            release.send(()).unwrap();
+            blocker.await.unwrap().unwrap();
+            let response = send.await;
+            if revoke {
+                assert!(matches!(response, AgentResponse::Error { .. }));
+                assert!(lock(&runtime.inner.store).unwrap().transfers().is_empty());
+                assert_eq!(fs::read_dir(state.join("outbox/jobs")).unwrap().count(), 0);
+            } else {
+                let AgentResponse::TransferCreated { transfer } = response else {
+                    panic!("unexpected response: {response:?}");
+                };
+                assert_ne!(transfer.relationship_id.as_str(), replacement);
+                assert_eq!(transfer.relationship_id.as_str(), original);
+            }
+            assert_eq!(fs::read(source).unwrap(), b"for the original recipient");
+        });
     }
 
     #[tokio::test]

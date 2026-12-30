@@ -182,9 +182,12 @@ shown above apply on Windows.
 `devices forget <ID-or-label> --yes` revokes that remembered credential and
 stops future reconnects without deleting completed Inbox files or history.
 `transfers create` seals the selected roots into durable content and queues one
-Transfer. If the remembered Room is connected, the peer immediately receives
-the normal file offer; otherwise the Agent dispatches it after reconnect. A
-process restart preserves queued and in-flight state.
+Transfer. The desktop runtime resolves a device name before scanning files.
+Renaming the device keeps the original recipient. Revoking trust during
+preparation prevents queuing, even if a new device takes the same name.
+If the remembered Room is connected, the peer immediately receives the normal
+file offer. Otherwise the runtime dispatches it after reconnect. A process
+restart preserves queued and in-flight state.
 
 Queued desktop sends and Apple Files selections in remembered rooms use a
 single snapshot per task when the combined file size is at most 100 MiB

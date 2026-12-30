@@ -18,7 +18,7 @@ fn job_path(runtime: &AgentRuntime, transfer: &Transfer) -> Option<PathBuf> {
 
 pub(super) async fn enqueue(
     runtime: &AgentRuntime,
-    device: &str,
+    recipient: &RememberedDeviceRecord,
     job: api::CanonicalTransferJob,
 ) -> Result<Transfer> {
     let (content_id, transfer_id) = agent_transfer_ids(&job)?;
@@ -26,8 +26,9 @@ pub(super) async fn enqueue(
     let store = api::TransferJobStore::new(jobs(runtime));
     let path = store.job_path(job.job_id());
     store.seal_for_outbox(job).await?;
-    let result = lock(&runtime.store)
-        .and_then(|mut state| Ok(state.create_transfer(device, transfer_id, content_id, bytes)?));
+    let result = lock(&runtime.store).and_then(|mut state| {
+        Ok(state.create_transfer(recipient.id(), transfer_id, content_id, bytes)?)
+    });
     if result.is_err() {
         discard(&path);
     }

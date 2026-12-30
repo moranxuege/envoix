@@ -1667,10 +1667,18 @@ impl ProductStore {
     ) -> Result<RememberedDeviceRecord, EngineStoreError> {
         let selector = selector.trim();
         validate_device_selector(selector).map_err(EngineStoreError::Io)?;
-        self.device_records()
-            .into_iter()
-            .find(|device| device.id == selector || device.label.eq_ignore_ascii_case(selector))
-            .ok_or_else(|| EngineStoreError::InvalidState("remembered device is missing".into()))
+        // A known relationship ID stays bound to that relationship even after revocation.
+        // A different device may have an identical display name.
+        let known_id = RelationshipId::parse(selector)
+            .is_ok_and(|id| self.engine.state().snapshot.relationships.contains_key(&id));
+        let record = if known_id {
+            self.device_record(selector)
+        } else {
+            self.device_records()
+                .into_iter()
+                .find(|device| device.label.eq_ignore_ascii_case(selector))
+        };
+        record.ok_or_else(|| EngineStoreError::InvalidState("remembered device is missing".into()))
     }
 
     pub fn create_transfer(
@@ -3143,6 +3151,27 @@ mod tests {
         store.forget_device(&id).unwrap();
         assert!(store.device_record(&id).is_none());
         assert!(vault.values.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn device_ids_take_precedence_over_labels_even_after_revocation() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut store = ProductStore::open(directory.path()).unwrap();
+        let mut ids = ["Tablet", "Phone"].map(|name| {
+            let pending = store.prepare_device(name, "broker", None).unwrap();
+            let id = pending.id().to_owned();
+            store
+                .commit_device(pending, &opaque_credential(), 0)
+                .unwrap();
+            id
+        });
+        ids.sort();
+        let [other, original] = ids;
+        store.rename_device(&other, &original).unwrap();
+        assert_eq!(store.resolve_device(&original).unwrap().id(), original);
+        store.forget_device(&original).unwrap();
+        assert!(store.resolve_device(&original).is_err());
+        assert!(store.device_record(&other).is_some());
     }
 
     #[test]
