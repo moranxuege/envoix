@@ -51,6 +51,53 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
     )
 }
 
+impl ChannelConnection {
+    fn queue(&self, frame: ManifestV2Frame) {
+        self.outgoing.send(frame).unwrap();
+    }
+
+    fn queue_blocks(
+        &self,
+        start: EntryStartV2,
+        bytes: &[u8],
+        indices: std::ops::Range<usize>,
+        complete: bool,
+    ) {
+        self.queue(ManifestV2Frame::EntryStart(start));
+        let block = start.plaintext_block_bytes as usize;
+        for index in indices {
+            let chunk = &bytes[index * block..((index + 1) * block).min(bytes.len())];
+            self.queue(ManifestV2Frame::EntryBlock(EntryBlockV2 {
+                identity: start.identity,
+                entry_id: start.entry_id,
+                block_index: index as u64,
+                plaintext_offset: index as u64 * u64::from(start.plaintext_block_bytes),
+                plaintext_length: chunk.len() as u32,
+                encoded_bytes: chunk.to_vec(),
+            }));
+        }
+        if complete {
+            self.queue(ManifestV2Frame::EntryComplete(EntryCompleteV2 {
+                identity: start.identity,
+                entry_id: start.entry_id,
+                final_size: bytes.len() as u64,
+                final_digest: ContentDigestV2(*blake3::hash(bytes).as_bytes()),
+                completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+            }));
+        }
+    }
+
+    fn cancel_job(&self, identity: JobGenerationV2) {
+        use envoix_protocol::manifest_v2_frames::{CancelScopeV2, CancelV2};
+        self.queue(ManifestV2Frame::Cancel(CancelV2 {
+            identity,
+            scope: CancelScopeV2::Job,
+            entry_id: None,
+            failure_code: 1,
+        }));
+    }
+}
+
 #[async_trait]
 impl ManifestV2FrameConnection for ChannelConnection {
     fn negotiated_manifest_alpn(&self) -> Option<&[u8]> {
@@ -707,17 +754,10 @@ async fn deferred_standalone_files_only_wait_for_possible_name_collisions() {
     }
 }
 
-async fn transfer_prepared_job(
-    base: &Path,
-    mut job: CanonicalTransferJob,
-    smart: bool,
-) -> (ChannelConnection, Vec<EntryResultV2>) {
-    let manifest = job.seal_for_send().unwrap().clone();
-    let offer = build_manifest_offer_v2(manifest).unwrap();
-
+async fn plan_for_job(base: &Path, offer: &ManifestOfferV2) -> DestinationWritePlanV2 {
     let target = base.join("received");
-    let plan = DestinationWritePlanV2::create(
-        &offer,
+    DestinationWritePlanV2::create(
+        offer,
         DestinationRequestV2 {
             target_directory: target,
             copy_staging_directory: None,
@@ -730,7 +770,116 @@ async fn transfer_prepared_job(
         },
     )
     .await
-    .unwrap();
+    .unwrap()
+}
+
+#[tokio::test]
+async fn adjacent_files_share_a_sync_only_for_a_ready_valid_start() {
+    use crate::test_support::FILE_BYTES;
+
+    struct AtCredit<F>(F);
+    impl<F: Fn() + Send + Sync> ManifestV2ProgressSink for AtCredit<F> {
+        fn on_progress(&self, bytes: u64, _: u64) {
+            if bytes > 0 {
+                assert_eq!(bytes, FILE_BYTES.len() as u64);
+                (self.0)();
+            }
+        }
+        fn on_phase(&self, _: ManifestV2ProgressPhase) {}
+    }
+
+    // The next start is buffered, late, or repeats the wrong entry.
+    for buffered in [Some(1), None, Some(0)] {
+        let temp = tempdir().unwrap();
+        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+        for name in ["a", "b"] {
+            let path = temp.path().join(name);
+            fs::write(&path, FILE_BYTES).await.unwrap();
+            job.add_local_path(path).await.unwrap();
+        }
+        job.prepare_all().await.unwrap();
+        let offer = build_manifest_offer_v2(job.seal_for_send().unwrap().clone()).unwrap();
+        let plan = plan_for_job(temp.path(), &offer).await;
+        let accept = plan.create_initial_accept(&offer).unwrap();
+        let identity = accept.identity;
+        let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
+        let mut sink = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+            .await
+            .unwrap();
+        let store = ReceiverDataPlaneStoreV2::new(temp.path().join("receiver-state"));
+        let path = store.ledger_path(identity);
+        let (sender, mut receiver) = connection_pair();
+        let first = EntryStartV2 {
+            identity,
+            entry_id: 0,
+            encoding: EntryEncodingV2::Identity,
+            plaintext_block_bytes: DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
+        };
+        sender.queue_blocks(first, FILE_BYTES, 0..1, true);
+        let start = |entry_id| {
+            sender.queue(ManifestV2Frame::EntryStart(EntryStartV2 {
+                entry_id,
+                ..first
+            }))
+        };
+        if let Some(id) = buffered {
+            start(id);
+        }
+        let progress = AtCredit(|| {
+            // At the first byte credit the next start must already be present
+            // if it was ready. A late peer waits for credit before sending it.
+            let journal = std::fs::read_to_string(&path).unwrap();
+            let last: ReceiverEntryCheckpointV2 =
+                serde_json::from_str(journal.lines().last().unwrap()).unwrap();
+            assert_eq!(last.entry_id, u32::from(buffered == Some(1)));
+            if buffered.is_none() {
+                start(1);
+            }
+            sender.cancel_job(identity);
+        });
+        let receive = ManifestV2DataPlane::receive(
+            &offer,
+            &mut ledger,
+            &store,
+            &mut sink,
+            &mut receiver,
+            &progress,
+            &NoopManifestV2ResultGate,
+        );
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), receive)
+            .await
+            .expect("a delayed EntryStart must not hold back the previous file");
+        assert!(matches!(
+            result,
+            Err(ManifestV2DataError::UnexpectedFrame(_))
+        ));
+        let restored = store.load(identity).await.unwrap().unwrap();
+        restored.validate(&offer.manifest).unwrap();
+        assert!(restored.entries[0].completion.is_some());
+        assert_eq!(restored.entries[1].start.is_some(), buffered != Some(0));
+        assert_eq!(restored.entries[1].plaintext_bytes, 0);
+        if buffered == Some(1) {
+            // Simulate a crash between the two newline-delimited records.
+            let mut bytes = fs::read(&path).await.unwrap();
+            assert_eq!(bytes.pop(), Some(b'\n'));
+            fs::write(&path, bytes).await.unwrap();
+            let torn = store.load(identity).await.unwrap().unwrap();
+            torn.validate(&offer.manifest).unwrap();
+            assert_eq!(torn.entries[0], restored.entries[0]);
+            assert!(torn.entries[1].start.is_none());
+        }
+    }
+}
+
+async fn transfer_prepared_job(
+    base: &Path,
+    mut job: CanonicalTransferJob,
+    smart: bool,
+) -> (ChannelConnection, Vec<EntryResultV2>) {
+    let manifest = job.seal_for_send().unwrap().clone();
+    let offer = build_manifest_offer_v2(manifest).unwrap();
+
+    let plan = plan_for_job(base, &offer).await;
     let accept = plan.create_initial_accept(&offer).unwrap();
     let mut destination = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
         .await
@@ -1212,51 +1361,11 @@ impl StagedFile {
         indices: std::ops::Range<usize>,
         complete: bool,
     ) {
-        use envoix_protocol::manifest_v2_frames::{CancelScopeV2, CancelV2};
-        let identity = self.ledger.identity;
         let (sender, mut receiver) = connection_pair();
         receiver.repair = !self.ledger.repairs.is_empty();
         let start = self.ledger.entries[0].start.unwrap();
-        sender
-            .outgoing
-            .send(ManifestV2Frame::EntryStart(start))
-            .unwrap();
-        let block = start.plaintext_block_bytes as usize;
-        for index in indices {
-            let chunk = &bytes[index * block..((index + 1) * block).min(bytes.len())];
-            sender
-                .outgoing
-                .send(ManifestV2Frame::EntryBlock(EntryBlockV2 {
-                    identity,
-                    entry_id: 0,
-                    block_index: index as u64,
-                    plaintext_offset: index as u64 * u64::from(start.plaintext_block_bytes),
-                    plaintext_length: chunk.len() as u32,
-                    encoded_bytes: chunk.to_vec(),
-                }))
-                .unwrap();
-        }
-        if complete {
-            sender
-                .outgoing
-                .send(ManifestV2Frame::EntryComplete(EntryCompleteV2 {
-                    identity,
-                    entry_id: 0,
-                    final_size: bytes.len() as u64,
-                    final_digest: ContentDigestV2(*blake3::hash(bytes).as_bytes()),
-                    completion_choice: EntryCompletionChoiceV2::PayloadComplete,
-                }))
-                .unwrap();
-        }
-        sender
-            .outgoing
-            .send(ManifestV2Frame::Cancel(CancelV2 {
-                identity,
-                scope: CancelScopeV2::Job,
-                entry_id: None,
-                failure_code: 1,
-            }))
-            .unwrap();
+        sender.queue_blocks(start, bytes, indices, complete);
+        sender.cancel_job(start.identity);
         let err = ManifestV2DataPlane::receive(
             &self.offer,
             &mut self.ledger,
@@ -1279,35 +1388,20 @@ impl StagedFile {
         &mut self,
         digest: ContentDigestV2,
     ) -> Result<EntryDigestDecisionV2, ManifestV2DataError> {
-        use envoix_protocol::manifest_v2_frames::{CancelScopeV2, CancelV2};
         let mut sink = self.reopen().await.unwrap();
         let (mut sender, mut receiver) = connection_pair();
-        sender
-            .outgoing
-            .send(ManifestV2Frame::EntryStart(
-                self.ledger.entries[0].start.unwrap(),
-            ))
-            .unwrap();
-        sender
-            .outgoing
-            .send(ManifestV2Frame::EntryContentDigest(
-                EntryContentDigestFrameV2 {
-                    identity: self.ledger.identity,
-                    entry_id: 0,
-                    digest,
-                    decision: EntryDigestDecisionV2::Proposed,
-                },
-            ))
-            .unwrap();
-        sender
-            .outgoing
-            .send(ManifestV2Frame::Cancel(CancelV2 {
+        sender.queue(ManifestV2Frame::EntryStart(
+            self.ledger.entries[0].start.unwrap(),
+        ));
+        sender.queue(ManifestV2Frame::EntryContentDigest(
+            EntryContentDigestFrameV2 {
                 identity: self.ledger.identity,
-                scope: CancelScopeV2::Job,
-                entry_id: None,
-                failure_code: 1,
-            }))
-            .unwrap();
+                entry_id: 0,
+                digest,
+                decision: EntryDigestDecisionV2::Proposed,
+            },
+        ));
+        sender.cancel_job(self.ledger.identity);
         let result = ManifestV2DataPlane::receive(
             &self.offer,
             &mut self.ledger,
@@ -1393,20 +1487,9 @@ async fn single_block_retires_invalid_contents_with_an_immediate_or_delayed_comp
         let mut sink = staged.reopen().await.unwrap();
         let identity = staged.ledger.identity;
         let (sender, mut receiver) = connection_pair();
-        let send = |frame| sender.outgoing.send(frame).unwrap();
-        send(ManifestV2Frame::EntryStart(
-            staged.ledger.entries[0].start.unwrap(),
-        ));
-        send(ManifestV2Frame::EntryBlock(EntryBlockV2 {
-            identity,
-            entry_id: 0,
-            block_index: 0,
-            plaintext_offset: 0,
-            plaintext_length: bytes.len() as u32,
-            encoded_bytes: bytes.to_vec(),
-        }));
+        sender.queue_blocks(staged.ledger.entries[0].start.unwrap(), bytes, 0..1, false);
         let complete = || {
-            send(ManifestV2Frame::EntryComplete(EntryCompleteV2 {
+            sender.queue(ManifestV2Frame::EntryComplete(EntryCompleteV2 {
                 identity,
                 entry_id: 0,
                 final_size: bytes.len() as u64,

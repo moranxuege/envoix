@@ -627,13 +627,23 @@ impl ReceiverJournal {
         &mut self,
         checkpoint: &mut ReceiverEntryCheckpointV2,
     ) -> Result<(), ManifestV2DataError> {
+        self.append_entries(std::slice::from_mut(checkpoint)).await
+    }
+
+    async fn append_entries(
+        &mut self,
+        checkpoints: &mut [ReceiverEntryCheckpointV2],
+    ) -> Result<(), ManifestV2DataError> {
         // Only snapshots carry the full index. Each journal line carries one
         // idempotent update, so appending N blocks takes O(N) total bytes.
-        let hashes = std::mem::take(&mut checkpoint.block_hashes);
-        let encoded = serde_json::to_vec(checkpoint);
-        checkpoint.block_hashes = hashes;
-        let mut bytes = encoded?;
-        bytes.push(b'\n');
+        let mut bytes = Vec::new();
+        for checkpoint in checkpoints {
+            let hashes = std::mem::take(&mut checkpoint.block_hashes);
+            let encoded = serde_json::to_writer(&mut bytes, &*checkpoint);
+            checkpoint.block_hashes = hashes;
+            encoded?;
+            bytes.push(b'\n');
+        }
         self.file.write_all(&bytes).await?;
         self.file.flush().await?;
         self.file.sync_data().await?;
@@ -1107,6 +1117,7 @@ impl ManifestV2DataPlane {
         progress.on_phase(ManifestV2ProgressPhase::Transferring);
         progress.on_progress(completed_plaintext_bytes, total_plaintext_bytes);
         let mut journal = store.begin_journal(ledger).await?;
+        let mut prefetched_start = None;
         let mut completion_hasher = blake3::Hasher::new();
         for entry in &offer.manifest.entries {
             let checkpoint_index = entry.entry_id as usize;
@@ -1153,21 +1164,19 @@ impl ManifestV2DataPlane {
                 continue;
             }
             let plan = ledger.accept.entry_plans[checkpoint_index];
-            let start = recv_entry_start(connection, identity, entry.entry_id).await?;
-            {
+            let start = if let Some(start) = prefetched_start.take() {
+                start
+            } else {
+                let start = recv_entry_start(connection, identity, entry.entry_id).await?;
                 let checkpoint = &mut ledger.entries[checkpoint_index];
-                match checkpoint.start {
-                    Some(existing) if existing != start => {
-                        return Err(ManifestV2DataError::DigestConflict);
-                    }
-                    None => checkpoint.start = Some(start),
-                    Some(_) => {}
+                if checkpoint.start.is_some_and(|existing| existing != start) {
+                    return Err(ManifestV2DataError::DigestConflict);
                 }
+                checkpoint.start = Some(start);
                 checkpoint.payload_retired = false;
-            }
-            journal
-                .append(&mut ledger.entries[checkpoint_index])
-                .await?;
+                journal.append(checkpoint).await?;
+                start
+            };
             if entry.kind == ManifestEntryKindV2::Directory {
                 receive_directory(
                     entry,
@@ -1188,7 +1197,7 @@ impl ManifestV2DataPlane {
                     )
                     .await?;
                 }
-                receive_file(
+                prefetched_start = receive_file(
                     entry,
                     plan,
                     smart_blocks,
@@ -1660,7 +1669,7 @@ async fn receive_file<C, S>(
     completed_plaintext_bytes: &mut u64,
     total_plaintext_bytes: u64,
     progress: &dyn ManifestV2ProgressSink,
-) -> Result<(), ManifestV2DataError>
+) -> Result<Option<EntryStartV2>, ManifestV2DataError>
 where
     C: ManifestV2FrameConnection,
     S: ManifestV2PayloadSink,
@@ -1866,10 +1875,72 @@ where
     .await;
     progress.on_phase(ManifestV2ProgressPhase::Transferring);
     result?;
+    if pending_bytes > 0
+        && ledger
+            .entries
+            .get(checkpoint_index + 1)
+            .is_some_and(|next| {
+                next.start.is_none()
+                    && next.result.is_none()
+                    && next.arbiter == EntryArbiterV2::PayloadOpen
+                    && !next.payload_retired
+            })
+    {
+        return commit_before_next_entry(connection, ledger, checkpoint_index, journal, || {
+            report_block(completed_plaintext_bytes, pending_bytes)
+        })
+        .await
+        .map(Some);
+    }
+    journal
+        .append(&mut ledger.entries[checkpoint_index])
+        .await?;
     if pending_bytes > 0 {
         report_block(completed_plaintext_bytes, pending_bytes)?;
     }
-    Ok(())
+    Ok(None)
+}
+
+// A fresh next entry can share the last file's sync. Each line still replays
+// independently, and no payload starts until its own start is durable.
+async fn commit_before_next_entry<C: ManifestV2FrameConnection>(
+    connection: &mut C,
+    ledger: &mut ReceiverDataPlaneLedgerV2,
+    index: usize,
+    journal: &mut ReceiverJournal,
+    report: impl FnOnce() -> Result<(), ManifestV2DataError>,
+) -> Result<EntryStartV2, ManifestV2DataError> {
+    let next = index + 1;
+    let mut read = std::pin::pin!(recv_entry_start(
+        connection,
+        ledger.identity,
+        ledger.entries[next].entry_id,
+    ));
+    // Poll once without waiting for the peer. Keep a partial read alive.
+    let ready = tokio::select! {
+        biased;
+        start = &mut read => Some(start),
+        _ = std::future::ready(()) => None,
+    };
+    let end = if let Some(Ok(start)) = ready {
+        ledger.entries[next].start = Some(start);
+        next
+    } else {
+        index
+    };
+    journal
+        .append_entries(&mut ledger.entries[index..=end])
+        .await?;
+    report()?;
+    match ready {
+        Some(start) => start,
+        None => {
+            let start = read.await?;
+            ledger.entries[next].start = Some(start);
+            journal.append(&mut ledger.entries[next]).await?;
+            Ok(start)
+        }
+    }
 }
 
 async fn receive_file_completion<S>(
@@ -1908,7 +1979,7 @@ where
     }
     // A completion-only digest becomes durable only after successful verification.
     ledger.entries[checkpoint_index].content_digest = Some(final_digest);
-    journal.append(&mut ledger.entries[checkpoint_index]).await
+    Ok(())
 }
 
 async fn retire_mismatch<S>(

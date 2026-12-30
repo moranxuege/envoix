@@ -610,7 +610,11 @@ Rules:
    read during the write lets the receiver journal the verified block and its
    completion together. Progress follows that durable record. If the frame is
    pending or carries another operation, the receiver checkpoints the block
-   without waiting for completion. This requires no new wire behavior.
+   without waiting for completion. A verified completion can share a sync
+   with the next fresh entry's valid `EntryStart` if it is already available.
+   Both journal records remain independent. The receiver commits the first
+   file before waiting for late data and commits the start before writing
+   the next payload. This requires no new wire behavior.
 5. `ReuseChosen` retires all payload checkpoints for that entry. Payload frames
    after the committed choice are rejected as stale; duplicate digest/complete
    frames with identical bytes replay the prior response.
