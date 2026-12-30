@@ -809,9 +809,8 @@ mod tests {
 
     const HYBRID_TEST_ALPN: &[u8] = b"envoix/test/wifi-aware-hybrid/1";
     const HYBRID_TEST_MIGRATION_TIMEOUT: Duration = Duration::from_secs(12);
-    // iroh validates an idle backup path asynchronously. Discovery is driven by
-    // idle probes, so leave five complete retirement windows for a heavily
-    // scheduled runner without weakening the later migration assertion.
+    // Setup includes candidate publication, handshake and a bidirectional idle
+    // backup. The actual cutover and echo have their own shorter deadline.
     const HYBRID_TEST_PATH_DISCOVERY_TIMEOUT: Duration =
         HYBRID_PATH_MAX_IDLE_TIMEOUT.saturating_mul(5);
 
@@ -1386,17 +1385,21 @@ mod tests {
                 connection.closed().await;
             }
         });
-        let connection = client_endpoint
-            .connect(server_addr, HYBRID_TEST_ALPN)
+        // Start QUIC, then let the accepting endpoint register its connection
+        // and IP candidates before the dialer starts its first traversal round.
+        // Keep application traffic out of path discovery.
+        let dialing = client_endpoint
+            .connect_with_opts(server_addr, HYBRID_TEST_ALPN, Default::default())
             .await
             .unwrap();
-        let (mut send, mut receive) = connection.open_bi().await.unwrap();
-
-        send.write_all(b"before").await.unwrap();
-        let mut before = [0_u8; 6];
-        receive.read_exact(&mut before).await.unwrap();
-        assert_eq!(&before, b"before");
-        let server_connection = server_connection_rx.await.unwrap();
+        let server_connection = tokio::time::timeout_at(ready_by, server_connection_rx)
+            .await
+            .expect("server did not register the custom connection")
+            .unwrap();
+        let connection = tokio::time::timeout_at(ready_by, dialing)
+            .await
+            .expect("client did not register the custom connection")
+            .unwrap();
 
         let mixed_paths_settled = tokio::time::timeout_at(ready_by, async {
             loop {
@@ -1432,7 +1435,7 @@ mod tests {
             }
         })
         .await;
-        let snapshot = |candidate: &iroh::endpoint::Connection| {
+        let snapshot = |endpoint: &Endpoint, candidate: &iroh::endpoint::Connection| {
             let paths = candidate.paths();
             let summary = paths
                 .iter()
@@ -1448,43 +1451,61 @@ mod tests {
                     )
                 })
                 .collect::<Vec<_>>();
-            format!("closed={:?} paths={summary:?}", candidate.close_reason())
+            let socket = &endpoint.metrics().socket;
+            format!(
+                "closed={:?} probes={} ipv4_tx={} ipv4_rx={} direct_paths={} paths={summary:?}",
+                candidate.close_reason(),
+                socket.holepunch_attempts.get(),
+                socket.send_ipv4.get(),
+                socket.recv_data_ipv4.get(),
+                socket.paths_direct.get(),
+            )
         };
         assert!(
             mixed_paths_settled.is_ok(),
             "mixed IP and selected Wi-Fi Aware paths did not settle: client {} server {}",
-            snapshot(&connection),
-            snapshot(&server_connection)
+            snapshot(&client_endpoint, &connection),
+            snapshot(&server_endpoint, &server_connection)
         );
+
+        let (mut send, mut receive) = tokio::time::timeout_at(ready_by, async {
+            let (mut send, mut receive) = connection.open_bi().await.unwrap();
+            send.write_all(b"before").await.unwrap();
+            let mut before = [0_u8; 6];
+            receive.read_exact(&mut before).await.unwrap();
+            assert_eq!(&before, b"before");
+            (send, receive)
+        })
+        .await
+        .expect("Wi-Fi Aware did not echo the first payload");
 
         client_bridge.close().await;
         server_bridge.close().await;
-        send.write_all(b"after").await.unwrap();
-
         let migrated = tokio::time::timeout(HYBRID_TEST_MIGRATION_TIMEOUT, async {
-            loop {
-                if connection
-                    .paths()
-                    .iter()
-                    .any(|path| path.is_selected() && path.remote_addr().is_ip())
-                {
-                    break;
-                }
+            send.write_all(b"after").await.unwrap();
+            send.finish().unwrap();
+            let mut after = [0_u8; 5];
+            receive.read_exact(&mut after).await.unwrap();
+            assert_eq!(&after, b"after");
+            while ![&connection, &server_connection]
+                .into_iter()
+                .all(|candidate| {
+                    candidate
+                        .paths()
+                        .iter()
+                        .any(|path| path.is_selected() && path.remote_addr().is_ip())
+                })
+            {
                 tokio::time::sleep(Duration::from_millis(25)).await;
             }
         })
         .await;
         assert!(
             migrated.is_ok(),
-            "connection did not migrate from Wi-Fi Aware to IP: client {} server {}",
-            snapshot(&connection),
-            snapshot(&server_connection)
+            "same stream did not migrate from Wi-Fi Aware to IP: client {} server {}",
+            snapshot(&client_endpoint, &connection),
+            snapshot(&server_endpoint, &server_connection)
         );
-
-        send.finish().unwrap();
-        let mut after = [0_u8; 5];
-        receive.read_exact(&mut after).await.unwrap();
-        assert_eq!(&after, b"after");
         assert!(client_platform.largest_send() <= usize::from(HYBRID_DATA_MTU));
         assert!(server_platform.largest_send() <= usize::from(HYBRID_DATA_MTU));
 
