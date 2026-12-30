@@ -1,6 +1,9 @@
 import Combine
 import EnvoixCore
 import Foundation
+#if os(macOS)
+import AppKit
+#endif
 
 struct ActivityStageTimingSample: Equatable {
     let stage: FfiTransferStage
@@ -225,150 +228,6 @@ enum NativeTerminalDeliveryPolicy {
     }
 }
 
-private struct StoredRuntimeSettingsV2: Codable {
-    let concurrentTransfers: Bool
-    let language: String
-    let serverURL: String
-    let relayURL: String
-    let configPath: String
-    let speedLimitMbps: UInt64
-
-    init(_ settings: EnvoixRuntimeSettings) {
-        concurrentTransfers = settings.concurrentTransfers
-        language = settings.language
-        serverURL = settings.serverUrl
-        relayURL = settings.relayUrl
-        configPath = settings.configPath
-        speedLimitMbps = settings.speedLimitMbps
-    }
-
-    var value: EnvoixRuntimeSettings {
-        EnvoixRuntimeSettings(
-            concurrentTransfers: concurrentTransfers,
-            language: language,
-            serverUrl: serverURL,
-            relayUrl: relayURL,
-            configPath: configPath,
-            speedLimitMbps: speedLimitMbps
-        )
-    }
-}
-
-private struct StoredTransferRequestV2: Codable {
-    let direction: String
-    let mode: String
-    let peerDescriptor: String
-    let invite: String
-    let code: String
-    let token: String
-    let broker: String
-    let relay: String
-    let configPath: String
-    let pathPolicy: String
-    let useRoom: Bool
-    let useMdns: Bool
-    let internetAvailable: Bool
-
-    init(_ request: FfiTransferRequest) {
-        direction = request.direction == .send ? "send" : "receive"
-        switch request.mode {
-        case .manual: mode = "manual"
-        case .invite: mode = "invite"
-        case .remembered: mode = "remembered"
-        case .showManual: mode = "show_manual"
-        case .showInvite: mode = "show_invite"
-        case .mdns: mode = "mdns"
-        case .room: mode = "room"
-        }
-        peerDescriptor = request.peerDescriptor
-        invite = ""
-        code = ""
-        token = ""
-        broker = request.broker
-        relay = request.relay
-        configPath = request.configPath
-        switch request.pathPolicy {
-        case .auto: pathPolicy = "auto"
-        case .relayOnly: pathPolicy = "relay_only"
-        case .directOnly: pathPolicy = "direct_only"
-        case .wifiAwareOnly: pathPolicy = "wifi_aware_only"
-        }
-        useRoom = request.rendezvous.useRoom
-        useMdns = request.rendezvous.useMdns
-        internetAvailable = request.rendezvous.internetAvailable
-    }
-
-    func value() throws -> FfiTransferRequest {
-        let direction: FfiTransferDirection
-        switch self.direction {
-        case "send": direction = .send
-        case "receive": direction = .receive
-        default: throw RuntimeSettingsError("Stored transfer direction is invalid.")
-        }
-        let mode: FfiTransferMode
-        switch self.mode {
-        case "manual": mode = .manual
-        case "invite": mode = .invite
-        case "remembered": mode = .remembered
-        case "show_manual": mode = .showManual
-        case "show_invite": mode = .showInvite
-        case "mdns": mode = .mdns
-        case "room": mode = .room
-        default: throw RuntimeSettingsError("Stored transfer mode is invalid.")
-        }
-        let pathPolicy: FfiPathPolicy
-        switch self.pathPolicy {
-        case "auto": pathPolicy = .auto
-        case "relay_only": pathPolicy = .relayOnly
-        case "direct_only": pathPolicy = .directOnly
-        case "wifi_aware_only": pathPolicy = .wifiAwareOnly
-        default: throw RuntimeSettingsError("Stored path policy is invalid.")
-        }
-        return FfiTransferRequest(
-            direction: direction,
-            mode: mode,
-            peerDescriptor: peerDescriptor,
-            invite: invite,
-            code: code,
-            token: token,
-            rememberConsent: false,
-            rememberedCredentialRef: "",
-            rememberedGeneration: 0,
-            rememberedPreviousGeneration: nil,
-            broker: broker,
-            relay: relay,
-            configPath: configPath,
-            pathPolicy: pathPolicy,
-            rendezvous: FfiRendezvousPlan(
-                useRoom: useRoom,
-                useMdns: useMdns,
-                internetAvailable: internetAvailable
-            )
-        )
-    }
-}
-
-private struct StoredAppleManifestSessionV2: Codable {
-    static let schemaVersion = 1
-
-    let schemaVersion: Int
-    let activityID: String
-    let jobID: String?
-    let stateDirectory: String
-    let targetDirectory: String?
-    let sourcePaths: [String]
-    let sourceBookmarks: [Data]
-    let destinationBookmark: Data?
-    let shareDraftID: UUID?
-    let settings: StoredRuntimeSettingsV2
-    let request: StoredTransferRequestV2
-    let itemCount: UInt32
-    let totalBytes: UInt64
-    let roomID: String?
-    let activityGroupID: String?
-    let activityGroupLabel: String?
-}
-
 @MainActor
 final class AppModel: ObservableObject {
     static let shared = AppModel()
@@ -407,8 +266,6 @@ final class AppModel: ObservableObject {
                 .sink { [weak self] in self?.upsert($0) }
                 .store(in: &cancellables)
         }
-        send.restoreActiveManifestSession(direction: .send)
-        receive.restoreActiveManifestSession(direction: .receive)
         reconcileSourcesAtLaunch()
     }
 
@@ -592,16 +449,32 @@ final class AppModel: ObservableObject {
                 send.protectedShareDraftID,
                 (pendingSendSelection?.sourceAccess as? ShareDraftLease)?.id,
             ],
-            localJobIDs: send.protectedManifestJobIDs(),
+            localJobIDs: send.protectedManifestJobIDs,
             activityIDs: Set(active.map(\.activityId))
         )
     }
 
     private func reconcileSourcesAtLaunch() {
         let cutoff = Date()
-        guard let owners = try? protectedArtifacts() else { return }
-        Task.detached(priority: .utility) {
-            try? TransferCacheStore().reconcileSources(protecting: owners, createdBefore: cutoff)
+        #if os(macOS)
+        // Additional app instances share Application Support, but have
+        // independent in-memory senders that cannot appear in our owner set.
+        guard let identifier = Bundle.main.bundleIdentifier,
+              NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
+                .allSatisfy({ $0.processIdentifier == ProcessInfo.processInfo.processIdentifier }) else { return }
+        #endif
+        guard let owners = try? protectedArtifacts() else {
+            send.eventLog.append("source_cleanup_deferred reason=ownership_unavailable")
+            return
+        }
+        Task {
+            do {
+                try await Task.detached(priority: .utility) {
+                    try TransferCacheStore().reconcileSources(protecting: owners, createdBefore: cutoff)
+                }.value
+            } catch {
+                send.eventLog.append("source_cleanup_deferred kind=\(type(of: error))")
+            }
         }
     }
 
@@ -735,8 +608,6 @@ final class AppModel: ObservableObject {
 
 @MainActor
 final class TransferViewModel: ObservableObject {
-    private static let activeSendSessionFileName = "active-send.json"
-    private static let activeReceiveSessionFileName = "active-receive.json"
     private let rememberedStore: RememberedPeerStoring
 
     // A browser sheet owns only this unique temporary tree. In-flight
@@ -965,9 +836,7 @@ final class TransferViewModel: ObservableObject {
             return
         }
         preparationTask?.cancel()
-        if browserShareRoot == nil, let old = preparedSelection?.job {
-            Task { _ = try? await old.cancelJob() }
-        }
+        if let job = preparedSelection?.job { releasePreparedJob(job) }
         preparedSelection = nil
         preparedManifestSourcePaths = []
         preparedInventorySummary = nil
@@ -988,21 +857,18 @@ final class TransferViewModel: ObservableObject {
                     storeDirectory: try jobStoreDirectory(),
                     compressionPolicy: compressionPolicy
                 )
+                // Until the picker publishes this exact job, every exit
+                // (including a stale callback or failed enumeration) owns it.
+                defer {
+                    if preparedSelection?.job !== job { releasePreparedJob(job) }
+                }
+                guard expected == operationID else { return }
                 let snapshot = try await job.addLocalPaths(paths: paths)
-                guard expected == operationID else {
-                    _ = try? await job.cancelJob()
-                    return
-                }
+                guard expected == operationID else { return }
                 let projectedPaths = await projectedSourcePaths(job: job, snapshot: snapshot)
-                guard expected == operationID else {
-                    _ = try? await job.cancelJob()
-                    return
-                }
+                guard expected == operationID else { return }
                 let roots = await job.listRoots()
-                guard expected == operationID else {
-                    _ = try? await job.cancelJob()
-                    return
-                }
+                guard expected == operationID else { return }
                 preparedSelection = PreparedSelection(
                     job: job,
                     jobID: snapshot.jobId,
@@ -1023,6 +889,28 @@ final class TransferViewModel: ObservableObject {
             preparingShareDraftID = nil
             preparationTask = nil
         }
+    }
+
+    private func releasePreparedJob(_ job: FfiTransferJobV2) {
+        guard browserShareRoot == nil else { return }
+        Task {
+            do {
+                // Serialize with any outstanding Rust import or outbox seal
+                // before removing the draft's private files.
+                let canceled = try await job.cancelJob()
+                try await discardSenderArtifacts(jobID: canceled.jobId)
+            } catch {
+                eventLog.append("draft_cleanup_deferred kind=\(type(of: error))")
+            }
+        }
+    }
+
+    private func discardSenderArtifacts(jobID: String) async throws {
+        let directory = applicationSupportDirectory
+        try await Task.detached(priority: .utility) {
+            try TransferCacheStore(applicationSupportDirectory: directory)
+                .discardSenderArtifacts(jobID: jobID)
+        }.value
     }
 
     private func detachTerminalActivityForNewDraftIfNeeded() {
@@ -1061,126 +949,15 @@ final class TransferViewModel: ObservableObject {
         lastProgressPublishAt = .distantPast
     }
 
-    func restoreActiveManifestSession(direction: FfiTransferDirection) {
-        guard transferActivity == nil, !isBusy else { return }
-        let stored: StoredAppleManifestSessionV2
-        let request: FfiTransferRequest
-        do {
-            guard let value = try storedManifestSession(direction: direction) else { return }
-            stored = value
-            guard value.request.invite.isEmpty,
-                  value.request.code.isEmpty,
-                  value.request.token.isEmpty else {
-                throw RuntimeSettingsError("Stored transfer contains obsolete authentication data.")
-            }
-            request = try value.request.value()
-            guard request.direction == direction else {
-                throw RuntimeSettingsError("Stored transfer direction does not match its session slot.")
-            }
-            if usesProcessOnlyAuthentication(request.mode) {
-                clearStoredManifestSession(direction: direction)
-                eventLog.append("discarded process-authenticated session after relaunch")
-                return
-            }
-        } catch {
-            clearStoredManifestSession(direction: direction)
-            eventLog.append("discarded invalid saved session: \(error.localizedDescription)")
-            return
-        }
-
-        displayLanguage = stored.settings.language
-        operationID = UUID()
-        transferred = 0
-        total = stored.totalBytes
-        observedTransferred = 0
-        observedTotal = 0
-        lastProgressPublishAt = .distantPast
-        resetRateTracking()
-        fileName = TransferWorkflowText.itemCount(stored.itemCount, language: displayLanguage)
-        transferActivity = TransferActivityRecord(
-            activityId: stored.activityID,
-            direction: direction,
-            mode: request.mode,
-            attemptCount: 1,
-            itemCount: stored.itemCount,
-            totalBytes: stored.totalBytes,
-            bytesTransferred: 0,
-            state: direction == .send ? .connecting : .waitingForPeer,
-            diagnosticMessage: workflowText(.restoringInterrupted),
-            failure: nil,
-            savedPaths: [],
-            roomID: stored.roomID,
-            connectionPath: nil,
-            updatedAt: Date(),
-            activityGroupID: stored.activityGroupID,
-            activityGroupLabel: stored.activityGroupLabel
-        )
-        presentationState = transferActivity?.state
-        statusText = workflowText(.restoringInterrupted)
-        if let transferActivity { appModel?.upsert(transferActivity) }
-
-        let expected = operationID
-        task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            do {
-                if direction == .send {
-                    guard let jobID = stored.jobID else {
-                        throw RuntimeSettingsError("Stored sender session has no job identifier.")
-                    }
-                    let job = try await restoreTransferJobV2(
-                        storeDirectory: try jobStoreDirectory(),
-                        jobId: jobID
-                    )
-                    let sourceAccess = try restoreSourceAccess(stored)
-                    guard expected == operationID else { return }
-                    launchSend(SendOperation(
-                        job: job,
-                        jobID: jobID,
-                        sourcePaths: stored.sourcePaths,
-                        settings: stored.settings.value,
-                        request: request,
-                        stateDirectory: stored.stateDirectory,
-                        sourceAccess: sourceAccess,
-                        nearbyWifiAwareDeviceID: nil,
-                        rememberPersistence: nil
-                    ))
-                } else {
-                    guard let targetDirectory = stored.targetDirectory else {
-                        throw RuntimeSettingsError("Stored receiver session has no destination.")
-                    }
-                    let restored = try restoreDestinationAccess(
-                        bookmark: stored.destinationBookmark,
-                        fallbackPath: targetDirectory
-                    )
-                    guard expected == operationID else { return }
-                    launchReceive(ReceiveOperation(
-                        settings: stored.settings.value,
-                        request: request,
-                        stateDirectory: stored.stateDirectory,
-                        targetDirectory: restored.path,
-                        destinationAccess: restored.access,
-                        nearbyWifiAwareDeviceID: nil,
-                        rememberPersistence: nil,
-                        expectedControlOffer: nil
-                    ))
-                }
-            } catch {
-                guard expected == operationID else { return }
-                handleFailed(error.localizedDescription)
-            }
-        }
-    }
-
     @discardableResult
     func cancelManifestPreparation() -> Bool {
-        guard isPreparingManifest || preparedSelection != nil else { return false }
+        guard nativeSendOperationJobID == nil, activeSend == nil,
+              isPreparingManifest || preparedSelection != nil else { return false }
         operationID = UUID()
         preparationTask?.cancel()
         preparationTask = nil
         preparingShareDraftID = nil
-        if browserShareRoot == nil, let job = preparedSelection?.job {
-            Task { _ = try? await job.cancelJob() }
-        }
+        if let job = preparedSelection?.job { releasePreparedJob(job) }
         preparedSelection = nil
         preparedManifestSourcePaths = []
         preparedInventorySummary = nil
@@ -1433,10 +1210,8 @@ final class TransferViewModel: ObservableObject {
         return activityID
     }
 
-    fileprivate func protectedManifestJobIDs() throws -> Set<String> {
-        let stored = try storedManifestSession(direction: .send)
-        return Set([nativeSendOperationJobID, activeSend?.jobID, preparedManifestJobID, stored?.jobID]
-            .compactMap { $0 })
+    fileprivate var protectedManifestJobIDs: Set<String> {
+        Set([nativeSendOperationJobID, activeSend?.jobID, preparedManifestJobID].compactMap { $0 })
     }
 
     /// Queue expiry releases just one owner. A failed or paused transfer can
@@ -1445,7 +1220,7 @@ final class TransferViewModel: ObservableObject {
         _ entry: RememberedRoomOutboxEntry,
         store: RememberedRoomOutboxStore
     ) async throws {
-        guard try !protectedManifestJobIDs().contains(entry.jobID) else { return }
+        guard !protectedManifestJobIDs.contains(entry.jobID) else { return }
         let remaining = try store.entries()
         guard !remaining.contains(where: { $0.jobID == entry.jobID }) else { return }
         let preserveDraft = entry.shareDraftID.map { id in
@@ -1473,30 +1248,7 @@ final class TransferViewModel: ObservableObject {
                 "Wait for the current transfer to finish before removing its local cache."
             )
         }
-        let root = try manifestRootDirectory()
-        let jobs = root.appendingPathComponent("jobs", isDirectory: true)
-        let jobURL = jobs.appendingPathComponent(
-            "job-\(entry.jobID).json",
-            isDirectory: false
-        )
-        let stagingURL = jobs
-            .appendingPathComponent(".envoix-staging", isDirectory: true)
-            .appendingPathComponent(entry.jobID, isDirectory: true)
-        let sessionURL = root
-            .appendingPathComponent("sessions", isDirectory: true)
-            .appendingPathComponent(entry.jobID, isDirectory: true)
-
-        if let job = try? await restoreTransferJobV2(
-            storeDirectory: jobs.path,
-            jobId: entry.jobID
-        ) {
-            _ = try? await job.cancelJob()
-        }
-        let cache = jobURL.deletingPathExtension().appendingPathExtension("cache")
-        for url in [sessionURL, stagingURL, cache, jobURL]
-            where FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
-        }
+        try await discardSenderArtifacts(jobID: entry.jobID)
 
         if !preserveDraft, let shareDraftID = entry.shareDraftID {
             try ShareDraftStore.live().discard(id: shareDraftID)
@@ -1788,13 +1540,10 @@ final class TransferViewModel: ObservableObject {
         requiresExceptionalTransferApproval = false
         presentationState = .canceled
         updateActivity(state: .canceled, diagnostic: workflowText(.canceled))
-        if let direction = transferActivity?.direction {
-            clearStoredManifestSession(direction: direction)
-            if direction == .send {
-                activeSend = nil
-            } else {
-                activeReceive = nil
-            }
+        if transferActivity?.direction == .send {
+            activeSend = nil
+        } else if transferActivity?.direction == .receive {
+            activeReceive = nil
         }
         resourceAccess = nil
         return true
@@ -1803,9 +1552,6 @@ final class TransferViewModel: ObservableObject {
     func forgetActivity(_ activityID: String) {
         completedDestinationAccess.removeValue(forKey: activityID)
         guard ownsActivity(activityID) else { return }
-        if let direction = transferActivity?.direction {
-            clearStoredManifestSession(direction: direction)
-        }
         transferActivity = nil
         presentationState = nil
         resetRateTracking()
@@ -1830,18 +1576,6 @@ final class TransferViewModel: ObservableObject {
         record.activityGroupLabel = label
         transferActivity = record
 
-        guard ActivityProjectionPolicy.isPending(record.state) else { return record }
-        do {
-            if let activeSend {
-                try persistActiveSend(activeSend)
-            } else if let activeReceive {
-                try persistActiveReceive(activeReceive)
-            }
-        } catch {
-            handleDiagnostic(
-                "failed to persist activity group metadata: \(error.localizedDescription)"
-            )
-        }
         return record
     }
 
@@ -1950,13 +1684,8 @@ final class TransferViewModel: ObservableObject {
         observedTotal = total
         publishObservedProgress(finalizeRate: true)
         let direction = transferActivity?.direction
-        if let direction {
-            clearStoredManifestSession(direction: direction)
-        }
         if direction == .send {
             (activeSend?.sourceAccess as? ShareDraftLease)?.acknowledge()
-        }
-        if direction == .send {
             activeSend = nil
         } else if direction == .receive {
             if let activityID = transferActivity?.activityId,
@@ -2131,7 +1860,6 @@ final class TransferViewModel: ObservableObject {
                    let activityID = transferActivity?.activityId {
                     try lease.bind(to: activityID)
                 }
-                try persistActiveSend(operation)
                 let snapshot = await operation.job.snapshot()
                 guard isCurrentOperation(expectedOperationID, activityID: activityID) else { return }
                 if snapshot.state != .sealed {
@@ -2272,7 +2000,6 @@ final class TransferViewModel: ObservableObject {
                 return
             }
             do {
-                try persistActiveReceive(operation)
                 if let completion = try await receiveNearbyHybrid(
                     operation,
                     cancellation: token,
@@ -2582,7 +2309,6 @@ final class TransferViewModel: ObservableObject {
         mode: FfiTransferMode,
         roomCode: String?
     ) {
-        clearStoredManifestSession(direction: direction)
         task?.cancel()
         task = nil
         cancellation?.cancel()
@@ -2681,153 +2407,6 @@ final class TransferViewModel: ObservableObject {
         currentRateUpdatedAt = nil
     }
 
-    private func persistActiveSend(_ operation: SendOperation) throws {
-        if usesProcessOnlyAuthentication(operation.request.mode) {
-            clearStoredManifestSession(direction: .send)
-            return
-        }
-        guard let activity = transferActivity else {
-            throw RuntimeSettingsError("Cannot persist a sender session without an activity.")
-        }
-        let shareDraftID = (operation.sourceAccess as? ShareDraftLease)?.id
-        let bookmarks: [Data]
-        if shareDraftID == nil {
-            bookmarks = try operation.sourcePaths.map {
-                try makeSecurityScopedFolderBookmark(for: URL(fileURLWithPath: $0))
-            }
-        } else {
-            bookmarks = []
-        }
-        try storeManifestSession(StoredAppleManifestSessionV2(
-            schemaVersion: StoredAppleManifestSessionV2.schemaVersion,
-            activityID: activity.activityId,
-            jobID: operation.jobID,
-            stateDirectory: operation.stateDirectory,
-            targetDirectory: nil,
-            sourcePaths: operation.sourcePaths,
-            sourceBookmarks: bookmarks,
-            destinationBookmark: nil,
-            shareDraftID: shareDraftID,
-            settings: StoredRuntimeSettingsV2(operation.settings),
-            request: StoredTransferRequestV2(operation.request),
-            itemCount: activity.itemCount,
-            totalBytes: activity.totalBytes,
-            roomID: activity.roomID,
-            activityGroupID: activity.activityGroupID,
-            activityGroupLabel: activity.activityGroupLabel
-        ), direction: .send)
-    }
-
-    private func persistActiveReceive(_ operation: ReceiveOperation) throws {
-        if usesProcessOnlyAuthentication(operation.request.mode) {
-            clearStoredManifestSession(direction: .receive)
-            return
-        }
-        guard let activity = transferActivity else {
-            throw RuntimeSettingsError("Cannot persist a receiver session without an activity.")
-        }
-        let destinationURL = URL(fileURLWithPath: operation.targetDirectory, isDirectory: true)
-        try storeManifestSession(StoredAppleManifestSessionV2(
-            schemaVersion: StoredAppleManifestSessionV2.schemaVersion,
-            activityID: activity.activityId,
-            jobID: nil,
-            stateDirectory: operation.stateDirectory,
-            targetDirectory: operation.targetDirectory,
-            sourcePaths: [],
-            sourceBookmarks: [],
-            destinationBookmark: try makeSecurityScopedFolderBookmark(for: destinationURL),
-            shareDraftID: nil,
-            settings: StoredRuntimeSettingsV2(operation.settings),
-            request: StoredTransferRequestV2(operation.request),
-            itemCount: activity.itemCount,
-            totalBytes: activity.totalBytes,
-            roomID: activity.roomID,
-            activityGroupID: activity.activityGroupID,
-            activityGroupLabel: activity.activityGroupLabel
-        ), direction: .receive)
-    }
-
-    private func storeManifestSession(
-        _ stored: StoredAppleManifestSessionV2,
-        direction: FfiTransferDirection
-    ) throws {
-        let data = try JSONEncoder().encode(stored)
-        try data.write(
-            to: manifestSessionURL(direction: direction),
-            options: [.atomic, .completeFileProtectionUnlessOpen]
-        )
-    }
-
-    private func storedManifestSession(
-        direction: FfiTransferDirection
-    ) throws -> StoredAppleManifestSessionV2? {
-        let url = try manifestSessionURL(direction: direction)
-        guard FileManager.default.fileExists(atPath: url.path) else { return nil }
-        let data = try Data(contentsOf: url)
-        let stored = try JSONDecoder().decode(StoredAppleManifestSessionV2.self, from: data)
-        guard stored.schemaVersion == StoredAppleManifestSessionV2.schemaVersion else {
-            throw RuntimeSettingsError("Stored transfer session schema is unsupported.")
-        }
-        return stored
-    }
-
-    private func clearStoredManifestSession(direction: FfiTransferDirection) {
-        guard let url = try? manifestSessionURL(direction: direction),
-              FileManager.default.fileExists(atPath: url.path) else { return }
-        try? FileManager.default.removeItem(at: url)
-    }
-
-    private func manifestSessionURL(direction: FfiTransferDirection) throws -> URL {
-        let fileName = direction == .send
-            ? Self.activeSendSessionFileName
-            : Self.activeReceiveSessionFileName
-        return try manifestRootDirectory().appendingPathComponent(fileName, isDirectory: false)
-    }
-
-    private func usesProcessOnlyAuthentication(_ mode: FfiTransferMode) -> Bool {
-        // Transfer authentication material is intentionally never serialized.
-        // Every current route therefore needs a fresh pairing after relaunch.
-        switch mode {
-        case .manual, .invite, .remembered, .showManual, .showInvite, .mdns, .room:
-            return true
-        }
-    }
-
-    private func restoreSourceAccess(_ stored: StoredAppleManifestSessionV2) throws -> AnyObject? {
-        if let shareDraftID = stored.shareDraftID {
-            let store = try ShareDraftStore.live()
-            let draft = try store.load(id: shareDraftID)
-            let paths = draft.fileURLs.map { $0.standardizedFileURL.path }
-            guard paths == normalizedPaths(stored.sourcePaths) else {
-                throw RuntimeSettingsError("The saved Share draft no longer matches the sealed transfer job.")
-            }
-            return ShareDraftLease(id: shareDraftID, store: store)
-        }
-
-        guard !stored.sourceBookmarks.isEmpty else {
-            guard stored.sourcePaths.allSatisfy({ FileManager.default.isReadableFile(atPath: $0) }) else {
-                throw RuntimeSettingsError("Source permission expired. Choose the source again.")
-            }
-            return nil
-        }
-        guard stored.sourceBookmarks.count == stored.sourcePaths.count else {
-            throw RuntimeSettingsError("Stored source permissions are incomplete.")
-        }
-        var accesses: [SecurityScopedResourceAccess] = []
-        for (bookmark, expectedPath) in zip(stored.sourceBookmarks, stored.sourcePaths) {
-            let url = try resolveSecurityScopedFolderBookmark(bookmark)
-            guard url.standardizedFileURL.path == URL(fileURLWithPath: expectedPath).standardizedFileURL.path else {
-                throw RuntimeSettingsError("A sealed source moved. Start a new transfer for its new location.")
-            }
-            let access = SecurityScopedResourceAccess(url: url)
-            guard access.isActive || FileManager.default.isReadableFile(atPath: url.path) else {
-                throw RuntimeSettingsError("Source permission expired. Choose the source again.")
-            }
-            accesses.append(access)
-        }
-        return NSArray(array: accesses)
-    }
-
     private func restoreOutboxedSourceAccess(
         _ entry: RememberedRoomOutboxEntry
     ) throws -> AnyObject? {
@@ -2878,24 +2457,6 @@ final class TransferViewModel: ObservableObject {
             accesses.append(access)
         }
         return NSArray(array: accesses)
-    }
-
-    private func restoreDestinationAccess(
-        bookmark: Data?,
-        fallbackPath: String
-    ) throws -> (path: String, access: AnyObject?) {
-        guard let bookmark else {
-            guard FileManager.default.isWritableFile(atPath: fallbackPath) else {
-                throw RuntimeSettingsError("Destination permission expired. Choose the destination again.")
-            }
-            return (fallbackPath, nil)
-        }
-        let url = try resolveSecurityScopedFolderBookmark(bookmark)
-        let access = SecurityScopedResourceAccess(url: url)
-        guard access.isActive || FileManager.default.isWritableFile(atPath: url.path) else {
-            throw RuntimeSettingsError("Destination permission expired. Choose the destination again.")
-        }
-        return (url.path, access)
     }
 
     private func request(

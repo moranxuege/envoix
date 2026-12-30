@@ -88,12 +88,31 @@ identity, or closing the current temporary room.
 - Completed received roots are read-only in the transfer UI and can be
   previewed, opened in Finder/Files, or shared through platform actions.
 
-Compression policy (`Never`, `Always`, or `Smart`) is selected in Settings and
-is frozen into the job at Send. `Never` preserves the original encoding,
-`Always` applies Zstandard, and `Smart` uses a conservative, case-insensitive
-allowlist for the final filename extension. `Smart` does not read a file sample
-or probe the network; unknown extensions, extensionless names, single-component
-dotfiles such as `.env`, and already compressed formats remain uncompressed.
+Settings select `Never`, `Always`, or `Smart` compression. The policy is fixed
+when the job is sealed. `Never` sends raw data and `Always` uses Zstandard.
+With Smart block support on both endpoints, the extension supplies the first
+hint. Blocks under 4 KiB stay raw. The sender can sample up to 64 KiB from a
+large block already in memory and combines compression time with actual
+transport writes. Changing codecs requires a predicted gain above 15%, and
+blocks that would grow stay raw. Reconnects start a fresh cost estimate.
+Older peers retain the original per-file choice.
+
+### Queue and temporary storage
+
+On iOS, adding Files to a saved device's queue snapshots the complete selection
+when it fits both the 100 MiB task limit and the 1 GiB snapshot budget. Larger
+tasks keep references and their file permissions. Photos and extension drafts
+already have private representations and do not need a second copy.
+
+Only the saved-device outbox schedules a send after a relaunch. A temporary
+room requires fresh authentication. The app never reconstructs credentials
+or opens file paths from obsolete active-session records. It retires known
+version 1 markers and defers cleanup for unreadable or unfamiliar state.
+
+Replacing or canceling a prepared selection releases the job's private files.
+After an interrupted cleanup, startup reclaims unowned sender records, staging,
+snapshots and checkpoints created before launch. It skips other processes'
+live work on macOS and leaves original selections and received files alone.
 
 ## Files and Photos
 

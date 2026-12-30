@@ -160,21 +160,66 @@ final class RememberedRoomOutboxTests: XCTestCase {
     }
 
     @MainActor
-    private func queue(
+    private func prepare(
         _ urls: [URL],
         using sender: TransferViewModel,
-        in outbox: RememberedRoomOutboxStore,
         access: ShareDraftLease? = nil
-    ) async throws -> RememberedRoomOutboxEntry {
+    ) async throws {
         sender.prepareManifestSelection(selectedPaths: urls.map(\.path), sourceAccess: access)
         let deadline = Date().addingTimeInterval(10)
         while sender.isPreparingManifest, Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
         XCTAssertTrue(sender.isManifestSelectionReady)
+    }
+
+    @MainActor
+    private func queue(
+        _ urls: [URL],
+        using sender: TransferViewModel,
+        in outbox: RememberedRoomOutboxStore,
+        access: ShareDraftLease? = nil
+    ) async throws -> RememberedRoomOutboxEntry {
+        try await prepare(urls, using: sender, access: access)
         return try await sender.queuePreparedManifestForRememberedRoom(
             relationshipID: "room", outbox: outbox
         )
+    }
+
+    @MainActor
+    func testReplacingAndCancelingDraftsReleaseOnlyUnqueuedJobsWithoutRelaunch() async throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let first = root.appendingPathComponent("first.txt")
+        let second = root.appendingPathComponent("second.txt")
+        try Data([1]).write(to: first)
+        try Data([2]).write(to: second)
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        try await prepare([first], using: sender)
+        let replaced = try XCTUnwrap(sender.preparedManifestJobID)
+        let queued = try await queue([second], using: sender, in: outbox)
+        XCTAssertFalse(sender.cancelManifestPreparation())
+        try await prepare([first], using: sender)
+        let canceled = try XCTUnwrap(sender.preparedManifestJobID)
+        XCTAssertTrue(sender.cancelManifestPreparation())
+
+        let manifest = TransferCacheStore.manifestRoot(in: root)
+        func artifacts(_ id: String) -> [URL] {
+            [manifest.appendingPathComponent("jobs/job-\(id).json"),
+             manifest.appendingPathComponent("sessions/\(id)")]
+        }
+        let removed = artifacts(replaced) + artifacts(canceled)
+        let deadline = Date().addingTimeInterval(5)
+        while removed.contains(where: { files.fileExists(atPath: $0.path) }), Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        for url in removed { XCTAssertFalse(files.fileExists(atPath: url.path), url.lastPathComponent) }
+        for url in artifacts(queued.jobID) { XCTAssertTrue(files.fileExists(atPath: url.path)) }
+        XCTAssertEqual(try outbox.entries().map(\.jobID), [queued.jobID])
+        XCTAssertEqual(try Data(contentsOf: first), Data([1]))
+        XCTAssertEqual(try Data(contentsOf: second), Data([2]))
     }
 
     @MainActor
@@ -452,6 +497,170 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertEqual(try store.reconcileInterruptedAttempts(), 1)
         XCTAssertEqual(try store.refreshForExpiry().expired.map(\.id), [sending.id])
         XCTAssertTrue(try store.entries().isEmpty)
+    }
+
+    @MainActor
+    func testLaunchRemovesAbandonedRecordsButKeepsQueuedJobsAndOriginalFiles() async throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let original = root.appendingPathComponent("source.txt")
+        let payload = Data("keep the source".utf8)
+        try payload.write(to: original)
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        let orphan = try await queue([original], using: sender, in: outbox)
+        let retained = try await queue([original], using: sender, in: outbox)
+        _ = try outbox.remove(id: orphan.id) // Process ended before deleting artifacts.
+        let manifest = TransferCacheStore.manifestRoot(in: root)
+        let jobs = manifest.appendingPathComponent("jobs")
+        func artifacts(_ id: String) throws -> [URL] {
+            let record = jobs.appendingPathComponent("job-\(id).json")
+            let copy = jobs.appendingPathComponent("job-\(id).cache")
+            let session = manifest.appendingPathComponent("sessions/\(id)")
+            let staging = jobs.appendingPathComponent(".envoix-staging/\(id)")
+            let temporary = jobs.appendingPathComponent(".job-\(id).tmp")
+            try files.createDirectory(at: staging, withIntermediateDirectories: true)
+            try payload.write(to: staging.appendingPathComponent("provider"))
+            try payload.write(to: temporary)
+            try payload.write(to: session.appendingPathComponent("checkpoint"))
+            return [record, copy, session, staging, temporary]
+        }
+        let abandoned = try artifacts(orphan.jobID)
+        let kept = try artifacts(retained.jobID)
+        let receive = manifest.appendingPathComponent("receives/\(orphan.jobID)")
+        try files.createDirectory(at: receive, withIntermediateDirectories: true)
+        let receipt = receive.appendingPathComponent("receipt")
+        try payload.write(to: receipt)
+
+        let cache = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+        let owners = try TransferCacheOwners(outbox: outbox)
+        try cache.reconcileSources(protecting: owners, createdBefore: .distantPast)
+        for url in abandoned + kept { XCTAssertTrue(files.fileExists(atPath: url.path)) }
+        try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture)
+        for url in abandoned { XCTAssertFalse(files.fileExists(atPath: url.path), url.lastPathComponent) }
+        for url in kept { XCTAssertTrue(files.fileExists(atPath: url.path), url.lastPathComponent) }
+        XCTAssertEqual(try Data(contentsOf: original), payload)
+        XCTAssertEqual(try Data(contentsOf: receipt), payload)
+        XCTAssertEqual(try outbox.entries().map(\.jobID), [retained.jobID])
+    }
+
+    @MainActor
+    func testLaunchKeepsUnreadableSessionAndDefersOrphanCleanup() throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let manifest = TransferCacheStore.manifestRoot(in: root)
+        let marker = manifest.appendingPathComponent("active-send.json")
+        try files.createDirectory(at: marker, withIntermediateDirectories: true)
+        let child = marker.appendingPathComponent("untouched")
+        try Data([42]).write(to: child)
+        let id = String(repeating: "b", count: 32)
+        let copy = manifest.appendingPathComponent("jobs/job-\(id).cache")
+        try files.createDirectory(at: copy, withIntermediateDirectories: true)
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let owners = try TransferCacheOwners(outbox: outbox)
+        let cache = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+        XCTAssertThrowsError(try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture))
+        XCTAssertThrowsError(try cache.cleanUnprotected(protecting: owners, createdBefore: .distantFuture))
+        XCTAssertThrowsError(try cache.discardSenderArtifacts(jobID: id))
+        XCTAssertTrue(files.fileExists(atPath: child.path))
+        XCTAssertTrue(files.fileExists(atPath: copy.path))
+    }
+
+    func testOnlyKnownProcessSessionMarkersAreRetired() throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let manifest = TransferCacheStore.manifestRoot(in: root)
+        try files.createDirectory(at: manifest, withIntermediateDirectories: true)
+        let marker = manifest.appendingPathComponent("active-send.json")
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let owners = try TransferCacheOwners(outbox: outbox)
+        let cache = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+
+        for value in [
+            "incomplete",
+            #"{"schemaVersion":2,"request":{"mode":"room","direction":"send"}}"#,
+            #"{"schemaVersion":1,"request":{"mode":"future","direction":"send"}}"#,
+            #"{"schemaVersion":1,"request":{"mode":"room","direction":"receive"}}"#,
+        ] {
+            let bytes = Data(value.utf8)
+            try bytes.write(to: marker)
+            XCTAssertThrowsError(try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture))
+            XCTAssertEqual(try Data(contentsOf: marker), bytes)
+        }
+        let receive = manifest.appendingPathComponent("active-receive.json")
+        try Data(#"{"schemaVersion":1,"request":{"mode":"invite","direction":"send","invite":"expired"}}"#.utf8)
+            .write(to: marker)
+        try Data(#"{"schemaVersion":1,"request":{"mode":"room","direction":"receive"}}"#.utf8)
+            .write(to: receive)
+        try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture)
+        XCTAssertFalse(files.fileExists(atPath: marker.path))
+        XCTAssertFalse(files.fileExists(atPath: receive.path))
+    }
+
+    func testSenderCleanupDoesNotFollowLinksOrRemoveUnexpectedTypes() throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let manifest = TransferCacheStore.manifestRoot(in: root)
+        let jobs = manifest.appendingPathComponent("jobs")
+        let id = String(repeating: "d", count: 32)
+        let unrelated = root.appendingPathComponent("originals")
+        let original = unrelated.appendingPathComponent(id)
+        let folder = jobs.appendingPathComponent("job-\(id).json")
+        try files.createDirectory(at: original, withIntermediateDirectories: true)
+        try files.createDirectory(at: folder, withIntermediateDirectories: true)
+        let marker = original.appendingPathComponent("untouched")
+        try Data([42]).write(to: marker)
+        let link = jobs.appendingPathComponent(".job-\(id).tmp")
+        try files.createSymbolicLink(at: link, withDestinationURL: marker)
+        try files.createSymbolicLink(at: manifest.appendingPathComponent("sessions"), withDestinationURL: unrelated)
+        try files.createSymbolicLink(at: jobs.appendingPathComponent(".envoix-staging"), withDestinationURL: unrelated)
+        let foreignID = String(repeating: "E", count: 32)
+        let foreign = jobs.appendingPathComponent("job-\(foreignID).json")
+        try Data([1]).write(to: foreign)
+
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let owners = try TransferCacheOwners(outbox: outbox)
+        let cache = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+        XCTAssertThrowsError(try cache.discardSenderArtifacts(jobID: "../originals"))
+        try cache.discardSenderArtifacts(jobID: id)
+        try cache.discardSenderArtifacts(jobID: foreignID.lowercased())
+        try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture)
+        for url in [link, folder, marker, foreign] {
+            XCTAssertTrue(files.fileExists(atPath: url.path), url.lastPathComponent)
+        }
+    }
+
+    func testSenderCleanupStopsAtSymlinkedStoreRootsAndSessionMarkers() throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let manifest = TransferCacheStore.manifestRoot(in: root)
+        let jobs = manifest.appendingPathComponent("jobs")
+        let source = root.appendingPathComponent("private")
+        let id = String(repeating: "7", count: 32)
+        let original = source.appendingPathComponent("job-\(id).json")
+        try files.createDirectory(at: manifest, withIntermediateDirectories: true)
+        try files.createDirectory(at: source, withIntermediateDirectories: true)
+        let payload = Data(#"{"schemaVersion":1,"request":{"mode":"room","direction":"send"}}"#.utf8)
+        try payload.write(to: original)
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let owners = try TransferCacheOwners(outbox: outbox)
+        let cache = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+
+        try files.createSymbolicLink(at: jobs, withDestinationURL: source)
+        XCTAssertThrowsError(try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture))
+        XCTAssertThrowsError(try cache.discardSenderArtifacts(jobID: id))
+        XCTAssertEqual(try Data(contentsOf: original), payload)
+        try files.removeItem(at: jobs)
+        let marker = manifest.appendingPathComponent("active-send.json")
+        try files.createSymbolicLink(at: marker, withDestinationURL: original)
+        XCTAssertThrowsError(try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture))
+        XCTAssertTrue(files.fileExists(atPath: marker.path))
+        XCTAssertEqual(try Data(contentsOf: original), payload)
     }
 
     func testSnapshotCleanupRequiresAnUnownedManagedDirectoryBeforeTheCutoff() throws {
