@@ -609,6 +609,19 @@ async fn transfer_and_measure(
     sent.sent_lengths
 }
 
+#[test]
+fn chosen_reuse_counts_as_progress_but_never_as_retained_staging() {
+    let offer = offer();
+    let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept(&offer)).unwrap();
+    ledger.entries[0].arbiter = EntryArbiterV2::ReuseChosen;
+    assert_eq!(ledger.staged_payload_bytes(&offer.manifest).unwrap(), 0);
+    assert_eq!(
+        ledger.local_progress(&offer.manifest).unwrap(),
+        offer.manifest.totals.total_plaintext_bytes
+    );
+    assert_eq!(ledger.pending_reuse_entries().count(), 1);
+}
+
 #[tokio::test]
 async fn deferred_folder_entries_complete_without_round_trips_and_root_reuse_still_works() {
     let temporary = tempdir().unwrap();

@@ -450,6 +450,22 @@ impl ReceiverDataPlaneLedgerV2 {
 
     /// Use receiver-owned byte counts even for older non-default block sizes.
     pub(crate) fn local_progress(&self, manifest: &ManifestV2) -> Result<u64, ManifestV2DataError> {
+        let staged = self.staged_payload_bytes(manifest)?;
+        self.entries
+            .iter()
+            .zip(&manifest.entries)
+            .filter(|(checkpoint, _)| checkpoint.arbiter == EntryArbiterV2::ReuseChosen)
+            .try_fold(staged, |total, (_, entry)| {
+                total
+                    .checked_add(entry.plaintext_size)
+                    .ok_or(ManifestV2DataError::ArithmeticOverflow)
+            })
+    }
+
+    pub(crate) fn staged_payload_bytes(
+        &self,
+        manifest: &ManifestV2,
+    ) -> Result<u64, ManifestV2DataError> {
         if !self.repairs.is_empty() {
             self.resume_status().validate_bitmaps(&self.repairs)?;
             validate_repair_ranges(manifest, self.accept(), &self.repairs)?;
@@ -458,6 +474,7 @@ impl ReceiverDataPlaneLedgerV2 {
             .entries
             .iter()
             .zip(&self.entries)
+            .filter(|(_, checkpoint)| checkpoint.arbiter != EntryArbiterV2::ReuseChosen)
             .try_fold(0_u64, |total, (entry, checkpoint)| {
                 let available = if checkpoint.result.is_some()
                     || checkpoint.arbiter != EntryArbiterV2::PayloadOpen
@@ -512,12 +529,18 @@ impl ReceiverDataPlaneLedgerV2 {
             .collect()
     }
 
-    pub(crate) fn pending_reuse_entries(&self) -> Vec<(u32, ContentDigestV2)> {
+    /// An accepted reuse can predate EntryStart. A late decision can also
+    /// select reuse after a payload plan. Both need a live file on resume.
+    pub(crate) fn pending_reuse_entries(&self) -> impl Iterator<Item = (u32, ContentDigestV2)> {
         self.entries
             .iter()
-            .filter(|entry| entry.result.is_none() && entry.arbiter == EntryArbiterV2::ReuseChosen)
-            .filter_map(|entry| entry.content_digest.map(|digest| (entry.entry_id, digest)))
-            .collect()
+            .zip(&self.accept.entry_plans)
+            .filter(|(entry, plan)| {
+                entry.result.is_none()
+                    && (entry.arbiter == EntryArbiterV2::ReuseChosen
+                        || plan.disposition == EntryDispositionV2::ReuseExisting)
+            })
+            .filter_map(|(entry, _)| entry.content_digest.map(|digest| (entry.entry_id, digest)))
     }
 
     /// Reopen only receiver-owned payload. Keep the original start and any

@@ -254,7 +254,17 @@ impl DestinationWritePlanV2 {
         } else {
             false
         };
-        validate_space(&offer.manifest, &request, mode, copy_staging_same_domain, 0)?;
+        // Reject impossible budgets before hashing potentially large public files.
+        validate_space(0, &request, mode, copy_staging_same_domain, 0)?;
+        let reuse_entry_ids = discover_known_reuse_entries(
+            offer,
+            &request.target_directory,
+            request.stable_object_identity,
+            None,
+        )
+        .await?;
+        let payload = payload_allocation(&offer.manifest, &reuse_entry_ids)?;
+        validate_space(payload, &request, mode, copy_staging_same_domain, 0)?;
         let job_hex = encode_job_id(offer.manifest.job_id);
         let staging_directory = match mode {
             DestinationModeV2::DirectSave => request
@@ -310,12 +320,6 @@ impl DestinationWritePlanV2 {
                 reservations.push(reservation);
             }
         }
-        let reuse_entry_ids = discover_known_reuse_entries(
-            offer,
-            &request.target_directory,
-            request.stable_object_identity,
-        )
-        .await?;
         Ok(Self {
             job_id: offer.manifest.job_id,
             generation: offer.manifest.generation,
@@ -348,7 +352,22 @@ impl DestinationWritePlanV2 {
         request: &DestinationRequestV2,
     ) -> Result<(), DestinationPlanErrorV2> {
         self.validate_resume_location(offer, request).await?;
-        self.validate_capacity(&offer.manifest, request, 0).await
+        // This is a replay of the original offer, before any data checkpoint.
+        // Only the original reuse choices can reduce the storage budget.
+        if !self.reuse_entry_ids.is_empty()
+            && discover_known_reuse_entries(
+                offer,
+                &self.target_directory,
+                self.storage_domain.stable_object_identity,
+                Some(&self.reuse_entry_ids),
+            )
+            .await?
+                != self.reuse_entry_ids
+        {
+            return Err(DestinationPlanErrorV2::ReusedObjectLost);
+        }
+        let payload = payload_allocation(&offer.manifest, &self.reuse_entry_ids)?;
+        self.validate_capacity(payload, request, 0).await
     }
 
     /// Check the saved location and consent before touching any staged files.
@@ -410,7 +429,7 @@ impl DestinationWritePlanV2 {
 
     async fn validate_capacity(
         &self,
-        manifest: &ManifestV2,
+        payload: u64,
         request: &DestinationRequestV2,
         retained: u64,
     ) -> Result<(), DestinationPlanErrorV2> {
@@ -427,7 +446,7 @@ impl DestinationWritePlanV2 {
             false
         };
         validate_space(
-            manifest,
+            payload,
             request,
             self.mode,
             copy_staging_same_domain,
@@ -884,9 +903,10 @@ impl LocalDestinationProviderV2 {
         self.reconcile_resume_with_repair(ledger, store, supports_repair)
             .await?;
         if !ledger.has_committed_results() {
-            let retained = ledger.local_progress(&self.manifest)?;
+            let payload = payload_allocation(&self.manifest, self.reuse_objects.keys())?;
+            let retained = ledger.staged_payload_bytes(&self.manifest)?;
             self.plan
-                .validate_capacity(&self.manifest, request, retained)
+                .validate_capacity(payload, request, retained)
                 .await?;
         }
         Ok(())
@@ -901,6 +921,7 @@ impl LocalDestinationProviderV2 {
         ledger.validate(&self.manifest)?;
         self.resumed_blocks.clear();
         self.verified_stamps.clear();
+        self.reuse_objects.clear();
         ledger.repairs.clear();
         let mut repair_budget = if supports_repair {
             envoix_protocol::manifest_v2_frames::MAX_REPAIR_BITMAP_BYTES
@@ -1793,14 +1814,33 @@ fn final_name_error(error: DestinationPlanErrorV2) -> ManifestV2DataError {
     }
 }
 
-fn validate_space(
+// Verified public files consume neither a new staging allocation nor a
+// destination copy. Callers supply distinct IDs from the sorted plan or map.
+fn payload_allocation<'a>(
     manifest: &ManifestV2,
+    verified_reuse: impl IntoIterator<Item = &'a u32>,
+) -> Result<u64, DestinationPlanErrorV2> {
+    verified_reuse
+        .into_iter()
+        .try_fold(manifest.totals.total_plaintext_bytes, |total, &id| {
+            let entry = manifest
+                .entries
+                .get(id as usize)
+                .filter(|entry| entry.entry_id == id)
+                .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
+            total
+                .checked_sub(entry.plaintext_size)
+                .ok_or(DestinationPlanErrorV2::InvalidEntryState)
+        })
+}
+
+fn validate_space(
+    plaintext: u64,
     request: &DestinationRequestV2,
     mode: DestinationModeV2,
     copy_staging_same_domain: bool,
     retained: u64,
 ) -> Result<(), DestinationPlanErrorV2> {
-    let plaintext = manifest.totals.total_plaintext_bytes;
     let remaining = plaintext
         .checked_sub(retained)
         .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
@@ -1886,12 +1926,16 @@ async fn discover_known_reuse_entries(
     offer: &ManifestOfferV2,
     target_directory: &Path,
     stable_object_identity: bool,
+    planned: Option<&[u32]>,
 ) -> Result<Vec<u32>, DestinationPlanErrorV2> {
     if !stable_object_identity {
         return Ok(Vec::new());
     }
     let mut reusable = Vec::new();
     for root in &offer.manifest.roots {
+        if planned.is_some_and(|ids| ids.binary_search(&root.root_entry_id).is_err()) {
+            continue;
+        }
         let entry = &offer.manifest.entries[root.root_entry_id as usize];
         let envoix_protocol::manifest_v2::EntryContentDigestV2::Known(expected_digest) =
             entry.content_digest

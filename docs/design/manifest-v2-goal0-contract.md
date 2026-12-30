@@ -437,6 +437,11 @@ if staging domain == target domain:
 
 Every sum is checked `u64`. Unknown capacity cannot auto-accept a Copy plan.
 Compression never reduces the plaintext destination reservation.
+Standalone roots with a known digest and a verified reuse choice require
+neither staging nor a final copy. Revalidate the original choices before
+replaying an offer or admitting a data resume, even before the first
+entry starts. A newly appeared file cannot change the accepted plan.
+The 64 MiB reserve and exceptional-transfer consent still apply.
 On data reconnect the receiver checks the original location and consent,
 then reconciles staging before projecting the remaining allocation. Credit
 only retained complete blocks, verified suffixes, and already satisfied

@@ -116,6 +116,113 @@ async fn identical_root_file_is_advertised_as_stable_reuse() {
 }
 
 #[tokio::test]
+async fn verified_reuse_needs_only_the_reserve_on_offer_and_resume() {
+    for direct in [true, false] {
+        let directory = tempdir().unwrap();
+        let mut budget = request(directory.path().join("received"));
+        budget.target_allocatable_bytes = Some(POST_SAVE_RESERVE_BYTES);
+        if !direct {
+            budget.decision = DestinationDecisionV2::ContinueWithCopyAfterVerify;
+            budget.copy_staging_directory = Some(directory.path().join("copy"));
+            budget.staging_allocatable_bytes = budget.target_allocatable_bytes;
+        }
+        let offer = offer();
+        fs::create_dir(&budget.target_directory).await.unwrap();
+        let path = budget.target_directory.join("report.txt");
+        fs::write(&path, FILE_BYTES).await.unwrap();
+        let plan = DestinationWritePlanV2::create(&offer, budget.clone())
+            .await
+            .unwrap();
+        plan.validate_resume_request(&offer, &budget).await.unwrap();
+        let accept = plan.create_initial_accept(&offer).unwrap();
+        assert_eq!(
+            accept.entry_plans[0].disposition,
+            EntryDispositionV2::ReuseExisting
+        );
+        // A reconnect can happen before EntryStart and the durable reuse decision.
+        let mut ledger = crate::ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
+        let store = crate::ReceiverDataPlaneStoreV2::new(directory.path().join("ledger"));
+        store.save(&ledger).await.unwrap();
+        let mut provider = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
+            .await
+            .unwrap();
+        provider
+            .reconcile_and_admit_resume(&mut ledger, &store, &budget, true)
+            .await
+            .unwrap();
+        assert_eq!(ledger.local_progress(&offer.manifest).unwrap(), 0);
+
+        budget.target_allocatable_bytes = Some(POST_SAVE_RESERVE_BYTES - 1);
+        assert!(matches!(
+            plan.validate_resume_request(&offer, &budget).await,
+            Err(DestinationPlanErrorV2::InsufficientSpace { .. })
+        ));
+        budget.target_allocatable_bytes = Some(POST_SAVE_RESERVE_BYTES);
+        fs::write(&path, vec![0; FILE_BYTES.len()]).await.unwrap();
+        assert!(matches!(
+            plan.validate_resume_request(&offer, &budget).await,
+            Err(DestinationPlanErrorV2::ReusedObjectLost)
+        ));
+        assert!(matches!(
+            provider
+                .reconcile_and_admit_resume(&mut ledger, &store, &budget, true)
+                .await,
+            Err(ManifestV2DataError::Destination(
+                DestinationPlanErrorV2::ReusedObjectLost
+            ))
+        ));
+    }
+}
+
+#[tokio::test]
+async fn same_length_or_unstable_identity_never_earn_reuse_credit() {
+    let directory = tempdir().unwrap();
+    let mut budget = request(directory.path().join("received"));
+    budget.target_allocatable_bytes = Some(POST_SAVE_RESERVE_BYTES);
+    fs::create_dir(&budget.target_directory).await.unwrap();
+    let path = budget.target_directory.join("report.txt");
+    let offer = offer();
+    for stable in [true, false] {
+        budget.stable_object_identity = stable;
+        let contents = if stable {
+            vec![0; FILE_BYTES.len()]
+        } else {
+            FILE_BYTES.to_vec()
+        };
+        fs::write(&path, &contents).await.unwrap();
+        assert!(matches!(
+            DestinationWritePlanV2::create(&offer, budget.clone()).await,
+            Err(DestinationPlanErrorV2::InsufficientSpace { .. })
+        ));
+        assert!(
+            !budget
+                .target_directory
+                .join(".envoix-reservations-v2")
+                .exists()
+        );
+        assert_eq!(fs::read(&path).await.unwrap(), contents);
+    }
+}
+
+#[tokio::test]
+async fn replay_does_not_credit_a_new_match_outside_the_accepted_plan() {
+    let directory = tempdir().unwrap();
+    let mut budget = request(directory.path().join("received"));
+    let offer = offer();
+    let plan = DestinationWritePlanV2::create(&offer, budget.clone())
+        .await
+        .unwrap();
+    fs::write(budget.target_directory.join("report.txt"), FILE_BYTES)
+        .await
+        .unwrap();
+    budget.target_allocatable_bytes = Some(POST_SAVE_RESERVE_BYTES);
+    assert!(matches!(
+        plan.validate_resume_request(&offer, &budget).await,
+        Err(DestinationPlanErrorV2::InsufficientSpace { .. })
+    ));
+}
+
+#[tokio::test]
 async fn durable_plan_round_trips_and_rejects_changed_destination() {
     let temporary = tempdir().unwrap();
     let target = temporary.path().join("received");
@@ -177,8 +284,7 @@ fn keep_both_suffix_preserves_file_extensions_but_not_directory_dots() {
 #[test]
 fn resume_space_credits_only_retained_staging_and_reserves_the_final_copy() {
     const GIB: u64 = 1024 * 1024 * 1024;
-    let mut manifest = offer().manifest;
-    manifest.totals.total_plaintext_bytes = 100 * GIB;
+    let plaintext = 100 * GIB;
     let retained = 90 * GIB;
     let reserve = POST_SAVE_RESERVE_BYTES;
     let mut budget = request("unused".into());
@@ -194,22 +300,22 @@ fn resume_space_credits_only_retained_staging_and_reserves_the_final_copy() {
     ] {
         budget.target_allocatable_bytes = Some(target + reserve);
         budget.staging_allocatable_bytes = staging.map(|bytes| bytes + reserve);
-        validate_space(&manifest, &budget, mode, same, retained).unwrap();
+        validate_space(plaintext, &budget, mode, same, retained).unwrap();
         budget.target_allocatable_bytes = Some(target + reserve - 1);
         assert!(
-            matches!(validate_space(&manifest, &budget, mode, same, retained),
+            matches!(validate_space(plaintext, &budget, mode, same, retained),
             Err(DestinationPlanErrorV2::InsufficientSpace { required, .. }) if required == target + reserve)
         );
         if let Some(staging) = staging {
             budget.target_allocatable_bytes = Some(target + reserve);
             budget.staging_allocatable_bytes = Some(staging + reserve - 1);
             assert!(
-                matches!(validate_space(&manifest, &budget, mode, same, retained),
+                matches!(validate_space(plaintext, &budget, mode, same, retained),
                 Err(DestinationPlanErrorV2::InsufficientSpace { required, .. }) if required == staging + reserve)
             );
             budget.staging_allocatable_bytes = None;
             assert!(matches!(
-                validate_space(&manifest, &budget, mode, same, retained),
+                validate_space(plaintext, &budget, mode, same, retained),
                 Err(DestinationPlanErrorV2::UnknownCapacity)
             ));
         }
@@ -218,25 +324,24 @@ fn resume_space_credits_only_retained_staging_and_reserves_the_final_copy() {
 
 #[test]
 fn resume_space_rejects_overcredit_and_checked_sum_overflow() {
-    let mut manifest = offer().manifest;
+    let plaintext = FILE_BYTES.len() as u64;
     let budget = request("unused".into());
     assert!(matches!(
         validate_space(
-            &manifest,
+            plaintext,
             &budget,
             DestinationModeV2::DirectSave,
             false,
-            manifest.totals.total_plaintext_bytes + 1
+            plaintext + 1
         ),
         Err(DestinationPlanErrorV2::InvalidEntryState)
     ));
-    manifest.totals.total_plaintext_bytes = u64::MAX;
     for mode in [
         DestinationModeV2::DirectSave,
         DestinationModeV2::CopyAfterVerify,
     ] {
         assert!(matches!(
-            validate_space(&manifest, &budget, mode, true, 0),
+            validate_space(u64::MAX, &budget, mode, true, 0),
             Err(DestinationPlanErrorV2::SpaceOverflow)
         ));
     }
