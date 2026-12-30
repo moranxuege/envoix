@@ -40,7 +40,14 @@ The implementation must provide:
 - Windows replacement and locking implemented with native file semantics, and
   Unix locking plus owner-only modes.
 
-The initial layout is:
+The Android and Linux hosts take a nonblocking exclusive `flock` on
+`engine.lock` through the workspace's rustix dependency. Rust 1.96 has no
+Android implementation of [`File::try_lock`](https://github.com/rust-lang/rust/blob/1.96.0/library/std/src/sys/fs/unix.rs#L1473-L1490).
+On other supported hosts the standard library acquires the lock. A competing
+owner gets `AlreadyOwned`. If the OS cannot enforce locking, startup fails
+before the Engine reads or modifies a snapshot.
+
+The initial layout is below.
 
 ```text
 state-directory/

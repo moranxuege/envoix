@@ -168,13 +168,17 @@ class RememberedPeerStoreInstrumentedTest {
     @Test
     fun persistentEngineRejectsSecondOwnerAndLegacyStateWithoutMutation() {
         val owned = TestEnvironment(context)
-        val owner = owned.open()
         try {
-            assertApplicationError(FfiApplicationErrorCode.STATE_ALREADY_OWNED) {
-                owned.open()
+            owned.open().use { owner ->
+                assertApplicationError(FfiApplicationErrorCode.STATE_ALREADY_OWNED) {
+                    owned.open().close()
+                }
+                assertTrue(owner.peers().isEmpty())
+            }
+            owned.open().use { reopened ->
+                assertTrue(reopened.peers().isEmpty())
             }
         } finally {
-            owner.close()
             owned.cleanup()
         }
 
