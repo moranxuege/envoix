@@ -7,8 +7,9 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::os::unix::net::UnixListener;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::mpsc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use envoix_client::product::{
     AGENT_PROTOCOL_VERSION, AgentRequest, AgentRequestEnvelope, AgentResponse,
@@ -77,6 +78,10 @@ impl Harness {
     fn assert_success(&self, arguments: &[&str]) {
         let readiness = matches!(arguments.get(1), Some(&"install" | &"update" | &"restart"));
         let endpoint = self.state().join("agent.sock");
+        // Installing or replacing the binaries happens before the CLI starts
+        // its readiness deadline. Keep the fixture available until the command
+        // exits, including when a slow filesystem delays that first probe.
+        let (running, exited) = mpsc::channel::<()>();
         let server = readiness.then(|| {
             fs::create_dir_all(self.state()).unwrap();
             if endpoint.exists() {
@@ -85,16 +90,16 @@ impl Harness {
             let listener = UnixListener::bind(&endpoint).unwrap();
             listener.set_nonblocking(true).unwrap();
             thread::spawn(move || {
-                let deadline = Instant::now() + Duration::from_secs(5);
                 let mut stream = loop {
                     match listener.accept() {
                         Ok((stream, _)) => break stream,
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                            assert!(
-                                Instant::now() < deadline,
-                                "CLI did not probe Agent readiness"
-                            );
-                            thread::sleep(Duration::from_millis(5));
+                            if !matches!(
+                                exited.recv_timeout(Duration::from_millis(5)),
+                                Err(mpsc::RecvTimeoutError::Timeout)
+                            ) {
+                                return false;
+                            }
                         }
                         Err(error) => panic!("fixture endpoint failed: {error}"),
                     }
@@ -129,17 +134,24 @@ impl Harness {
                 .unwrap();
                 response.validate_for(&request.request_id).unwrap();
                 writeln!(stream, "{}", serde_json::to_string(&response).unwrap()).unwrap();
+                true
             })
         });
         let output = self.run(arguments);
-        if let Some(server) = server {
-            server.join().unwrap();
+        drop(running);
+        let probed = server.is_none_or(|server| {
+            let received = server.join().unwrap();
             fs::remove_file(endpoint).unwrap();
-        }
+            received
+        });
         assert!(
             output.status.success(),
-            "command failed: {}",
+            "command {arguments:?} failed: {}",
             String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            probed,
+            "CLI did not probe Agent readiness for {arguments:?}"
         );
     }
 
