@@ -15,6 +15,7 @@ import dev.envoix.app.TransferActivityGroup
 import dev.envoix.app.TransferRepository
 import dev.envoix.app.TransferService
 import dev.envoix.app.deleteManifestJobArtifacts
+import dev.envoix.app.manifestJobHasRemainingOwner
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -72,6 +73,7 @@ internal class RememberedRoomTransferCoordinator private constructor(
         mutableStates.asStateFlow()
 
     private var cachedOutbox = emptyList<RoomOutboxEntry>()
+    private var outboxExpiryJob: Job? = null
     private val pendingOutgoing = mutableMapOf<String, PendingOutgoing>()
     private val transferRelationships = mutableMapOf<Long, String>()
     private val incomingExpiryJobs = mutableMapOf<String, Job>()
@@ -169,23 +171,32 @@ internal class RememberedRoomTransferCoordinator private constructor(
             }
         }
 
+    fun refreshOutbox() {
+        scope.launch { reloadOutbox() }
+    }
+
     fun retryOutbox(id: String) {
         scope.launch {
             val retried =
-                withContext(Dispatchers.IO) {
-                    runCatching {
-                        val entry =
-                            outbox.entries().firstOrNull { it.id == id }
-                                ?: error("The queued transfer no longer exists.")
-                        check(entry.state == RoomOutboxState.NeedsAttention) {
-                            "This queued transfer is not ready to retry."
-                        }
-                        // Sealing is idempotent. Recheck it here because a
-                        // process may have died while a Preparing record was
-                        // crossing the Rust sealing boundary.
-                        sealAndValidate(entry)
-                        check(outbox.retry(id)) {
-                            "The queued transfer changed before retry."
+                relationshipMutationLock.withLock {
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            val entry =
+                                outbox.entries().firstOrNull { it.id == id }
+                                    ?: error("The queued transfer no longer exists.")
+                            check(entry.state == RoomOutboxState.NeedsAttention) {
+                                "This queued transfer is not ready to retry."
+                            }
+                            check(entry.millisecondsUntilExpiry(System.currentTimeMillis()) != 0L) {
+                                "This queued transfer has expired."
+                            }
+                            // Sealing is idempotent. Recheck it here because a
+                            // process may have died while a Preparing record was
+                            // crossing the Rust sealing boundary.
+                            sealAndValidate(entry)
+                            check(outbox.retry(id)) {
+                                "The queued transfer changed before retry."
+                            }
                         }
                     }
                 }
@@ -203,8 +214,10 @@ internal class RememberedRoomTransferCoordinator private constructor(
 
     fun removeOutbox(id: String) {
         scope.launch {
-            val removed = runCatching { outbox.remove(id) }.getOrNull() ?: return@launch
-            deleteManifestJobArtifacts(appContext.filesDir, removed.jobId)
+            relationshipMutationLock.withLock {
+                val removed = runCatching { outbox.remove(id) }.getOrNull() ?: return@launch
+                releaseArtifacts(removed)
+            }
             reloadOutbox()
         }
     }
@@ -426,20 +439,39 @@ internal class RememberedRoomTransferCoordinator private constructor(
         }
     }
 
+    // One in-process timer. No alarm or service survives app exit. On
+    // foreground entry, reload also accounts for time spent in device sleep.
+    private fun scheduleOutboxExpiry(delayMs: Long?) {
+        outboxExpiryJob?.cancel()
+        outboxExpiryJob = null
+        if (delayMs == null) return
+        outboxExpiryJob =
+            scope.launch {
+                delay(delayMs)
+                outboxExpiryJob = null
+                reloadOutbox()
+            }
+    }
+
     private suspend fun reloadOutbox() {
-        val loaded =
-            runCatching { outbox.entries() }
-                .getOrElse { error ->
-                    mutableStates.value =
-                        mutableStates.value.mapValues { (_, state) ->
-                            state.copy(
-                                error =
-                                    error.message
-                                        ?: "Queued room transfers are temporarily unavailable.",
-                            )
-                        }
-                    return
+        val snapshot =
+            runCatching {
+                relationshipMutationLock.withLock {
+                    outbox.refreshForExpiry().also { it.expired.forEach(::releaseArtifacts) }
                 }
+            }.getOrElse { error ->
+                mutableStates.value =
+                    mutableStates.value.mapValues { (_, state) ->
+                        state.copy(
+                            error =
+                                error.message
+                                    ?: "Queued room transfers are temporarily unavailable.",
+                        )
+                    }
+                return
+            }
+        scheduleOutboxExpiry(snapshot.nextExpiryMs)
+        val loaded = snapshot.entries
         cachedOutbox = loaded
         val grouped = loaded.groupBy(RoomOutboxEntry::relationshipId)
         val relationships = mutableStates.value.keys + grouped.keys
@@ -794,7 +826,30 @@ internal class RememberedRoomTransferCoordinator private constructor(
         check(snapshot.inventory.totalBytes == entry.totalBytes)
     }
 
+    private fun releaseArtifacts(entry: RoomOutboxEntry) {
+        runCatching { deleteOwnedManifestArtifacts(entry) }
+            .onFailure {
+                updateState(entry.relationshipId) {
+                    it.copy(error = "A queued transfer was removed but its local cache could not be cleared.")
+                }
+            }
+    }
+
     private fun deleteOwnedManifestArtifacts(entry: RoomOutboxEntry) {
+        // Failed activity cards can retry the same job independently of the
+        // room queue. Keep their sources even if the service is not running.
+        val sessions = TransferService.restorableJobIds(appContext)
+        val activities = TransferRepository.transfers.value.map(Transfer::jobId)
+        val otherEntries = outbox.entries().filterNot { it.id == entry.id }
+        val retained =
+            manifestJobHasRemainingOwner(
+                jobId = entry.jobId,
+                otherTransferJobIds = sessions + activities,
+                roomOutboxJobIds = otherEntries.map(RoomOutboxEntry::jobId),
+            )
+        if (retained) {
+            return
+        }
         deleteManifestJobArtifacts(appContext.filesDir, entry.jobId)
         val direct =
             listOf(

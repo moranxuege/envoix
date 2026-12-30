@@ -581,6 +581,7 @@ class MainActivity : ComponentActivity() {
         super.onStart()
         workflowVm.setForeground(true)
         discoveryVm.setForeground(true)
+        rememberedRoomsVm.refreshOutbox()
         rememberedRoomConnections.setForeground(true)
     }
 

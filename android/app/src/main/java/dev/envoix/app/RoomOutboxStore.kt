@@ -49,6 +49,32 @@ internal data class RoomOutboxEntry(
     val lastError: String?,
     val createdAtEpochMs: Long,
     val updatedAtEpochMs: Long,
+) {
+    // A retry does not renew this deadline. Once claimed, a running offer
+    // or transfer may finish even when its original queue time runs out.
+    val expiryEpochMs: Long?
+        get() {
+            if (state != RoomOutboxState.Queued && state != RoomOutboxState.NeedsAttention) return null
+            if (createdAtEpochMs !in validCreationTimes) return null
+            return createdAtEpochMs + LIFETIME_MS
+        }
+
+    fun millisecondsUntilExpiry(now: Long): Long? {
+        val expiry = expiryEpochMs ?: return null
+        if (now <= createdAtEpochMs) return LIFETIME_MS
+        return (expiry - now).coerceAtLeast(0L)
+    }
+
+    companion object {
+        const val LIFETIME_MS = 7L * 24 * 60 * 60 * 1_000
+        val validCreationTimes = 0L..(Long.MAX_VALUE - LIFETIME_MS)
+    }
+}
+
+internal data class RoomOutboxSnapshot(
+    val entries: List<RoomOutboxEntry>,
+    val expired: List<RoomOutboxEntry>,
+    val nextExpiryMs: Long?,
 )
 
 internal class RoomOutboxStore private constructor(
@@ -67,8 +93,21 @@ internal class RoomOutboxStore private constructor(
         readEntries()
             .asSequence()
             .filter { relationshipId == null || it.relationshipId == relationshipId }
-            .sortedWith(compareBy(RoomOutboxEntry::createdAtEpochMs, RoomOutboxEntry::id))
+            .sortedWith(oldestFirst)
             .toList()
+
+    @Synchronized
+    fun refreshForExpiry(): RoomOutboxSnapshot {
+        val now = clockEpochMs()
+        val (expired, retained) = readEntries().partition { it.millisecondsUntilExpiry(now) == 0L }
+        // Publish files for cleanup only after their ownership change is durable.
+        if (expired.isNotEmpty()) persist(retained)
+        return RoomOutboxSnapshot(
+            entries = retained.sortedWith(oldestFirst),
+            expired = expired,
+            nextExpiryMs = retained.mapNotNull { it.millisecondsUntilExpiry(now) }.minOrNull(),
+        )
+    }
 
     @Synchronized
     fun enqueue(
@@ -134,6 +173,7 @@ internal class RoomOutboxStore private constructor(
             "Too many transfers are queued for this room"
         }
         val now = clockEpochMs()
+        require(now in RoomOutboxEntry.validCreationTimes)
         val entry =
             RoomOutboxEntry(
                 id = UUID.randomUUID().toString(),
@@ -182,11 +222,13 @@ internal class RoomOutboxStore private constructor(
     @Synchronized
     fun claimNext(relationshipId: String): RoomOutboxEntry? {
         val current = readEntries().toMutableList()
+        val now = clockEpochMs()
         val index =
             current.indices.firstOrNull { index ->
                 val value = current[index]
                 value.relationshipId == relationshipId &&
-                    value.state == RoomOutboxState.Queued
+                    value.state == RoomOutboxState.Queued &&
+                    value.millisecondsUntilExpiry(now) != 0L
             } ?: return null
         val claimed =
             current[index].copy(
@@ -194,7 +236,7 @@ internal class RoomOutboxStore private constructor(
                 offerId = UUID.randomUUID().toString(),
                 transferId = null,
                 lastError = null,
-                updatedAtEpochMs = clockEpochMs(),
+                updatedAtEpochMs = now,
             )
         current[index] = claimed
         persist(current)
@@ -282,7 +324,8 @@ internal class RoomOutboxStore private constructor(
     @Synchronized
     fun retry(id: String): Boolean =
         update(id) { current ->
-            if (current.state != RoomOutboxState.NeedsAttention) {
+            val now = clockEpochMs()
+            if (current.state != RoomOutboxState.NeedsAttention || current.millisecondsUntilExpiry(now) == 0L) {
                 null
             } else {
                 current.copy(
@@ -290,7 +333,7 @@ internal class RoomOutboxStore private constructor(
                     offerId = null,
                     transferId = null,
                     lastError = null,
-                    updatedAtEpochMs = clockEpochMs(),
+                    updatedAtEpochMs = now,
                 )
             }
         }
@@ -481,6 +524,7 @@ internal class RoomOutboxStore private constructor(
             )
         require(value.id.isNotBlank())
         require(value.relationshipId.isNotBlank())
+        require(value.createdAtEpochMs in RoomOutboxEntry.validCreationTimes)
         require(value.jobId.length == 32 && value.jobId.all(Char::isRoomOutboxHexDigit))
         require(value.itemCount >= 0)
         require(value.directoryCount in 0..value.itemCount)
@@ -489,6 +533,7 @@ internal class RoomOutboxStore private constructor(
     }
 
     companion object {
+        private val oldestFirst = compareBy(RoomOutboxEntry::createdAtEpochMs, RoomOutboxEntry::id)
         private const val FORMAT_VERSION = 1
         private const val MAX_GLOBAL_ENTRIES = 20
         private const val MAX_RELATIONSHIP_ENTRIES = 10

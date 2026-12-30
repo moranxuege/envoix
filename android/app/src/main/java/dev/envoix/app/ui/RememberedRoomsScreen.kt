@@ -57,6 +57,9 @@ import dev.envoix.app.RoomOutboxEntry
 import dev.envoix.app.RoomOutboxState
 import dev.envoix.app.Transfer
 import dev.envoix.app.humanBytes
+import java.text.DateFormat
+import java.util.Date
+import java.util.Locale
 
 @Composable
 internal fun RememberedRoomsScreen(
@@ -551,6 +554,21 @@ private fun RememberedRoomOutboxCard(
             fontSize = 13.sp,
             modifier = Modifier.padding(top = 5.dp),
         )
+        entry.expiryEpochMs?.let { expiry ->
+            val language = LocalAppLanguage.current
+            val deadline =
+                remember(expiry, language) {
+                    DateFormat
+                        .getDateTimeInstance(DateFormat.MEDIUM, DateFormat.SHORT, Locale.forLanguageTag(language))
+                        .format(Date(expiry))
+                }
+            Text(
+                appString(R.string.remembered_outbox_queued_until, deadline),
+                color = colors.muted,
+                fontSize = 13.sp,
+                modifier = Modifier.padding(top = 5.dp),
+            )
+        }
         entry.lastError?.let {
             Text(
                 it,

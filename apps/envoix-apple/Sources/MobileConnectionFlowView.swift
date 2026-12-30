@@ -631,7 +631,7 @@ struct MobileConnectionFlowView: View {
             #if os(macOS)
             Task { await helperTransfers.refresh() }
             #endif
-            rememberedOutbox.start()
+            rememberedOutbox.start(model: model)
             nearbyCoordinator.setEnabledSources(discoverySettings.enabledSources)
             updateRuntimeRequest()
             presentPendingSendSelection()
@@ -681,6 +681,7 @@ struct MobileConnectionFlowView: View {
             beginOfferGatedNFCReadIfNeeded()
         }
         .onChange(of: scenePhase) { phase in
+            if phase == .active { rememberedOutbox.start(model: model) }
             let effects = MobileSceneLifecyclePolicy.effects(
                 for: MobileSceneLifecycleEvent(scenePhase: phase)
             )

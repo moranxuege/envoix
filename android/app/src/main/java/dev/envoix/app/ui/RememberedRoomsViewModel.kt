@@ -139,6 +139,8 @@ internal class RememberedRoomsViewModel(
         }
     }
 
+    fun refreshOutbox() = transferCoordinator.refreshOutbox()
+
     fun retryOutbox(id: String) = transferCoordinator.retryOutbox(id)
 
     fun removeOutbox(id: String) = transferCoordinator.removeOutbox(id)

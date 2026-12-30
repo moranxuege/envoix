@@ -287,6 +287,7 @@
     <string name="remembered_preparing">正在准备…</string>
     <string name="remembered_outbox_queueing">正在加入队列</string>
     <string name="remembered_outbox_waiting_peer">等待对端上线</string>
+    <string name="remembered_outbox_queued_until">将于 %1$s 移出队列</string>
     <string name="remembered_outbox_offering">正在发送邀请</string>
     <string name="remembered_rooms_empty_title">暂无已保存房间</string>
     <string name="remembered_rooms_empty_explanation">成功传输后可保存设备。</string>

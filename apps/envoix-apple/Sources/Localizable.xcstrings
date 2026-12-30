@@ -1943,6 +1943,12 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已准备文件" } }
       }
     },
+    "remembered_room.outbox.queued_until" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Queued until %@" } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "将于 %@ 移出队列" } }
+      }
+    },
     "remembered_room.outbox.state.check" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Check" } },

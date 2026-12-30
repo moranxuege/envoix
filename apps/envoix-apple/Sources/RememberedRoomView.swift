@@ -176,6 +176,15 @@ struct RememberedRoomView: View {
                                 .foregroundStyle(outboxTint(entry.state))
                         }
 
+                        if let expiry = entry.expiryEpochMilliseconds {
+                            let date = Date(timeIntervalSince1970: Double(expiry) / 1_000)
+                            let style = Date.FormatStyle(date: .abbreviated, time: .shortened)
+                                .locale(Locale(identifier: language))
+                            Text(String(format: roomText(.queuedUntil), date.formatted(style)))
+                                .font(.caption)
+                                .foregroundStyle(Theme.muted)
+                        }
+
                         if let error = entry.lastError, !error.isEmpty {
                             Text(error)
                                 .font(.caption)

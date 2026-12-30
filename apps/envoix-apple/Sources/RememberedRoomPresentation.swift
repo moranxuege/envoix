@@ -10,6 +10,7 @@ enum RememberedRoomCopy: String, CaseIterable {
     case preparingReceiver = "room.offer.preparing_receiver"
     case receive = "common.receive"
     case filesForRoom = "remembered_room.outbox.title"
+    case queuedUntil = "remembered_room.outbox.queued_until"
     case retry = "remembered_room.action.retry"
     case remove = "common.remove"
     case noTransfers = "remembered_room.activity.empty.title"

@@ -13,6 +13,43 @@ import java.nio.file.Files
 @RunWith(AndroidJUnit4::class)
 class RoomOutboxStoreInstrumentedTest {
     @Test
+    fun restartExpiresOnlyInactiveEntriesAndSkipsExpiredClaimsBeforeCleanup() {
+        val root = Files.createTempDirectory("envoix-room-outbox-expiry").toFile()
+        var now = 1_000L
+        try {
+            val file = root.resolve("outbox.json")
+            val store = RoomOutboxStore.forTesting(file) { now }
+
+            fun enqueue(digit: String) = store.enqueue("room", digit.repeat(32), listOf("file"), 1, 0, 1L)
+
+            val sending = enqueue("a")
+            val queued = enqueue("b")
+            val failed = enqueue("c")
+            val claimed = requireNotNull(store.claimNext("room"))
+            assertTrue(store.markTransferring(sending.id, requireNotNull(claimed.offerId), 42))
+            now += RoomOutboxEntry.LIFETIME_MS - 1
+            assertTrue(store.markNeedsAttention(failed.id, "check"))
+            val fresh = enqueue("d")
+            assertEquals(1L, store.refreshForExpiry().nextExpiryMs)
+            now += 1
+            assertFalse(store.retry(failed.id))
+            assertEquals(fresh.id, store.claimNext("room")?.id)
+            val snapshot = store.refreshForExpiry()
+            assertEquals(setOf(queued.id, failed.id), snapshot.expired.map(RoomOutboxEntry::id).toSet())
+            assertNull(snapshot.nextExpiryMs)
+            assertTrue(store.refreshForExpiry().expired.isEmpty())
+
+            val restored = RoomOutboxStore.forTesting(file) { now }
+            assertEquals(2, restored.reconcileInterruptedAttempts())
+            val afterRestart = restored.refreshForExpiry()
+            assertEquals(sending.id, afterRestart.expired.single().id)
+            assertEquals(fresh.id, restored.entries().single().id)
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test
     fun claimIsDurableAndStaleAttemptsRequireExplicitRetry() {
         val root = Files.createTempDirectory("envoix-room-outbox").toFile()
         var now = 1_000L

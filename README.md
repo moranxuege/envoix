@@ -181,6 +181,14 @@ before dispatch. Active transfers are exempt. No cleanup process runs after
 quit. Expired pending sends appear as canceled. Expired retryable failures
 are removed.
 
+The Apple and Android remembered-room queues show the local removal time.
+Waiting entries and those needing attention expire seven days after they
+were first queued. A retry keeps the same deadline. An offer or transfer
+already in progress can finish. After a full exit the next launch handles
+overdue entries. Cleanup keeps the original files and any private copies
+still owned by another transfer. This queue uses the platform's source
+access or staging mechanism, independently of the desktop snapshot budget.
+
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the
 [upgrade notes](apps/envoix-apple/README.md#macos-application-runtime).

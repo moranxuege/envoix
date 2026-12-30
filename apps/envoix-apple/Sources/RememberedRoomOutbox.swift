@@ -28,6 +28,23 @@ struct RememberedRoomOutboxEntry: Codable, Equatable, Identifiable {
     var lastError: String?
     let createdAtEpochMilliseconds: Int64
     var updatedAtEpochMilliseconds: Int64
+
+    static let lifetimeMilliseconds: Int64 = 7 * 24 * 60 * 60 * 1_000
+    static let validCreationTimes = 0...(Int64.max - lifetimeMilliseconds)
+
+    // Retries never renew the original deadline. An offer that was already
+    // claimed can finish, even if it crosses that deadline.
+    var expiryEpochMilliseconds: Int64? {
+        guard state == .queued || state == .needsAttention,
+              Self.validCreationTimes.contains(createdAtEpochMilliseconds) else { return nil }
+        return createdAtEpochMilliseconds + Self.lifetimeMilliseconds
+    }
+
+    func millisecondsUntilExpiry(at now: Int64) -> Int64? {
+        guard let expiryEpochMilliseconds else { return nil }
+        guard now > createdAtEpochMilliseconds else { return Self.lifetimeMilliseconds }
+        return max(0, expiryEpochMilliseconds - now)
+    }
 }
 
 enum RememberedRoomOutboxError: LocalizedError {
@@ -84,11 +101,42 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
         try lock.withEnvoixLock {
             try read()
                 .filter { relationshipID == nil || $0.relationshipID == relationshipID }
-                .sorted {
-                    ($0.createdAtEpochMilliseconds, $0.id)
-                        < ($1.createdAtEpochMilliseconds, $1.id)
-                }
+                .sorted(by: Self.oldestFirst)
         }
+    }
+
+    /// Persist removals before handing app-owned files to the cleanup path.
+    /// The displayed list and the next wake-up use the very same clock sample.
+    func refreshForExpiry() throws -> (
+        entries: [RememberedRoomOutboxEntry],
+        expired: [RememberedRoomOutboxEntry],
+        nextExpiryMilliseconds: Int64?
+    ) {
+        try lock.withEnvoixLock {
+            let now = clockEpochMilliseconds()
+            var retained: [RememberedRoomOutboxEntry] = []
+            var expired: [RememberedRoomOutboxEntry] = []
+            var next: Int64?
+            for entry in try read() {
+                if let delay = entry.millisecondsUntilExpiry(at: now) {
+                    if delay == 0 {
+                        expired.append(entry)
+                        continue
+                    }
+                    next = min(next ?? delay, delay)
+                }
+                retained.append(entry)
+            }
+            if !expired.isEmpty { try write(retained) }
+            return (retained.sorted(by: Self.oldestFirst), expired, next)
+        }
+    }
+
+    private static func oldestFirst(
+        _ lhs: RememberedRoomOutboxEntry,
+        _ rhs: RememberedRoomOutboxEntry
+    ) -> Bool {
+        (lhs.createdAtEpochMilliseconds, lhs.id) < (rhs.createdAtEpochMilliseconds, rhs.id)
     }
 
     @discardableResult
@@ -128,6 +176,9 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
                 throw RememberedRoomOutboxError.roomFull
             }
             let now = clockEpochMilliseconds()
+            guard RememberedRoomOutboxEntry.validCreationTimes.contains(now) else {
+                throw RememberedRoomOutboxError.invalidRecord
+            }
             let entry = RememberedRoomOutboxEntry(
                 id: UUID().uuidString,
                 relationshipID: relationshipID,
@@ -164,8 +215,10 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
     func claimNext(relationshipID: String) throws -> RememberedRoomOutboxEntry? {
         try lock.withEnvoixLock {
             var current = try read()
+            let now = clockEpochMilliseconds()
             guard let index = current.firstIndex(where: {
                 $0.relationshipID == relationshipID && $0.state == .queued
+                    && $0.millisecondsUntilExpiry(at: now) != 0
             }) else {
                 return nil
             }
@@ -173,7 +226,7 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
             current[index].offerID = UUID().uuidString
             current[index].activityID = nil
             current[index].lastError = nil
-            current[index].updatedAtEpochMilliseconds = clockEpochMilliseconds()
+            current[index].updatedAtEpochMilliseconds = now
             try write(current)
             return current[index]
         }
@@ -249,12 +302,14 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
     @discardableResult
     func retry(id: String) throws -> Bool {
         try update(id: id) { entry in
-            guard entry.state == .needsAttention else { return false }
+            let now = clockEpochMilliseconds()
+            guard entry.state == .needsAttention,
+                  entry.millisecondsUntilExpiry(at: now) != 0 else { return false }
             entry.state = .queued
             entry.offerID = nil
             entry.activityID = nil
             entry.lastError = nil
-            entry.updatedAtEpochMilliseconds = clockEpochMilliseconds()
+            entry.updatedAtEpochMilliseconds = now
             return true
         }
     }
@@ -395,6 +450,7 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
         !entry.id.isEmpty
             && !entry.relationshipID.isEmpty
             && validJobID(entry.jobID)
+            && RememberedRoomOutboxEntry.validCreationTimes.contains(entry.createdAtEpochMilliseconds)
             && (entry.sourceBookmarks.isEmpty
                 || entry.sourceBookmarks.count == entry.sourcePaths.count)
             && entry.itemCount >= 0
@@ -468,6 +524,8 @@ final class RememberedRoomOutboxController: ObservableObject {
     private var activeDispatch: ActiveDispatch?
     private var deferredTerminalSettlementActivityID: String?
     private var didReconcileLaunch = false
+    private weak var model: AppModel?
+    private var expiryTask: Task<Void, Never>?
 
     init(store: RememberedRoomOutboxStore = .shared) {
         self.store = store
@@ -487,14 +545,13 @@ final class RememberedRoomOutboxController: ObservableObject {
         entries.filter { $0.relationshipID == relationshipID }
     }
 
-    func start() {
-        guard !didReconcileLaunch else {
-            refresh()
-            return
-        }
-        didReconcileLaunch = true
+    func start(model: AppModel) {
+        self.model = model
         do {
-            _ = try store.reconcileInterruptedAttempts()
+            if !didReconcileLaunch {
+                _ = try store.reconcileInterruptedAttempts()
+                didReconcileLaunch = true
+            }
             refresh()
         } catch {
             publish(error)
@@ -502,11 +559,35 @@ final class RememberedRoomOutboxController: ObservableObject {
     }
 
     func refresh() {
+        guard let model, didReconcileLaunch else { return }
         do {
-            entries = try store.entries()
+            let snapshot = try store.refreshForExpiry()
+            entries = snapshot.entries
             errorMessage = nil
+            scheduleExpiry(after: snapshot.nextExpiryMilliseconds)
+            guard !snapshot.expired.isEmpty else { return }
+            Task { [weak self, store] in
+                for entry in snapshot.expired {
+                    do {
+                        try await model.send.discardExpiredRoomManifestArtifacts(entry, store: store)
+                    } catch {
+                        self?.publish(error)
+                    }
+                }
+            }
         } catch {
             publish(error)
+        }
+    }
+
+    private func scheduleExpiry(after milliseconds: Int64?) {
+        expiryTask?.cancel()
+        expiryTask = nil
+        guard let milliseconds else { return }
+        expiryTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(milliseconds))
+            guard !Task.isCancelled else { return }
+            self?.refresh()
         }
     }
 

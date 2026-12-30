@@ -159,6 +159,82 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertEqual(try store.entries().count, 1)
     }
 
+    func testSevenDaysSinceCreationCannotBeExtendedByRetryOrLateDispatch() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let url = root.appendingPathComponent("outbox.json")
+        let created: Int64 = 10_000
+        var now = created
+        let store = RememberedRoomOutboxStore(fileURL: url, clockEpochMilliseconds: { now })
+        let queued = try enqueue(store, "a")
+        let retry = try enqueue(store, "b")
+        let attention = try enqueue(store, "c")
+        XCTAssertEqual(queued.millisecondsUntilExpiry(at: Int64.min), 604_800_000)
+        XCTAssertEqual(queued.millisecondsUntilExpiry(at: Int64.max), 0)
+        now += 604_800_000 - 1
+        XCTAssertTrue(try store.markNeedsAttention(id: retry.id, message: "check"))
+        XCTAssertTrue(try store.retry(id: retry.id))
+        XCTAssertTrue(try store.markNeedsAttention(id: attention.id, message: "waiting"))
+        let fresh = try enqueue(store, "d")
+        let before = try store.refreshForExpiry()
+        XCTAssertEqual(before.nextExpiryMilliseconds, 1)
+        XCTAssertTrue(before.expired.isEmpty)
+
+        now += 1
+        let restored = RememberedRoomOutboxStore(fileURL: url, clockEpochMilliseconds: { now })
+        XCTAssertFalse(try restored.retry(id: attention.id))
+        XCTAssertEqual(try restored.claimNext(relationshipID: "room")?.id, fresh.id)
+        let after = try restored.refreshForExpiry()
+        XCTAssertEqual(Set(after.expired.map(\.id)), [queued.id, retry.id, attention.id])
+        XCTAssertNil(after.nextExpiryMilliseconds)
+        XCTAssertEqual(try store.entries().map(\.id), [fresh.id])
+        XCTAssertTrue(try restored.refreshForExpiry().expired.isEmpty)
+    }
+
+    func testActiveOffersAndTransfersFinishBeforeExpiryCleanup() throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        var now: Int64 = 1_000
+        let store = RememberedRoomOutboxStore(
+            fileURL: root.appendingPathComponent("outbox.json"),
+            clockEpochMilliseconds: { now }
+        )
+        _ = try enqueue(store, "a")
+        _ = try enqueue(store, "b")
+        let offering = try XCTUnwrap(store.claimNext(relationshipID: "room"))
+        let sending = try XCTUnwrap(store.claimNext(relationshipID: "room"))
+        XCTAssertTrue(try store.markTransferring(
+            id: sending.id,
+            offerID: try XCTUnwrap(sending.offerID),
+            activityID: "active"
+        ))
+        now += RememberedRoomOutboxEntry.lifetimeMilliseconds
+        let busy = try store.refreshForExpiry()
+        XCTAssertEqual(busy.entries.count, 2)
+        XCTAssertTrue(busy.expired.isEmpty)
+        XCTAssertNil(busy.nextExpiryMilliseconds)
+        XCTAssertTrue(try store.requeue(id: offering.id, offerID: try XCTUnwrap(offering.offerID)))
+        XCTAssertNil(try store.claimNext(relationshipID: "room"))
+        XCTAssertEqual(try store.refreshForExpiry().expired.map(\.id), [offering.id])
+        XCTAssertEqual(try store.reconcileInterruptedAttempts(), 1)
+        XCTAssertEqual(try store.refreshForExpiry().expired.map(\.id), [sending.id])
+        XCTAssertTrue(try store.entries().isEmpty)
+    }
+
+    private func enqueue(
+        _ store: RememberedRoomOutboxStore,
+        _ digit: String
+    ) throws -> RememberedRoomOutboxEntry {
+        try store.enqueue(
+            relationshipID: "room",
+            jobID: String(repeating: digit, count: 32),
+            rootNames: ["file"],
+            itemCount: 1,
+            directoryCount: 0,
+            totalBytes: 1
+        )
+    }
+
     private func temporaryDirectory() -> URL {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("envoix-outbox-\(UUID().uuidString)", isDirectory: true)

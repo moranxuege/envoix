@@ -1365,13 +1365,34 @@ final class TransferViewModel: ObservableObject {
         return activityID
     }
 
+    /// Queue expiry releases just one owner. A failed or paused transfer can
+    /// still have a separate retry session, as can a draft loaded by a picker.
+    func discardExpiredRoomManifestArtifacts(
+        _ entry: RememberedRoomOutboxEntry,
+        store: RememberedRoomOutboxStore
+    ) async throws {
+        guard nativeSendOperationJobID != entry.jobID,
+              activeSend?.jobID != entry.jobID,
+              preparedManifestJobID != entry.jobID,
+              try storedManifestSession(direction: .send)?.jobID != entry.jobID else { return }
+        let remaining = try store.entries()
+        guard !remaining.contains(where: { $0.jobID == entry.jobID }) else { return }
+        let preserveDraft = entry.shareDraftID.map { id in
+            protectedShareDraftID == id
+                || appModel?.pendingSendSelection?.id == id
+                || remaining.contains { $0.shareDraftID == id }
+        } ?? false
+        try await discardQueuedRoomManifestArtifacts(entry, preserveDraft: preserveDraft)
+    }
+
     /**
      * Removes only app-owned artifacts for an outbox entry. Original Files
      * selections are never deleted; a Share/Photos draft is an app-owned copy
      * and is discarded with the sealed job.
      */
     func discardQueuedRoomManifestArtifacts(
-        _ entry: RememberedRoomOutboxEntry
+        _ entry: RememberedRoomOutboxEntry,
+        preserveDraft: Bool = false
     ) async throws {
         guard nativeSendOperationJobID != entry.jobID else {
             throw RuntimeSettingsError(
@@ -1402,7 +1423,7 @@ final class TransferViewModel: ObservableObject {
             try FileManager.default.removeItem(at: url)
         }
 
-        if let shareDraftID = entry.shareDraftID {
+        if !preserveDraft, let shareDraftID = entry.shareDraftID {
             try ShareDraftStore.live().discard(id: shareDraftID)
         }
     }

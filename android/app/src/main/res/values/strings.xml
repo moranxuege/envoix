@@ -304,6 +304,7 @@
     <string name="remembered_preparing">Preparing…</string>
     <string name="remembered_outbox_queueing">Queueing</string>
     <string name="remembered_outbox_waiting_peer">Waiting for peer</string>
+    <string name="remembered_outbox_queued_until">Queued until %1$s</string>
     <string name="remembered_outbox_offering">Offering</string>
     <string name="remembered_rooms_empty_title">No saved rooms</string>
     <string name="remembered_rooms_empty_explanation">Remember a device after a successful transfer.</string>

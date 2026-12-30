@@ -1124,12 +1124,7 @@ class TransferService : Service() {
         }
     }
 
-    private fun readSpecs(): List<ManifestSpec> =
-        runCatching {
-            val values = JSONArray(specFile(this).readText())
-            (0 until values.length())
-                .map { ManifestSpec.fromJson(values.getJSONObject(it)) }
-        }.getOrDefault(emptyList())
+    private fun readSpecs(): List<ManifestSpec> = runCatching { readSessionFile(this) }.getOrDefault(emptyList())
 
     private fun enterForeground() {
         if (!foreground) {
@@ -1418,6 +1413,18 @@ class TransferService : Service() {
                 retainedWorkspaceNames,
                 retainedLogNames,
             )
+        }
+
+        // Before service startup, the disk record may be the only indication
+        // of a pending transfer. An unreadable record must block reclamation.
+        internal fun restorableJobIds(context: Context): List<String> =
+            readSessionFile(context).filter(ManifestSpec::restorable).mapNotNull(ManifestSpec::jobId)
+
+        private fun readSessionFile(context: Context): List<ManifestSpec> {
+            val file = specFile(context)
+            if (Files.notExists(file.toPath())) return emptyList()
+            val values = JSONArray(file.readText())
+            return (0 until values.length()).map { ManifestSpec.fromJson(values.getJSONObject(it)) }
         }
 
         private fun specFile(context: Context) = File(context.filesDir, "manifest-v2/android-sessions.json")
