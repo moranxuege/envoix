@@ -554,8 +554,11 @@ a fresh offer.
 Between the last write and publication the receiver checks each staged file
 again. A direct save can use an in-memory revision stamp bound to the verified
 digest. An unavailable or changed stamp requires a local content check.
-Directory membership must match the accepted plan exactly. A reused file must
-still resolve at its original name and match the opened file and digest.
+Directory membership must match the accepted plan exactly. For each reused
+file the receiver records the identity and revision of the opened object,
+then closes it. At commit it reopens the original name, checks the identity
+and revision, and verifies the full digest again. This bounds the number of
+open files even for 1,024 independently selected roots.
 
 For small independently selected files, direct save groups up to 64 roots
 and up to 4 MiB of plaintext per batch. The receiver first durably records

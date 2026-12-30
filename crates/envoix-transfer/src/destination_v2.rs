@@ -612,10 +612,54 @@ struct OpenPayload {
     bytes: u64,
 }
 
+// A job can reuse 1,024 roots. Retain the verified open object's revision
+// instead of keeping one descriptor per root until the whole job commits.
+#[derive(Eq, PartialEq)]
 struct ReuseObject {
-    file: fs::File,
+    revision: Revision,
+    #[cfg(windows)]
+    file_key: (u32, u32, u32),
     digest: ContentDigestV2,
     final_name: String,
+}
+
+impl ReuseObject {
+    async fn verify(
+        directory: &Path,
+        root: &ManifestRootV2,
+        entry: &ManifestEntryV2,
+        digest: ContentDigestV2,
+    ) -> Result<Option<Self>, DestinationPlanErrorV2> {
+        if entry.entry_id != root.root_entry_id || entry.kind != ManifestEntryKindV2::RegularFile {
+            return Ok(None);
+        }
+        let final_name = provider_safe_component(&root.requested_name);
+        let path = directory.join(&final_name);
+        let metadata = match fs::symlink_metadata(&path).await {
+            Ok(metadata) if metadata.is_file() && metadata.len() == entry.plaintext_size => {
+                metadata
+            }
+            Ok(_) => return Ok(None),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        let (mut file, opened) = open_read_only(&path, false).await?;
+        let revision = Revision::of(&opened);
+        if revision != Revision::of(&metadata)
+            || hash_open_file(&mut file, entry.plaintext_size).await? != Some(digest)
+            || revision != Revision::of(&file.metadata().await?)
+            || revision != Revision::of(&fs::symlink_metadata(&path).await?)
+        {
+            return Ok(None);
+        }
+        Ok(Some(Self {
+            revision,
+            #[cfg(windows)]
+            file_key: crate::local_file::checked_windows_file_key(&file, false)?,
+            digest,
+            final_name,
+        }))
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -1056,32 +1100,7 @@ impl LocalDestinationProviderV2 {
             return Ok(None);
         }
         let root = &self.manifest.roots[entry.root_id as usize];
-        if entry.entry_id != root.root_entry_id || entry.kind != ManifestEntryKindV2::RegularFile {
-            return Ok(None);
-        }
-        let candidate_name = provider_safe_component(&root.requested_name);
-        let candidate = self.plan.target_directory.join(&candidate_name);
-        let metadata = match fs::symlink_metadata(&candidate).await {
-            Ok(metadata) if metadata.is_file() && metadata.len() == entry.plaintext_size => {
-                metadata
-            }
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
-        };
-        let (mut file, opened) = open_read_only(&candidate, false).await?;
-        let revision = Revision::of(&metadata);
-        if revision != Revision::of(&opened)
-            || hash_open_file(&mut file, entry.plaintext_size).await? != Some(digest)
-            || revision != Revision::of(&fs::symlink_metadata(&candidate).await?)
-        {
-            return Ok(None);
-        }
-        Ok(Some(ReuseObject {
-            file,
-            digest,
-            final_name: candidate_name,
-        }))
+        ReuseObject::verify(&self.plan.target_directory, root, entry, digest).await
     }
 
     /// Walk the already planned paths in parent-first order. Check both the
@@ -1273,19 +1292,15 @@ impl LocalDestinationProviderV2 {
                     .reuse_objects
                     .get(&root.root_entry_id)
                     .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
-                // An old handle can outlive its name. Check the live path too.
+                // Public files stay writable outside Envoix. Reopen and hash
+                // the live path even when the metadata appears unchanged.
                 let live = self
                     .try_open_reuse(
                         &self.manifest.entries[root.root_entry_id as usize],
                         reuse.digest,
                     )
-                    .await?
-                    .ok_or(DestinationPlanErrorV2::ReusedObjectLost)?;
-                if entry.final_digest != Some(reuse.digest)
-                    || live.final_name != reuse.final_name
-                    || Revision::of(&live.file.metadata().await?)
-                        != Revision::of(&reuse.file.metadata().await?)
-                {
+                    .await?;
+                if entry.final_digest != Some(reuse.digest) || live.as_ref() != Some(reuse) {
                     return Err(DestinationPlanErrorV2::ReusedObjectLost.into());
                 }
                 completed.roots[index] = RootSaveStateV2::Saved {
@@ -1883,27 +1898,9 @@ async fn discover_known_reuse_entries(
         else {
             continue;
         };
-        if entry.kind != ManifestEntryKindV2::RegularFile {
-            continue;
-        }
-        let path = target_directory.join(provider_safe_component(&root.requested_name));
-        let metadata = match fs::symlink_metadata(&path).await {
-            Ok(metadata)
-                if metadata.is_file()
-                    && !metadata.file_type().is_symlink()
-                    && metadata.len() == entry.plaintext_size =>
-            {
-                metadata
-            }
-            Ok(_) => continue,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.into()),
-        };
-        let (mut file, opened) = open_read_only(&path, false).await?;
-        let revision = Revision::of(&metadata);
-        if Revision::of(&opened) == revision
-            && hash_open_file(&mut file, entry.plaintext_size).await? == Some(expected_digest)
-            && Revision::of(&fs::symlink_metadata(&path).await?) == revision
+        if ReuseObject::verify(target_directory, root, entry, expected_digest)
+            .await?
+            .is_some()
         {
             reusable.push(entry.entry_id);
         }

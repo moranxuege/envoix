@@ -326,7 +326,7 @@ async fn finalization_rejects_same_length_change_after_verification() {
 }
 
 #[tokio::test]
-async fn finalization_rejects_replaced_reuse_path_even_when_original_handle_is_valid() {
+async fn finalization_rejects_replaced_reuse_path_even_when_contents_match() {
     let directory = tempdir().unwrap();
     let target = directory.path().join("received");
     fs::create_dir(&target).await.unwrap();
@@ -361,8 +361,19 @@ async fn finalization_rejects_replaced_reuse_path_even_when_original_handle_is_v
             DestinationPlanErrorV2::ReusedObjectLost
         ))
     ));
-    assert_eq!(fs::read(path).await.unwrap(), replacement);
+    assert_eq!(fs::read(&path).await.unwrap(), replacement);
     assert_eq!(fs::read(moved).await.unwrap(), FILE_BYTES);
+
+    #[cfg(any(unix, windows))]
+    {
+        fs::write(&path, FILE_BYTES).await.unwrap();
+        assert!(matches!(
+            destination.commit_job(&offer.manifest, &[verified]).await,
+            Err(ManifestV2DataError::Destination(
+                DestinationPlanErrorV2::ReusedObjectLost
+            ))
+        ));
+    }
 }
 
 #[tokio::test]
@@ -707,6 +718,31 @@ async fn save_batch_mixes_reuse_with_direct_files_and_is_idempotent() {
     provider.commit_job(&manifest, &verified).await.unwrap();
     assert_eq!(provider.save_ledger_writes.load(Ordering::Relaxed), writes);
     assert_eq!(fs::read(path).await.unwrap(), FILE_BYTES);
+}
+
+#[tokio::test]
+async fn reuse_many_standalone_files_across_batches() {
+    const COUNT: u32 = 128;
+    let directory = tempdir().unwrap();
+    let (manifest, mut provider, mut verified) = staged_small_roots(directory.path(), COUNT).await;
+    for (entry, item) in manifest.entries.iter().zip(&mut verified) {
+        let path = provider.plan.target_path_for_root(entry.root_id).unwrap();
+        fs::write(path, FILE_BYTES).await.unwrap();
+        assert!(
+            provider
+                .try_choose_reuse(entry, item.final_digest.unwrap())
+                .await
+                .unwrap()
+        );
+        item.completion_choice = EntryCompletionChoiceV2::ReuseChosen;
+    }
+    let results = provider.commit_job(&manifest, &verified).await.unwrap();
+    assert_eq!(results.len(), COUNT as usize);
+    assert!(
+        results
+            .iter()
+            .all(|item| item.result == EntryResultKindV2::ReusedExisting)
+    );
 }
 
 #[tokio::test]

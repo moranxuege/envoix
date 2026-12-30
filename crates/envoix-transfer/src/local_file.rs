@@ -96,12 +96,16 @@ async fn open(
         ));
     }
     #[cfg(windows)]
-    check_windows_file(&file, private)?;
+    checked_windows_file_key(&file, private)?;
     Ok((file, metadata))
 }
 
+/// Volume serial and both halves of the file index from the checked handle.
 #[cfg(windows)]
-fn check_windows_file(file: &fs::File, private: bool) -> std::io::Result<()> {
+pub(crate) fn checked_windows_file_key(
+    file: &fs::File,
+    private: bool,
+) -> io::Result<(u32, u32, u32)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
@@ -123,5 +127,9 @@ fn check_windows_file(file: &fs::File, private: bool) -> std::io::Result<()> {
             "invalid link in transfer file",
         ));
     }
-    Ok(())
+    Ok((
+        info.dwVolumeSerialNumber,
+        info.nFileIndexHigh,
+        info.nFileIndexLow,
+    ))
 }
