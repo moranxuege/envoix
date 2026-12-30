@@ -101,7 +101,8 @@ val generateEnvoixUniFfiKotlin by tasks.registering {
     inputs.files(
         rootProject.layout.projectDirectory
             .dir("../crates/envoix-ffi")
-            .asFileTree,
+            .asFileTree
+            .matching { exclude("EnvoixCore/**", "generated/**") },
         rootProject.layout.projectDirectory
             .dir("../crates/envoix-client")
             .asFileTree,
@@ -157,6 +158,10 @@ val buildEnvoixNativeAndroid by tasks.registering {
     inputs.files(
         rootProject.layout.projectDirectory
             .dir("../crates")
+            .asFileTree
+            .matching { exclude("envoix-ffi/EnvoixCore/**", "envoix-ffi/generated/**") },
+        rootProject.layout.projectDirectory
+            .dir("../vendor")
             .asFileTree,
         rootProject.layout.projectDirectory.file("../Cargo.toml"),
         rootProject.layout.projectDirectory.file("../Cargo.lock"),
