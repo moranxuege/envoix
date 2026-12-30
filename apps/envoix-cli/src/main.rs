@@ -80,6 +80,7 @@ async fn run(cli: Cli) -> CliResult<()> {
     match cli.command {
         Command::Send(args) => send(args.into_plan()?, json).await,
         Command::Receive(args) => receive(args.into_plan()?, json).await,
+        Command::Share { bind, port, paths } => share(bind, port, paths, json).await,
         Command::Agent(args) => match args.command {
             AgentCommand::Status => show_agent_status(
                 call_agent(agent_endpoint, AgentRequest::Status).await?,
@@ -846,6 +847,57 @@ fn show_inbox_directory(response: AgentResponse, json: bool) -> CliResult<()> {
         return Err("Agent returned an unexpected response".into());
     };
     println!("Inbox directory: {}", preferences.inbox_directory.display());
+    Ok(())
+}
+
+async fn share(
+    bind: std::net::Ipv4Addr,
+    port: u16,
+    paths: Vec<PathBuf>,
+    json: bool,
+) -> CliResult<()> {
+    use envoix_client::web_share::{LINK_LIFETIME, WebShare};
+    use envoix_qr::render_terminal_qr;
+
+    let mut job = CanonicalTransferJob::new(api::CompressionPolicyV2::Never)?;
+    for path in paths {
+        job.add_local_path(path).await?;
+    }
+    job.prepare_all().await?;
+    let totals = job.seal_for_send()?.totals;
+    let share = WebShare::bind(job, std::net::SocketAddrV4::new(bind, port)).await?;
+    let url = share.url();
+    if json {
+        println!(
+            "{}",
+            serde_json::json!({
+                "kind": "web_share_ready",
+                "url": url,
+                "file_count": totals.file_count,
+                "total_bytes": totals.total_plaintext_bytes,
+                "expires_in_seconds": LINK_LIFETIME.as_secs(),
+            })
+        );
+    } else {
+        println!(
+            "Sharing {} file(s) · {} bytes",
+            totals.file_count, totals.total_plaintext_bytes
+        );
+        println!("Anyone with this link can download over unencrypted HTTP on the LAN.");
+        println!(
+            "Open within {} minutes. Press Ctrl+C to stop sharing.",
+            LINK_LIFETIME.as_secs() / 60
+        );
+        println!("\n{url}");
+        if let Some(qr) = render_terminal_qr(&url) {
+            println!("{qr}");
+        }
+    }
+    io::stdout().flush()?;
+    tokio::select! {
+        result = share.serve() => result?,
+        result = tokio::signal::ctrl_c() => result?,
+    }
     Ok(())
 }
 

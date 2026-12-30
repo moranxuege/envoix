@@ -50,6 +50,18 @@ pub(crate) enum Command {
     Send(SendArgs),
     /// Receive one transfer job into an output directory.
     Receive(ReceiveArgs),
+    /// Share a temporary, read-only HTTP link on a trusted LAN.
+    Share {
+        /// A private IPv4 address on this device, or 127.0.0.1 for a local preview.
+        #[arg(long)]
+        bind: std::net::Ipv4Addr,
+        /// HTTP port. Zero selects an available port.
+        #[arg(long, default_value_t = 0)]
+        port: u16,
+        /// Files or folders to enumerate before opening the link.
+        #[arg(required = true)]
+        paths: Vec<PathBuf>,
+    },
     /// Inspect or pair with the persistent local Agent.
     Agent(AgentArgs),
     /// Manage remembered devices owned by the local Agent.

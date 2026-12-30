@@ -15,6 +15,8 @@ mod reducers;
 pub mod runtime;
 pub mod snapshot;
 pub mod storage;
+#[cfg(feature = "web-share")]
+pub mod web_share;
 
 pub use configuration::{DEFAULT_RELAY_URL, DEFAULT_RENDEZVOUS_BROKER};
 pub use envoix_auth::SPAKE2_EXPERIMENTAL_WARNING;

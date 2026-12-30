@@ -1,7 +1,7 @@
 # Envoix
 
 Envoix is a native, authenticated device-to-device transfer application for
-files, folders, Photos, and Share-provider content. Every transfer uses one
+files, folders, Photos, and Share-provider content. Native transfers use one
 canonical Manifest v2 job from local preparation through receiver save and
 delivery proof.
 
@@ -52,6 +52,31 @@ Room still needs internet access. The file endpoint binds only the Wi-Fi Aware
 transport. A failed link stops the attempt, including during connection setup.
 The setting is off by default and has no effect on other peers or relay-only
 requests.
+
+## Download in a browser
+
+Use a trusted local network. Choose the sending device's private IPv4 address
+and keep the command open. To preview on the same device, use `127.0.0.1`.
+
+```sh
+envoix share --bind 192.168.1.8 --port 8080 report.pdf photos/
+```
+
+Scan the terminal QR code or open the printed URL on a device that can reach
+that address. Omit `--port` for a free port. The link admits new downloads for
+15 minutes. Downloads already in progress can finish. Ctrl+C closes the
+listener and stops all downloads immediately. No Agent or cloud upload is
+involved.
+
+**Anyone with the link can read the selected files.** HTTP is unencrypted.
+Keep the URL private and do not forward the port. Use the native transfer
+flow for authenticated peers, private content and delivery proofs.
+
+The page lists individual files from the sealed selection, including nested
+files. Empty folders are omitted. Each browser can download independently
+and request a byte range while the link is open. Keep the originals unchanged.
+`--json` prints one `web_share_ready` event containing the temporary URL, so
+treat that output as private.
 
 ## CLI
 

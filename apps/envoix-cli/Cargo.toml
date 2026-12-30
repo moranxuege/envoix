@@ -10,7 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 clap.workspace = true
-envoix-client.workspace = true
+envoix-client = { workspace = true, features = ["web-share"] }
 envoix-qr.workspace = true
 base64.workspace = true
 getrandom.workspace = true
