@@ -51,6 +51,7 @@ class ManifestV2AppUiInstrumentedTest {
                     FlowCopy(
                         activity = "Activity",
                         settings = "Settings",
+                        notifications = "Manage transfer notifications",
                         createRoom = "Create room",
                         browserShare = "Share in a browser",
                         roomTitle = "ROOM",
@@ -72,6 +73,7 @@ class ManifestV2AppUiInstrumentedTest {
                     FlowCopy(
                         activity = "活动",
                         settings = "设置",
+                        notifications = "管理传输通知",
                         createRoom = "创建房间",
                         browserShare = "通过浏览器分享",
                         roomTitle = "房间",
@@ -155,6 +157,7 @@ class ManifestV2AppUiInstrumentedTest {
         device.pressBack()
         text(device, copy.roomTitle)
         clickResourceUntilText(device, ROOM_SETTINGS, copy.settings)
+        text(device, copy.notifications)
         device.pressBack()
         text(device, copy.roomTitle)
 
@@ -292,6 +295,7 @@ class ManifestV2AppUiInstrumentedTest {
     private data class FlowCopy(
         val activity: String,
         val settings: String,
+        val notifications: String,
         val createRoom: String,
         val browserShare: String,
         val roomTitle: String,

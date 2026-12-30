@@ -82,6 +82,8 @@
 
     <string name="settings_basic_section">基本</string>
     <string name="settings_language">语言</string>
+    <string name="settings_manage_notifications">管理传输通知</string>
+    <string name="settings_notifications_unavailable">请打开系统设置，选择「应用 → Envoix → 通知」。</string>
     <string name="settings_default_transfer_role">新传输的默认角色</string>
     <string name="settings_compression_section">压缩</string>
     <string name="settings_compression_info">压缩说明</string>

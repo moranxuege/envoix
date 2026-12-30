@@ -84,6 +84,8 @@
 
     <string name="settings_basic_section">BASIC</string>
     <string name="settings_language">Language</string>
+    <string name="settings_manage_notifications">Manage transfer notifications</string>
+    <string name="settings_notifications_unavailable">Open Android settings and choose Apps → Envoix → Notifications.</string>
     <string name="settings_default_transfer_role">Default role for a new transfer</string>
     <string name="settings_compression_section">COMPRESSION</string>
     <string name="settings_compression_info">Compression info</string>

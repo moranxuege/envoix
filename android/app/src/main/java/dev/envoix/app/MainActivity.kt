@@ -1,6 +1,7 @@
 package dev.envoix.app
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.net.Uri
 import android.nfc.NdefMessage
@@ -9,7 +10,10 @@ import android.os.BadParcelableException
 import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings.ACTION_APP_NOTIFICATION_SETTINGS
+import android.provider.Settings.EXTRA_APP_PACKAGE
 import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -101,8 +105,6 @@ class MainActivity : ComponentActivity() {
     }
     private var activeNfcReadinessOfferId: String? = null
 
-    private val requestNotif =
-        registerForActivityResult(ActivityResultContracts.RequestPermission()) {}
     private val requestNearbyPermissions =
         registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
             discoveryVm.start()
@@ -114,9 +116,6 @@ class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            requestNotif.launch(Manifest.permission.POST_NOTIFICATIONS)
-        }
         TransferService.restoreAll(this)
         captureSharedUris(intent)
         captureInvite(intent)
@@ -500,6 +499,7 @@ class MainActivity : ComponentActivity() {
                                 savePickerInitialUri = SettingsStore.savePickerInitialUri(),
                                 avoidsTailscale = SettingsStore.avoidsTailscale(settings),
                                 onUpdateSettings = SettingsStore::update,
+                                onManageNotifications = ::openNotificationSettings,
                                 onSaveTreePicked = { uri ->
                                     SettingsStore.setSaveTree(this@MainActivity, uri)
                                 },
@@ -777,6 +777,20 @@ class MainActivity : ComponentActivity() {
                 else -> emptyList()
             }
         workflowVm.captureSharedUris(uris)
+    }
+
+    private fun openNotificationSettings() {
+        // Android owns the setting, including when the user previously declined.
+        try {
+            startActivity(Intent(ACTION_APP_NOTIFICATION_SETTINGS).putExtra(EXTRA_APP_PACKAGE, packageName))
+            return
+        } catch (_: ActivityNotFoundException) {
+            // Some devices expose notifications only through the app details page.
+        } catch (_: SecurityException) {
+            // Managed devices can restrict access to system settings.
+        }
+        val message = localizedString(R.string.settings_notifications_unavailable, SettingsStore.settings.value.language)
+        Toast.makeText(this, message, Toast.LENGTH_LONG).show()
     }
 
     private fun toggleNearbyDiscovery(active: Boolean) {

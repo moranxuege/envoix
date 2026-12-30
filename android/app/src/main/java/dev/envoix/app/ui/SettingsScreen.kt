@@ -74,6 +74,7 @@ internal fun SettingsScreen(
     savePickerInitialUri: Uri,
     avoidsTailscale: Boolean,
     onUpdateSettings: ((Settings) -> Settings) -> Unit,
+    onManageNotifications: () -> Unit,
     onSaveTreePicked: (Uri) -> Unit,
     onResetSaveTree: () -> Unit,
     onAvoidTailscaleChanged: (Boolean) -> Unit,
@@ -144,6 +145,10 @@ internal fun SettingsScreen(
                 LanguageToggle(settings.language) {
                     onUpdateSettings { current -> current.copy(language = it) }
                 }
+            }
+            Spacer(Modifier.height(8.dp))
+            OutlinedButton(onClick = onManageNotifications) {
+                Text(appString(R.string.settings_manage_notifications))
             }
             Spacer(Modifier.height(18.dp))
             FolderPickerRow(
