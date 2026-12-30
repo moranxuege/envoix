@@ -10,21 +10,12 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
-base64.workspace = true
 clap.workspace = true
 envoix-client.workspace = true
-getrandom.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
+envoix-runtime.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-[target.'cfg(windows)'.dependencies]
-windows-sys.workspace = true
-
-[dev-dependencies]
-envoix-rendezvous.workspace = true
-envoix-rendezvous-iroh.workspace = true
-iroh.workspace = true
+[target.'cfg(target_os = "linux")'.dev-dependencies]
 tempfile.workspace = true

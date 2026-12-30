@@ -1,7 +1,6 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::thread;
 
-use envoix_agent::{AgentHostErrorCode, EnvoixRuntime};
 use envoix_client::model::Transfer;
 use envoix_client::product::default_agent_state_directory;
 use envoix_client::product::{
@@ -9,6 +8,7 @@ use envoix_client::product::{
     AgentResponse, AgentStatus, AgentTransferPath, AgentTransferTelemetry, DeviceSummary,
     InboxItem,
 };
+use envoix_runtime::{AgentHostErrorCode, EnvoixRuntime};
 use tokio::sync::{mpsc, oneshot};
 
 const DASHBOARD_INBOX_LIMIT: usize = 50;

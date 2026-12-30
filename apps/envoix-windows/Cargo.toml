@@ -13,14 +13,14 @@ envoix-client = { workspace = true, features = ["web-share"] }
 envoix-qr.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-envoix-agent = { path = "../envoix-agent" }
+envoix-runtime.workspace = true
 eframe = { version = "0.35", default-features = false, features = ["accesskit", "glow"] }
 egui = { version = "0.35", default-features = false }
 rfd = "0.17"
 tokio.workspace = true
 
 [dev-dependencies]
-envoix-agent = { path = "../envoix-agent" }
+envoix-runtime.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
 egui = { version = "0.35", default-features = false }

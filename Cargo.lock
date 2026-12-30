@@ -1488,20 +1488,13 @@ name = "envoix-agent"
 version = "0.3.0"
 dependencies = [
  "anyhow",
- "base64",
  "clap",
  "envoix-client",
- "envoix-rendezvous",
- "envoix-rendezvous-iroh",
- "getrandom 0.3.4",
- "iroh",
- "serde_json",
+ "envoix-runtime",
  "tempfile",
- "thiserror 2.0.18",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "windows-sys 0.59.0",
 ]
 
 [[package]]
@@ -1582,12 +1575,12 @@ version = "0.3.0"
 dependencies = [
  "async-trait",
  "base64",
- "envoix-agent",
  "envoix-client",
  "envoix-error",
  "envoix-protocol",
  "envoix-qr",
  "envoix-rendezvous-iroh",
+ "envoix-runtime",
  "envoix-types",
  "getrandom 0.3.4",
  "jni 0.21.1",
@@ -1704,6 +1697,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "envoix-runtime"
+version = "0.3.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "envoix-client",
+ "envoix-rendezvous",
+ "envoix-rendezvous-iroh",
+ "getrandom 0.3.4",
+ "iroh",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.18",
+ "tokio",
+ "tracing",
+ "windows-sys 0.59.0",
+]
+
+[[package]]
 name = "envoix-session"
 version = "0.3.0"
 dependencies = [
@@ -1776,9 +1788,9 @@ version = "0.3.0"
 dependencies = [
  "eframe",
  "egui",
- "envoix-agent",
  "envoix-client",
  "envoix-qr",
+ "envoix-runtime",
  "rfd",
  "tempfile",
  "tokio",

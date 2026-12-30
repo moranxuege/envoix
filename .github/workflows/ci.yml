@@ -129,17 +129,17 @@ jobs:
           rustup default "$RUST_VERSION"
           rustc --version
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
-      - name: Lint Windows GUI, CLI, Agent, and transfer engine
+      - name: Lint Windows GUI, CLI, Agent, runtime, and transfer engine
         shell: bash
         run: >-
           scripts/with-build-cache-guard.sh
-          cargo clippy --locked -p envoix-windows -p envoix-cli -p envoix-agent -p envoix-transfer
+          cargo clippy --locked -p envoix-windows -p envoix-cli -p envoix-agent -p envoix-runtime -p envoix-transfer
           --all-targets -- -D warnings
-      - name: Test Windows GUI, CLI, Agent, and transfer engine
+      - name: Test Windows GUI, CLI, Agent, runtime, and transfer engine
         shell: bash
         run: >-
           scripts/with-build-cache-guard.sh
-          cargo test --locked -p envoix-windows -p envoix-cli -p envoix-agent -p envoix-transfer
+          cargo test --locked -p envoix-windows -p envoix-cli -p envoix-agent -p envoix-runtime -p envoix-transfer
           --all-targets
       - name: Build Windows application and lifecycle pair
         shell: bash

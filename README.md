@@ -219,6 +219,8 @@ destination folder. Provider staging is separate from the snapshot budget.
 On cold launch Android checks abandoned source copies against the room
 queue and resumable sessions. An unreadable index defers cleanup. Recovery
 leaves original documents, incoming files and destination receipts alone.
+Queue inspection needs no idle service. Finishing or canceling a send
+releases its staged copy once the last native reader and queue owner let go.
 
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the
@@ -298,9 +300,11 @@ deny = ["100.64.0.0/10"]
 - `crates/envoix-ffi`: UniFFI surface for Apple and shared native semantics.
 - `crates/envoix-client::product`: remembered-device, Inbox, and local Agent
   command contract.
-- `apps/envoix-agent`: persistent Windows/Linux/WSL Engine, Inbox, and Outbox
-  owner.
-- `apps/envoix-windows`: Windows graphical controller over the typed Agent API.
+- `crates/envoix-runtime`: desktop Engine, Inbox and Outbox. The Windows app
+  and macOS bindings open it directly for the lifetime of the application.
+- `apps/envoix-agent`: optional standalone host for CLI users on Windows,
+  Linux and WSL. Owns argument parsing, process signals and service readiness.
+- `apps/envoix-windows`: graphical client of the in-process runtime.
 - `crates/envoix-ffi/src/android_jni`: exceptional Android runtime and platform save JNI gate inside the typed native core.
 - `apps/envoix-apple`, `android`, `apps/envoix-cli`: native front ends.
 

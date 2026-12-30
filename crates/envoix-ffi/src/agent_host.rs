@@ -5,11 +5,6 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-use envoix_agent::{
-    AgentHost, AgentHostConfiguration, AgentHostError, AgentHostErrorCode,
-    AgentHostLifecycleHandle, AgentHostLifecycleState, AgentShutdownHandle,
-};
 use envoix_client::agent_control::AgentControlClient;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 use envoix_client::product::AGENT_PROTOCOL_VERSION;
@@ -19,6 +14,11 @@ use envoix_client::product::{
     AgentPreferences, AgentRelationshipChange, AgentRequest, AgentRequestEnvelope, AgentResponse,
     AgentSnapshot, AgentStatus, AgentTransferPath, AgentTransferPhase, AgentTransferTelemetry,
     DeviceSummary, InboxItem, InboxRoot, PairingInvitation,
+};
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+use envoix_runtime::{
+    AgentHost, AgentHostConfiguration, AgentHostError, AgentHostErrorCode,
+    AgentHostLifecycleHandle, AgentHostLifecycleState, AgentShutdownHandle,
 };
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
@@ -680,7 +680,7 @@ fn configured_host(
 #[derive(uniffi::Object)]
 pub struct FfiEnvoixRuntime {
     #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-    engine: Arc<tokio::sync::RwLock<Option<envoix_agent::EnvoixRuntime>>>,
+    engine: Arc<tokio::sync::RwLock<Option<envoix_runtime::EnvoixRuntime>>>,
     stop: envoix_client::TransferCancelToken,
 }
 
@@ -694,7 +694,7 @@ impl FfiEnvoixRuntime {
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
         {
             let _guard = crate::ffi_runtime().enter();
-            let engine = envoix_agent::EnvoixRuntime::open(configured_host(configuration, vault))
+            let engine = envoix_runtime::EnvoixRuntime::open(configured_host(configuration, vault))
                 .map_err(ffi_host_error)?;
             Ok(Arc::new(Self {
                 engine: Arc::new(tokio::sync::RwLock::new(Some(engine))),

@@ -85,9 +85,13 @@ loads its device name and Inbox location from the versioned, owner-only
 development runs.
 
 The CLI uses `envoix-client::agent_control::AgentControlClient` for this local
-transport. The `envoix-agent` executable is a thin wrapper around the reusable
-`AgentHost`: an embedding host supplies its configuration and `SecureVaultPort`,
-then retains an `AgentShutdownHandle`. Shutdown is complete only after
+transport. The standalone `envoix-agent` executable runs the `AgentHost`
+provided by `crates/envoix-runtime`. It handles command-line arguments, signals
+and service readiness. The Windows app and macOS bindings open `EnvoixRuntime`
+directly without a local control listener or a dependency on the executable.
+
+To expose the local protocol, an embedding host supplies its configuration
+and `SecureVaultPort`, then retains an `AgentShutdownHandle`. Shutdown is complete only after
 `AgentHost::run` returns, at which point control connections and background
 tasks have stopped, the local endpoint has closed, and the Engine owner lock has
 been released.
