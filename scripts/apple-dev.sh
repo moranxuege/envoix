@@ -730,7 +730,7 @@ case "$command_name" in
       CODE_SIGNING_REQUIRED=YES \
       CODE_SIGN_IDENTITY="$macos_development_identity" \
       ENVOIX_APPLICATION_BUNDLE_IDENTIFIER="$macos_hosted_test_bundle_id" \
-      SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ENVOIX_SIGNED_VAULT_TEST' \
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ENVOIX_HOSTED_TESTS ENVOIX_SIGNED_VAULT_TEST' \
       COMPILER_INDEX_STORE_ENABLE=NO \
       -only-testing:Envoix-macOSUITests/MacOSAgentControlTests/testSignedAppCanQueryLegacyGroupWithoutReadingAnySecret \
       test
@@ -750,6 +750,7 @@ case "$command_name" in
       -derivedDataPath "$macos_test_cache" \
       CODE_SIGN_ENTITLEMENTS= \
       ENVOIX_APPLICATION_BUNDLE_IDENTIFIER="$macos_hosted_test_bundle_id" \
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ENVOIX_HOSTED_TESTS' \
       ENVOIX_BUILD_TIMESTAMP="$envoix_build_timestamp" \
       COMPILER_INDEX_STORE_ENABLE=NO \
       ${result_args[@]+"${result_args[@]}"} \
@@ -767,6 +768,7 @@ case "$command_name" in
       -derivedDataPath "$macos_test_cache" \
       CODE_SIGN_ENTITLEMENTS= \
       ENVOIX_APPLICATION_BUNDLE_IDENTIFIER="$macos_hosted_test_bundle_id" \
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ENVOIX_HOSTED_TESTS' \
       ENVOIX_BUILD_TIMESTAMP="$envoix_build_timestamp" \
       COMPILER_INDEX_STORE_ENABLE=NO \
       build-for-testing \
@@ -784,6 +786,7 @@ case "$command_name" in
       -destination 'platform=macOS,arch=arm64' \
       -derivedDataPath "$macos_test_cache" \
       ENVOIX_APPLICATION_BUNDLE_IDENTIFIER="$macos_hosted_test_bundle_id" \
+      SWIFT_ACTIVE_COMPILATION_CONDITIONS='$(inherited) ENVOIX_HOSTED_TESTS' \
       COMPILER_INDEX_STORE_ENABLE=NO \
       ${result_args[@]+"${result_args[@]}"} \
       test-without-building \

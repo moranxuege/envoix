@@ -252,11 +252,30 @@ enum RoomControlPhase: Equatable {
     case failed(String)
 }
 
+enum RememberedStorageIssue: String, Equatable {
+    case incompatible = "connection.devices.incompatible"
+    case busy = "connection.devices.busy"
+    case unavailable = "connection.devices.unavailable"
+
+    init(_ error: Error) {
+        switch error {
+        case FfiApplicationError.Failed(.unsupportedPersistentState, _): self = .incompatible
+        case FfiApplicationError.Failed(.stateAlreadyOwned, _): self = .busy
+        #if os(macOS)
+        case FfiAgentHostError.Failed(.unsupportedPersistentState, _): self = .incompatible
+        case FfiAgentHostError.Failed(.stateAlreadyOwned, _): self = .busy
+        #endif
+        default: self = .unavailable
+        }
+    }
+}
+
 @MainActor
 final class ConnectionWorkflowState: ObservableObject {
     @Published private(set) var room: OneTimeRoomSession?
     @Published private(set) var rememberedRoom: RememberedRoomSession?
     @Published private(set) var rememberedPeers: [RememberedPeerSummary] = []
+    @Published private(set) var rememberedStorageIssue: RememberedStorageIssue?
     @Published private(set) var activeRememberedRelationshipID: String?
     @Published private(set) var rememberedRoomErrors: [String: String] = [:]
     @Published private(set) var pendingOffers: [PendingNearbyInvitation] = []
@@ -373,6 +392,7 @@ final class ConnectionWorkflowState: ObservableObject {
     func refreshRememberedRooms() {
         do {
             rememberedPeers = try rememberedStore.peers()
+            rememberedStorageIssue = nil
             let known = Set(rememberedPeers.map(\.relationshipID))
             rememberedRoomErrors = rememberedRoomErrors.filter { known.contains($0.key) }
             blockedRememberedRelationships.formIntersection(known)
@@ -395,7 +415,8 @@ final class ConnectionWorkflowState: ObservableObject {
                 self.rememberedRoom = updated
             }
         } catch {
-            // Preserve the last good index on transient protected-storage errors.
+            // Keep the last good index. A failed read cannot indicate revocation.
+            rememberedStorageIssue = RememberedStorageIssue(error)
         }
     }
 
@@ -628,7 +649,7 @@ final class ConnectionWorkflowState: ObservableObject {
         }
         guard rememberedReconnectTask == nil else { return }
         refreshRememberedRooms()
-        guard rememberedPeers.contains(where: {
+        guard rememberedStorageIssue == nil, rememberedPeers.contains(where: {
             !blockedRememberedRelationships.contains($0.relationshipID)
                 && !suppressedRememberedRelationships.contains($0.relationshipID)
         }) else { return }
@@ -641,7 +662,7 @@ final class ConnectionWorkflowState: ObservableObject {
             guard rememberedReconnectTaskID == taskID else { return }
             rememberedReconnectTask = nil
             rememberedReconnectTaskID = nil
-            if rememberedReconnectEnabled {
+            if rememberedReconnectEnabled && rememberedStorageIssue == nil {
                 scheduleRememberedReconnect()
             }
         }
@@ -653,6 +674,7 @@ final class ConnectionWorkflowState: ObservableObject {
               roomInvitation == nil,
               !Task.isCancelled {
             refreshRememberedRooms()
+            guard rememberedStorageIssue == nil else { return }
             guard let peer = nextRememberedCandidate(now: clock()) else {
                 guard let retryAt = earliestRememberedRetryDate() else { return }
                 let delay = max(0, retryAt.timeIntervalSince(clock()))

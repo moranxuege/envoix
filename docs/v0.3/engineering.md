@@ -150,7 +150,7 @@ Routine push automation stays intentionally small:
 | Workflow | Trigger | Required scope |
 | --- | --- | --- |
 | `ci.yml` | relevant shared Rust or Android paths | repository contracts, Rust format/lint/test/audit, Android lint/unit test/debug build |
-| `apple-ci.yml` | relevant Apple or shared-core paths | macOS build, unhosted clipboard and credential tests, and iOS hosted tests on one runner |
+| `apple-ci.yml` | relevant Apple or shared-core paths | macOS build, unhosted clipboard and credential tests, isolated macOS runtime tests, and iOS hosted tests on one runner |
 | `release.yml` | version tag or explicit dispatch | package supported release artifacts; never substitute for CI |
 | `rendezvous-server-artifact.yml` | explicit dispatch | build and inspect the deployable broker artifact |
 

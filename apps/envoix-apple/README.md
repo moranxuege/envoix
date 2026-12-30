@@ -38,7 +38,9 @@ Quit stops network work. Queued sends remain in the existing store under
 Application Support/com.envoix.app/agent-v1.
 
 For an upgrade, quit the previous build and disable its login item if enabled.
-A running legacy owner keeps its lock. Stop it before refreshing Settings.
+A running legacy owner keeps its lock. After it stops, choose **Retry** on the
+connection screen. A failed device-list refresh keeps the last successful
+list. A successful transfer-status refresh cannot clear the device warning.
 The signed app reuses the original data-protection Keychain group
 `6638TTB2SF.com.envoix.engine.credentials` and service
 `com.envoix.application-vault.v1`. No credential export or rewriting is needed.
@@ -46,7 +48,9 @@ If access fails, check the signing profile and unlock the Mac before retrying.
 Do not delete the old state directory or Keychain items.
 
 Use `scripts/apple-dev.sh macos-debug-signed` for a Keychain-enabled build.
-Ad-hoc builds omit the group. The test host never opens the production store.
+Ad-hoc builds omit the group. `scripts/apple-dev.sh macos-test` uses an
+isolated entry point and an in-memory test vault. Starting this test host skips
+the normal window, menu bar, queue cleanup and session restoration.
 Run `scripts/apple-dev.sh macos-keychain-test` to query the same access group
 from a signed test host using a fresh random account and no return data.
 This checks permissions without reading, writing or removing any pairing.
@@ -56,6 +60,14 @@ for `com.envoix.app`, plus `ENVOIX_MACOS_DEVELOPER_ID` and
 `ENVOIX_MACOS_NOTARY_PROFILE`, then run `scripts/apple-dev.sh macos-release`.
 The signing check verifies the main app's access group and rejects a bundled
 legacy login item.
+
+## Saved devices on iOS
+
+Each process shares one owner across scenes. When the device store is busy,
+unavailable, or written in an unsupported format, the connection screen offers
+**Retry**. Temporary rooms and browser sharing remain available. Retrying uses
+the same directory and vault without resetting the index, creating a second
+identity, or closing the current temporary room.
 
 ## Transfer model
 

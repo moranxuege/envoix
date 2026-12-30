@@ -258,6 +258,73 @@ final class ApplicationEngineAdapterTests: XCTestCase {
         #endif
     }
 
+    @MainActor
+    func testRetryAfterOwnerConflictRestoresSameDevicesAndKeepsTemporaryRoom() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let vault = MemoryApplicationVault()
+        let first = try ApplicationEngineAdapter.openPersistent(stateDirectory: directory, vault: vault)
+        let peer = try commitRelationship(in: first.relationshipStore)
+
+        let waiting = ApplicationEngineAdapter.persistentOwner(stateDirectory: { directory }, vault: vault)
+        #if os(iOS)
+        let runtime = AppleApplicationRuntime(applicationEngine: waiting)
+        let workflow = runtime.workflow
+        #else
+        let workflow = ConnectionWorkflowState(rememberedStore: waiting.relationshipStore)
+        #endif
+        workflow.refreshRememberedRooms()
+        XCTAssertEqual(workflow.rememberedStorageIssue, .busy)
+        workflow.openRoom(origin: .pairingCode, existingActivityIDs: [])
+        let temporaryID = try XCTUnwrap(workflow.activeRoomID)
+        workflow.refreshRememberedRooms()
+        XCTAssertEqual(workflow.rememberedStorageIssue, .busy)
+        XCTAssertTrue(workflow.rememberedPeers.isEmpty)
+
+        await first.close()
+        workflow.refreshRememberedRooms()
+        XCTAssertNil(workflow.rememberedStorageIssue)
+        XCTAssertEqual(workflow.rememberedPeers.map(\.relationshipID), [peer.relationshipID])
+        XCTAssertEqual(workflow.activeRoomID, temporaryID)
+        assertApplicationErrorCode(.stateAlreadyOwned) {
+            _ = try ApplicationEngineAdapter.openPersistent(stateDirectory: directory, vault: vault)
+        }
+        await waiting.close()
+        XCTAssertThrowsError(try waiting.relationshipStore.peers()) {
+            XCTAssertEqual($0 as? ApplicationEngineAdapterError, .closed)
+        }
+    }
+
+    @MainActor
+    func testRetryDoesNotReplaceUnsupportedStateOrReopenClosedOwner() async throws {
+        let manager = FileManager.default
+        let directory = manager.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? manager.removeItem(at: directory) }
+        let vault = MemoryApplicationVault()
+        let unopened = ApplicationEngineAdapter.persistentOwner(stateDirectory: { directory }, vault: vault)
+        await unopened.close()
+        XCTAssertThrowsError(try unopened.relationshipStore.peers()) {
+            XCTAssertEqual($0 as? ApplicationEngineAdapterError, .closed)
+        }
+        XCTAssertFalse(manager.fileExists(atPath: directory.path))
+
+        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
+        let legacy = directory.appendingPathComponent("engine-state-v1.json")
+        let bytes = Data("synthetic legacy state".utf8)
+        try bytes.write(to: legacy)
+        let owner = ApplicationEngineAdapter.persistentOwner(stateDirectory: { directory }, vault: vault)
+        let workflow = ConnectionWorkflowState(rememberedStore: owner.relationshipStore)
+        for _ in 0..<2 {
+            workflow.refreshRememberedRooms()
+            XCTAssertEqual(workflow.rememberedStorageIssue, .incompatible)
+            XCTAssertEqual(try Data(contentsOf: legacy), bytes)
+            XCTAssertFalse(manager.fileExists(atPath: directory.appendingPathComponent("engine-state-v2.json").path))
+        }
+        await owner.close()
+    }
+
     func testPersistentOwnerRejectsSecondOpenAndReopensAfterClose() async throws {
         let directory = FileManager.default.temporaryDirectory
             .appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -758,7 +825,7 @@ private enum FakeApplicationEngineError: Error {
     case unsupported
 }
 
-private final class MemoryApplicationVault: FfiApplicationVault, @unchecked Sendable {
+final class MemoryApplicationVault: FfiApplicationVault, @unchecked Sendable {
     private let lock = NSLock()
     private var values: [String: Data] = [:]
     private var forcedLoadFailure: FfiApplicationVaultError?

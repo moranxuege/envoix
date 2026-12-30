@@ -1,5 +1,15 @@
 import SwiftUI
 
+#if os(macOS) && ENVOIX_HOSTED_TESTS
+// The test bundle has its own ID, but the unsandboxed Application Support
+// directory is shared. Do not restore user sessions or clean queues on launch.
+@main
+struct EnvoixHostedTestApp: App {
+    var body: some Scene {
+        Settings { EmptyView() }
+    }
+}
+#else
 @main
 struct EnvoixApp: App {
     @StateObject private var model = AppModel.shared
@@ -64,3 +74,4 @@ struct EnvoixApp: App {
             #endif
     }
 }
+#endif

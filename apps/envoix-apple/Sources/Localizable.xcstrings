@@ -461,10 +461,28 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "正在等待另一台设备…" } }
       }
     },
+    "connection.devices.busy" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Saved devices are in use. Try again when the other session closes." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已保存的设备正被其他会话使用。请在会话结束后重试。" } }
+      }
+    },
+    "connection.devices.incompatible" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "This version cannot read your saved devices. Your data is unchanged. You can still use a temporary room." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "当前版本无法读取已保存的设备。原数据已保留，你仍可使用临时房间。" } }
+      }
+    },
     "connection.devices.title" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Devices" } },
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "设备" } }
+      }
+    },
+    "connection.devices.unavailable" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Could not open saved devices. You can retry or use a temporary room." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "暂时无法读取已保存的设备。你可以重试或使用临时房间。" } }
       }
     },
     "connection.identity.name_field" : {

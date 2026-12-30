@@ -27,26 +27,44 @@ func validateApplicationBinding(
 
 private final class ApplicationEngineHandle: @unchecked Sendable {
     private let lock = NSLock()
-    private var engine: FfiApplicationEngineProtocol?
+    private enum State {
+        case waiting(@Sendable () throws -> FfiApplicationEngineProtocol)
+        case open(FfiApplicationEngineProtocol)
+        case closed
+    }
+
+    private var state: State
 
     init(engine: FfiApplicationEngineProtocol) {
-        self.engine = engine
+        state = .open(engine)
+    }
+
+    init(open: @escaping @Sendable () throws -> FfiApplicationEngineProtocol) {
+        state = .waiting(open)
     }
 
     func withEngine<T>(
         _ operation: (FfiApplicationEngineProtocol) throws -> T
     ) throws -> T {
         try lock.withEnvoixLock {
-            guard let engine else {
+            switch state {
+            case let .waiting(open):
+                // A failed open remains retryable on the next explicit read.
+                // Cache a successful open even if the operation itself fails.
+                let engine = try open()
+                state = .open(engine)
+                return try operation(engine)
+            case let .open(engine):
+                return try operation(engine)
+            case .closed:
                 throw ApplicationEngineAdapterError.closed
             }
-            return try operation(engine)
         }
     }
 
     func close() {
         lock.withEnvoixLock {
-            engine = nil
+            state = .closed
         }
     }
 }
@@ -197,9 +215,35 @@ actor ApplicationEngineAdapter {
         binding: FfiApplicationBindingInfo = envoixApplicationBindingInfo()
     ) throws {
         try validateApplicationBinding(core: core, binding: binding)
-        let handle = ApplicationEngineHandle(engine: engine)
+        self.init(handle: ApplicationEngineHandle(engine: engine))
+    }
+
+    private init(handle: ApplicationEngineHandle) {
         self.handle = handle
         relationshipStore = ApplicationEngineRememberedPeerStore(handle: handle)
+    }
+
+    static func persistentOwner(
+        stateDirectory: @escaping @Sendable () throws -> URL,
+        vault: FfiApplicationVault,
+        core: FfiCoreInfo = envoixCoreInfo(),
+        binding: FfiApplicationBindingInfo = envoixApplicationBindingInfo()
+    ) -> ApplicationEngineAdapter {
+        let handle = ApplicationEngineHandle {
+            try validateApplicationBinding(core: core, binding: binding)
+            let directory = try stateDirectory()
+            guard directory.isFileURL, directory.path.hasPrefix("/") else {
+                throw FfiApplicationError.Failed(
+                    code: .invalidInput,
+                    reason: "persistent Engine state directory must be an absolute file URL"
+                )
+            }
+            return try FfiApplicationEngine.openPersistent(
+                stateDirectory: directory.standardizedFileURL.path,
+                vault: vault
+            )
+        }
+        return ApplicationEngineAdapter(handle: handle)
     }
 
     static func openPersistent(
@@ -208,22 +252,9 @@ actor ApplicationEngineAdapter {
         core: FfiCoreInfo = envoixCoreInfo(),
         binding: FfiApplicationBindingInfo = envoixApplicationBindingInfo()
     ) throws -> ApplicationEngineAdapter {
-        try validateApplicationBinding(core: core, binding: binding)
-        guard stateDirectory.isFileURL,
-              stateDirectory.path.hasPrefix("/") else {
-            throw FfiApplicationError.Failed(
-                code: .invalidInput,
-                reason: "persistent Engine state directory must be an absolute file URL"
-            )
-        }
-        return try ApplicationEngineAdapter(
-            engine: FfiApplicationEngine.openPersistent(
-                stateDirectory: stateDirectory.standardizedFileURL.path,
-                vault: vault
-            ),
-            core: core,
-            binding: binding
-        )
+        let owner = persistentOwner(stateDirectory: { stateDirectory }, vault: vault, core: core, binding: binding)
+        try owner.handle.withEngine { _ in }
+        return owner
     }
 
     func snapshot() throws -> FfiApplicationSnapshot {

@@ -120,11 +120,10 @@ final class AppleApplicationRuntime: ObservableObject {
 
     convenience init() {
         #if os(iOS)
-        do {
-            try self.init(applicationEngine: Self.makePersistentApplicationEngine())
-        } catch {
-            preconditionFailure("The persistent application Engine could not open: \(error)")
-        }
+        self.init(applicationEngine: ApplicationEngineAdapter.persistentOwner(
+            stateDirectory: { try AppleApplicationEngineLocation.persistentStateDirectory() },
+            vault: AppleApplicationVault(configuration: .iOSApplication)
+        ))
         #elseif os(macOS)
         self.init(runtimeClient: MacOSRuntimeClient())
         #endif
@@ -289,14 +288,5 @@ final class AppleApplicationRuntime: ObservableObject {
             identityPath: configuration?.identityPath ?? ""
         )
     }
-
-    #if os(iOS)
-    private static func makePersistentApplicationEngine() throws -> ApplicationEngineAdapter {
-        try ApplicationEngineAdapter.openPersistent(
-            stateDirectory: AppleApplicationEngineLocation.persistentStateDirectory(),
-            vault: AppleApplicationVault(configuration: .iOSApplication)
-        )
-    }
-    #endif
 }
 #endif

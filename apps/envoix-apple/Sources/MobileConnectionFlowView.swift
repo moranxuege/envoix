@@ -953,6 +953,25 @@ struct MobileConnectionFlowView: View {
         #endif
     }
 
+    private var pairedDeviceStorageIssue: RememberedStorageIssue? {
+        #if os(macOS)
+        return helperTransfers.deviceStorageIssue
+        #else
+        return workflow.rememberedStorageIssue
+        #endif
+    }
+
+    private func retryPairedDevices() {
+        #if os(macOS)
+        Task { await helperTransfers.refresh() }
+        #else
+        workflow.refreshRememberedRooms()
+        guard workflow.rememberedStorageIssue == nil else { return }
+        updateRuntimeRequest()
+        synchronizeRememberedOutbox()
+        #endif
+    }
+
     private var incomingPairedDeviceID: String? {
         #if os(macOS)
         return nil
@@ -1110,6 +1129,8 @@ struct MobileConnectionFlowView: View {
                 roomInvitationIsRevealed: roomInvitationIsRevealed,
                 roomInvitationIsStarting: workflow.controlPhase == .joining,
                 rememberedRooms: pairedDevices,
+                rememberedStorageIssue: pairedDeviceStorageIssue,
+                onRetryStorage: retryPairedDevices,
                 pendingSendItemCount: model.pendingSendSelection?.fileURLs.count ?? 0,
                 rememberedRoomStatus: pairedDeviceStatus,
                 incomingRememberedRelationshipID: incomingPairedDeviceID,

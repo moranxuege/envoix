@@ -1,6 +1,6 @@
 name: apple-ci
 
-# Build macOS and run its unhosted storage tests plus the hosted iOS tests.
+# Build macOS, test storage and the isolated runtime, then run hosted iOS tests.
 # UI, physical-device, and cross-device suites remain milestone/manual evidence.
 on:
   push:
@@ -80,6 +80,16 @@ jobs:
         env:
           ENVOIX_APPLE_CORE_TARGET: aarch64-apple-darwin
         run: scripts/apple-dev.sh macos-clipboard-test
+      - name: Test the isolated macOS runtime, saved devices and presentation
+        env:
+          ENVOIX_APPLE_CORE_TARGET: aarch64-apple-darwin
+        run: >-
+          scripts/apple-dev.sh macos-test -parallel-testing-enabled NO
+          -only-testing:Envoix-macOSUITests/ApplicationEngineAdapterTests
+          -only-testing:Envoix-macOSUITests/MacOSAgentControlTests
+          -only-testing:Envoix-macOSUITests/AppleApplicationVaultTests
+          -only-testing:Envoix-macOSUITests/ConnectionHubPresentationTests
+          -only-testing:Envoix-macOSUITests/RoomCodeInputFormatterTests
       - name: Run iOS hosted tests
         env:
           ENVOIX_APPLE_CORE_TARGET: aarch64-apple-ios-sim

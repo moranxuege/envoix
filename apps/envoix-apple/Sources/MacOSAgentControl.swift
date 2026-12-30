@@ -150,6 +150,7 @@ final class MacOSAgentTransferController: ObservableObject {
     @Published private(set) var preparingDeviceIDs = Set<String>()
     @Published private(set) var hasLoadedSnapshot = false
     @Published private(set) var loadError: String?
+    @Published private(set) var deviceStorageIssue: RememberedStorageIssue?
 
     private static let snapshotInboxLimit: UInt64 = 20
 
@@ -210,10 +211,10 @@ final class MacOSAgentTransferController: ObservableObject {
                 .sorted {
                     $0.label.localizedCaseInsensitiveCompare($1.label) == .orderedAscending
                 }
-            loadError = nil
+            deviceStorageIssue = nil
         } catch {
-            // Preserve the last good list while the runtime is unavailable.
-            loadError = error.localizedDescription
+            // A transfer snapshot cannot clear a failure to read the device list.
+            deviceStorageIssue = RememberedStorageIssue(error)
         }
     }
 
@@ -417,6 +418,7 @@ final class MacOSAgentServiceController: ObservableObject {
         } catch let FfiAgentHostError.Failed(code, _) {
             switch code {
             case .stateAlreadyOwned: result = .stateOwned
+            case .unsupportedPersistentState: result = .incompatible
             case .vaultPermissionDenied: result = .keychainPermission
             case .vaultInteractionRequired: result = .keychainLocked
             case .vaultUnavailable, .vaultCorrupt, .vaultCanceled: result = .credentialUnavailable

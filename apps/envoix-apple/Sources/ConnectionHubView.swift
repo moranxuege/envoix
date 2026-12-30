@@ -61,6 +61,8 @@ struct ConnectionHubView: View {
     let roomInvitationIsRevealed: Bool
     let roomInvitationIsStarting: Bool
     let rememberedRooms: [PairedDevicePresentation]
+    let rememberedStorageIssue: RememberedStorageIssue?
+    let onRetryStorage: () -> Void
     let pendingSendItemCount: Int
     let rememberedRoomStatus: (String) -> RememberedRoomConnectionStatus
     let incomingRememberedRelationshipID: String?
@@ -247,6 +249,21 @@ struct ConnectionHubView: View {
 
     @ViewBuilder
     private var rememberedRoomsSection: some View {
+        if let issue = rememberedStorageIssue {
+            VStack(alignment: .leading, spacing: 8) {
+                Label(
+                    AppText.localized(issue.rawValue, language: language),
+                    systemImage: "externaldrive.badge.exclamationmark"
+                )
+                .font(.callout)
+                .foregroundStyle(Theme.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                Button(AppText.localized("remembered_room.action.retry", language: language), action: onRetryStorage)
+                    .buttonStyle(.bordered)
+                    .accessibilityIdentifier("saved_devices_retry")
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
         if !rememberedRooms.isEmpty {
             VStack(alignment: .leading, spacing: 10) {
                 HStack {

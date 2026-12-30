@@ -27,7 +27,7 @@ final class MacOSAgentControlTests: XCTestCase {
         let open: @Sendable () throws -> FfiEnvoixRuntime = {
             try FfiEnvoixRuntime.open(
                 configuration: config,
-                vault: AppleApplicationVault(configuration: .macOSApplication())
+                vault: MemoryApplicationVault()
             )
         }
         let first = MacOSRuntimeClient(open: open)
@@ -63,6 +63,7 @@ final class MacOSAgentControlTests: XCTestCase {
     func testStartupFailuresPreserveTheReasonForRecovery() async {
         let cases: [(FfiAgentHostErrorCode, MacOSAgentConnectionState)] = [
             (.stateAlreadyOwned, .stateOwned),
+            (.unsupportedPersistentState, .incompatible),
             (.vaultPermissionDenied, .keychainPermission),
             (.vaultInteractionRequired, .keychainLocked),
             (.vaultUnavailable, .credentialUnavailable),
@@ -147,6 +148,30 @@ final class MacOSAgentControlTests: XCTestCase {
         XCTAssertNil(controller.loadError)
         let requests = await client.requests
         XCTAssertEqual(requests, [.listDevices])
+    }
+
+    @MainActor
+    func testSnapshotCannotHideSavedDevicesFailureOrDropLastList() async {
+        let devices = FfiAgentResponse.devices(devices: [device(id: "fixture", label: "Paired")])
+        let client = FakeMacOSAgentControlClient(response: devices)
+        let controller = MacOSAgentTransferController(controlClient: client)
+        await controller.refreshDevices()
+        let known = controller.devices
+        XCTAssertEqual(known.count, 1)
+
+        await client.fail(with: FfiAgentHostError.Failed(code: .stateAlreadyOwned, reason: "fixture"))
+        await controller.refreshDevices()
+        XCTAssertEqual(controller.deviceStorageIssue, .busy)
+        XCTAssertEqual(controller.devices, known)
+        await client.respond(with: .snapshot(snapshot: snapshot(transfers: [], activePaths: [])))
+        await controller.refreshSnapshot()
+        XCTAssertTrue(controller.hasLoadedSnapshot)
+        XCTAssertEqual(controller.deviceStorageIssue, .busy)
+
+        await client.respond(with: devices)
+        await controller.refreshDevices()
+        XCTAssertNil(controller.deviceStorageIssue)
+        XCTAssertEqual(controller.devices, known)
     }
 
     @MainActor
@@ -452,8 +477,8 @@ final class MacOSAgentControlTests: XCTestCase {
 private actor FakeMacOSAgentControlClient:
     MacOSRuntimeControlling, FfiAgentControlClientProtocol
 {
-    private let response: FfiAgentResponse?
-    private let error: Error?
+    private var response: FfiAgentResponse?
+    private var error: Error?
     private(set) var requests: [FfiAgentRequest] = []
 
     init(response: FfiAgentResponse) {
@@ -464,6 +489,16 @@ private actor FakeMacOSAgentControlClient:
     init(error: Error) {
         response = nil
         self.error = error
+    }
+
+    func fail(with error: Error) {
+        self.error = error
+        response = nil
+    }
+
+    func respond(with response: FfiAgentResponse) {
+        self.response = response
+        error = nil
     }
 
     var callCount: Int {
