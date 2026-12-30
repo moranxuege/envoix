@@ -13,17 +13,20 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.io.File
+import java.util.UUID
 
 /**
- * Rotation-stable, room-scoped ownership for an unstarted Manifest v2 job.
+ * Scoped ownership for an unstarted Manifest v2 job.
  * It is deliberately memory-only and never searches the global job store.
  */
 internal class TransferDraftPreparationState(
     initialRole: String = "send",
     showQrInitially: Boolean = false,
     private val jobGateway: ManifestV2JobGateway = ManifestV2JobGateway.shared,
+    temporaryCache: File? = null,
     private val onDiscard: (TransferDraftPreparationState) -> Unit = { it.launchCleanup() },
 ) {
+    val temporaryRoot = temporaryCache?.resolve("envoix-browser-${UUID.randomUUID()}")
     val preparedSources = mutableStateListOf<PreparedManifestV2Source>()
     val preparedJobId = mutableStateOf<String?>(null)
     val jobStoreDirectory = mutableStateOf<String?>(null)
@@ -57,10 +60,13 @@ internal class TransferDraftPreparationState(
     @Synchronized
     fun transferOwnership(): Boolean =
         when (disposition) {
-            DraftDisposition.Active -> {
-                disposition = DraftDisposition.Transferred
-                true
-            }
+            DraftDisposition.Active ->
+                if (temporaryRoot != null) {
+                    false
+                } else {
+                    disposition = DraftDisposition.Transferred
+                    true
+                }
             DraftDisposition.Transferred -> false
             DraftDisposition.Discarded -> false
         }
@@ -103,6 +109,11 @@ internal class TransferDraftPreparationState(
     private fun launchCleanup() {
         cleanupScope.launch {
             mutex.withLock {
+                if (temporaryRoot != null) {
+                    // A temporary share owns this entire generated subtree.
+                    temporaryRoot.deleteRecursively()
+                    return@withLock
+                }
                 val jobId = preparedJobId.value
                 val store = jobStoreDirectory.value
                 if (!jobId.isNullOrBlank() && !store.isNullOrBlank()) {

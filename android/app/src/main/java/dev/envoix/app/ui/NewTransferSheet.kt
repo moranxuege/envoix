@@ -143,13 +143,7 @@ internal fun NewTransferSheet(
     val clipboardEmptyError = appString(R.string.hub_clipboard_empty)
     val invalidFlowError = appString(R.string.transfer_setup_invalid_invitation_flow)
     val receiveSetupClosedError = appString(R.string.transfer_setup_receive_closed)
-    val sourcePreparationMessages =
-        TransferSourcePreparationMessages(
-            prepareFailed = appString(R.string.transfer_setup_prepare_source_failed),
-            removeFailed = appString(R.string.transfer_setup_remove_source_failed),
-            selectionChanged = appString(R.string.transfer_setup_selection_changed),
-            authorizationFailed = appString(R.string.transfer_setup_authorize_folder_failed),
-        )
+    val sourcePreparationMessages = sourcePreparationMessages()
     val broker = roomEndpoint?.broker ?: preferences.broker
     val relay = roomEndpoint?.relay ?: preferences.relay
 
@@ -172,8 +166,6 @@ internal fun NewTransferSheet(
     var preparedJobId by preparation.preparedJobId
     var preparationSummary by preparation.summary
     var preparingCount by preparation.preparingCount
-    var preparationError by preparation.error
-    var sourceAwaitingReauthorization by preparation.sourceAwaitingReauthorization
     var roleChangeNotice by preparation.roleChangeNotice
     var topMode by preparation.topMode // "closed" | "show" | "scan"
     var rendezvousBusy by preparation.rendezvousBusy
@@ -190,44 +182,6 @@ internal fun NewTransferSheet(
         }
     }
 
-    val filePicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
-            onExternalActivityChanged(false)
-            sourcePreparationIntents.addSources(
-                preparation,
-                uris,
-                false,
-                preferences.compressionPolicy,
-                sourcePreparationMessages,
-            )
-        }
-    val sourceFolderPicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-            onExternalActivityChanged(false)
-            uri?.let {
-                sourcePreparationIntents.addSources(
-                    preparation,
-                    listOf(it),
-                    true,
-                    preferences.compressionPolicy,
-                    sourcePreparationMessages,
-                )
-            }
-        }
-    val sourceReauthorizationPicker =
-        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
-            onExternalActivityChanged(false)
-            val previous = sourceAwaitingReauthorization
-            sourceAwaitingReauthorization = null
-            if (uri != null && previous != null) {
-                sourcePreparationIntents.reauthorizeSource(
-                    preparation,
-                    previous,
-                    uri,
-                    sourcePreparationMessages,
-                )
-            }
-        }
     val saveFolderPicker =
         rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
             onExternalActivityChanged(false)
@@ -400,184 +354,12 @@ internal fun NewTransferSheet(
 
             // ---- canonical roots or receive destination ----
             if (role == "send") {
-                PathRow(
-                    appString(R.string.add_files),
-                    appString(R.string.add_files_hint),
-                    placeholder = preparedSources.isEmpty(),
-                    onClick =
-                        if (startSubmitted) {
-                            null
-                        } else {
-                            {
-                                onExternalActivityChanged(true)
-                                filePicker.launch(arrayOf("*/*"))
-                            }
-                        },
+                TransferSourcePicker(
+                    preparation,
+                    sourcePreparationIntents,
+                    preferences.compressionPolicy,
+                    onExternalActivityChanged,
                 )
-                Spacer(Modifier.height(8.dp))
-                PathRow(
-                    appString(R.string.add_folder),
-                    appString(R.string.add_folder_hint),
-                    placeholder = false,
-                    onClick =
-                        if (startSubmitted) {
-                            null
-                        } else {
-                            {
-                                onExternalActivityChanged(true)
-                                sourceFolderPicker.launch(null)
-                            }
-                        },
-                )
-                preparedSources.forEach { prepared ->
-                    Row(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = 8.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(colors.surface)
-                            .border(1.dp, colors.line, RoundedCornerShape(12.dp))
-                            .padding(10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                    ) {
-                        Icon(
-                            if (prepared.source.directory) {
-                                Icons.Default.Folder
-                            } else {
-                                Icons.AutoMirrored.Filled.InsertDriveFile
-                            },
-                            contentDescription = null,
-                            tint = colors.accent,
-                            modifier = Modifier.size(24.dp),
-                        )
-                        Spacer(Modifier.width(10.dp))
-                        Column(Modifier.weight(1f)) {
-                            Text(
-                                prepared.source.displayName,
-                                color = colors.text,
-                                fontSize = 14.sp,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                            Text(
-                                when {
-                                    prepared.partialApproved ->
-                                        appString(R.string.transfer_setup_folder_accessible_only)
-                                    prepared.issueCount > 0 ->
-                                        appString(R.string.transfer_setup_folder_decision_required)
-                                    prepared.source.directory -> appString(R.string.activity_folder_label)
-                                    else -> appString(R.string.activity_file_label)
-                                },
-                                color = if (prepared.issueCount > 0 && !prepared.partialApproved) colors.warning else colors.muted,
-                                fontSize = 11.sp,
-                            )
-                        }
-                        if (prepared.issueCount > 0 && !prepared.partialApproved) {
-                            Text(
-                                appString(R.string.transfer_setup_authorize_again),
-                                color = colors.accent,
-                                fontSize = 11.sp,
-                                fontWeight = FontWeight.Bold,
-                                modifier =
-                                    Modifier
-                                        .clip(RoundedCornerShape(7.dp))
-                                        .clickable(enabled = !startSubmitted) {
-                                            sourceAwaitingReauthorization = prepared
-                                            onExternalActivityChanged(true)
-                                            sourceReauthorizationPicker.launch(null)
-                                        }.padding(horizontal = 7.dp, vertical = 5.dp),
-                            )
-                            if (prepared.canApprovePartial) {
-                                Text(
-                                    appString(R.string.transfer_setup_send_accessible),
-                                    color = colors.accent,
-                                    fontSize = 11.sp,
-                                    fontWeight = FontWeight.Bold,
-                                    modifier =
-                                        Modifier
-                                            .clip(RoundedCornerShape(7.dp))
-                                            .clickable(enabled = !startSubmitted) {
-                                                sourcePreparationIntents.approvePartial(preparation, prepared)
-                                            }.padding(horizontal = 7.dp, vertical = 5.dp),
-                                )
-                            }
-                        }
-                        Icon(
-                            Icons.Default.Close,
-                            contentDescription =
-                                appString(
-                                    R.string.transfer_setup_remove_source,
-                                    prepared.source.displayName,
-                                ),
-                            tint = colors.muted,
-                            modifier =
-                                Modifier
-                                    .clip(CircleShape)
-                                    .clickable(enabled = !startSubmitted) {
-                                        sourcePreparationIntents.removeSource(
-                                            preparation,
-                                            prepared,
-                                            sourcePreparationMessages,
-                                        )
-                                    }.padding(7.dp)
-                                    .size(17.dp),
-                        )
-                    }
-                }
-                if (preparingCount > 0) {
-                    Text(
-                        appQuantityString(
-                            R.plurals.transfer_setup_preparing_sources,
-                            preparingCount,
-                            preparingCount,
-                        ),
-                        color = colors.accent,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
-                preparationSummary?.takeIf { preparedSources.isNotEmpty() }?.let { summary ->
-                    val files = summary.inventory.fileCount
-                    val directories = summary.inventory.directoryCount
-                    val size = dev.envoix.app.humanBytes(summary.inventory.totalBytes)
-                    Column(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(top = 10.dp)
-                            .clip(RoundedCornerShape(10.dp))
-                            .background(colors.accentSoft)
-                            .padding(horizontal = 12.dp, vertical = 9.dp),
-                    ) {
-                        Text(
-                            appQuantityString(
-                                R.plurals.transfer_setup_selected_roots,
-                                preparedSources.size,
-                                preparedSources.size,
-                            ),
-                            color = colors.accentStrong,
-                            fontSize = 12.sp,
-                            fontWeight = FontWeight.Bold,
-                        )
-                        Text(
-                            appString(
-                                R.string.room_offer_summary_format,
-                                appQuantityString(R.plurals.room_file_count, files, files),
-                                appQuantityString(R.plurals.room_folder_count, directories, directories),
-                                size,
-                            ),
-                            color = colors.muted,
-                            fontSize = 12.sp,
-                        )
-                    }
-                }
-                preparationError?.let {
-                    Text(
-                        it,
-                        color = colors.danger,
-                        fontSize = 12.sp,
-                        modifier = Modifier.padding(top = 8.dp),
-                    )
-                }
             } else {
                 PathRow(appString(R.string.save_to), preferences.saveLocationLabel, placeholder = false) {
                     onExternalActivityChanged(true)
@@ -949,6 +731,249 @@ internal fun NewTransferSheet(
                 fontSize = 16.sp,
             )
         }
+    }
+}
+
+@Composable
+private fun sourcePreparationMessages() =
+    TransferSourcePreparationMessages(
+        prepareFailed = appString(R.string.transfer_setup_prepare_source_failed),
+        removeFailed = appString(R.string.transfer_setup_remove_source_failed),
+        selectionChanged = appString(R.string.transfer_setup_selection_changed),
+        authorizationFailed = appString(R.string.transfer_setup_authorize_folder_failed),
+    )
+
+@Composable
+internal fun TransferSourcePicker(
+    preparation: TransferDraftPreparationState,
+    sourcePreparationIntents: TransferSourcePreparationIntents,
+    compressionPolicy: String,
+    onExternalActivityChanged: (Boolean) -> Unit,
+) {
+    val colors = Envoix.colors
+    val sourcePreparationMessages = sourcePreparationMessages()
+    val preparedSources = preparation.preparedSources
+    val preparationSummary by preparation.summary
+    val preparingCount by preparation.preparingCount
+    val preparationError by preparation.error
+    var sourceAwaitingReauthorization by preparation.sourceAwaitingReauthorization
+    val startSubmitted by preparation.startSubmitted
+    val filePicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            onExternalActivityChanged(false)
+            sourcePreparationIntents.addSources(
+                preparation,
+                uris,
+                false,
+                compressionPolicy,
+                sourcePreparationMessages,
+            )
+        }
+    val sourceFolderPicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            onExternalActivityChanged(false)
+            uri?.let {
+                sourcePreparationIntents.addSources(
+                    preparation,
+                    listOf(it),
+                    true,
+                    compressionPolicy,
+                    sourcePreparationMessages,
+                )
+            }
+        }
+    val sourceReauthorizationPicker =
+        rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+            onExternalActivityChanged(false)
+            val previous = sourceAwaitingReauthorization
+            sourceAwaitingReauthorization = null
+            if (uri != null && previous != null) {
+                sourcePreparationIntents.reauthorizeSource(
+                    preparation,
+                    previous,
+                    uri,
+                    sourcePreparationMessages,
+                )
+            }
+        }
+
+    PathRow(
+        appString(R.string.add_files),
+        appString(R.string.add_files_hint),
+        placeholder = preparedSources.isEmpty(),
+        onClick =
+            if (startSubmitted) {
+                null
+            } else {
+                {
+                    onExternalActivityChanged(true)
+                    filePicker.launch(arrayOf("*/*"))
+                }
+            },
+    )
+    Spacer(Modifier.height(8.dp))
+    PathRow(
+        appString(R.string.add_folder),
+        appString(R.string.add_folder_hint),
+        placeholder = false,
+        onClick =
+            if (startSubmitted) {
+                null
+            } else {
+                {
+                    onExternalActivityChanged(true)
+                    sourceFolderPicker.launch(null)
+                }
+            },
+    )
+    preparedSources.forEach { prepared ->
+        Row(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 8.dp)
+                .clip(RoundedCornerShape(12.dp))
+                .background(colors.surface)
+                .border(1.dp, colors.line, RoundedCornerShape(12.dp))
+                .padding(10.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                if (prepared.source.directory) {
+                    Icons.Default.Folder
+                } else {
+                    Icons.AutoMirrored.Filled.InsertDriveFile
+                },
+                contentDescription = null,
+                tint = colors.accent,
+                modifier = Modifier.size(24.dp),
+            )
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text(
+                    prepared.source.displayName,
+                    color = colors.text,
+                    fontSize = 14.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+                Text(
+                    when {
+                        prepared.partialApproved ->
+                            appString(R.string.transfer_setup_folder_accessible_only)
+                        prepared.issueCount > 0 ->
+                            appString(R.string.transfer_setup_folder_decision_required)
+                        prepared.source.directory -> appString(R.string.activity_folder_label)
+                        else -> appString(R.string.activity_file_label)
+                    },
+                    color = if (prepared.issueCount > 0 && !prepared.partialApproved) colors.warning else colors.muted,
+                    fontSize = 11.sp,
+                )
+            }
+            if (prepared.issueCount > 0 && !prepared.partialApproved) {
+                Text(
+                    appString(R.string.transfer_setup_authorize_again),
+                    color = colors.accent,
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Bold,
+                    modifier =
+                        Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .clickable(enabled = !startSubmitted) {
+                                sourceAwaitingReauthorization = prepared
+                                onExternalActivityChanged(true)
+                                sourceReauthorizationPicker.launch(null)
+                            }.padding(horizontal = 7.dp, vertical = 5.dp),
+                )
+                if (prepared.canApprovePartial) {
+                    Text(
+                        appString(R.string.transfer_setup_send_accessible),
+                        color = colors.accent,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier =
+                            Modifier
+                                .clip(RoundedCornerShape(7.dp))
+                                .clickable(enabled = !startSubmitted) {
+                                    sourcePreparationIntents.approvePartial(preparation, prepared)
+                                }.padding(horizontal = 7.dp, vertical = 5.dp),
+                    )
+                }
+            }
+            Icon(
+                Icons.Default.Close,
+                contentDescription =
+                    appString(
+                        R.string.transfer_setup_remove_source,
+                        prepared.source.displayName,
+                    ),
+                tint = colors.muted,
+                modifier =
+                    Modifier
+                        .clip(CircleShape)
+                        .clickable(enabled = !startSubmitted) {
+                            sourcePreparationIntents.removeSource(
+                                preparation,
+                                prepared,
+                                sourcePreparationMessages,
+                            )
+                        }.padding(7.dp)
+                        .size(17.dp),
+            )
+        }
+    }
+    if (preparingCount > 0) {
+        Text(
+            appQuantityString(
+                R.plurals.transfer_setup_preparing_sources,
+                preparingCount,
+                preparingCount,
+            ),
+            color = colors.accent,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(top = 8.dp),
+        )
+    }
+    preparationSummary?.takeIf { preparedSources.isNotEmpty() }?.let { summary ->
+        val files = summary.inventory.fileCount
+        val directories = summary.inventory.directoryCount
+        val size = dev.envoix.app.humanBytes(summary.inventory.totalBytes)
+        Column(
+            Modifier
+                .fillMaxWidth()
+                .padding(top = 10.dp)
+                .clip(RoundedCornerShape(10.dp))
+                .background(colors.accentSoft)
+                .padding(horizontal = 12.dp, vertical = 9.dp),
+        ) {
+            Text(
+                appQuantityString(
+                    R.plurals.transfer_setup_selected_roots,
+                    preparedSources.size,
+                    preparedSources.size,
+                ),
+                color = colors.accentStrong,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Bold,
+            )
+            Text(
+                appString(
+                    R.string.room_offer_summary_format,
+                    appQuantityString(R.plurals.room_file_count, files, files),
+                    appQuantityString(R.plurals.room_folder_count, directories, directories),
+                    size,
+                ),
+                color = colors.muted,
+                fontSize = 12.sp,
+            )
+        }
+    }
+    preparationError?.let {
+        Text(
+            it,
+            color = colors.danger,
+            fontSize = 12.sp,
+            modifier = Modifier.padding(top = 8.dp),
+        )
     }
 }
 

@@ -37,17 +37,27 @@ internal data class ManifestV2StageResult(
  * source UUID parent lets two same-named roots remain distinct without changing
  * either requested root name. */
 internal object ManifestV2SourceStager {
+    fun stagingRoot(
+        context: Context,
+        jobId: String,
+        temporaryRoot: File? = null,
+    ): File {
+        require(providerComponent(jobId) == jobId) { "Invalid transfer job ID" }
+        val base = temporaryRoot ?: context.filesDir.resolve("manifest-v2")
+        return base.resolve("source-staging/$jobId")
+    }
+
     suspend fun stage(
         context: Context,
         jobId: String,
         source: ManifestV2Source,
+        temporaryRoot: File? = null,
     ): ManifestV2StageResult =
         withContext(Dispatchers.IO) {
-            require(providerComponent(jobId) == jobId) { "Invalid transfer job ID" }
+            val stagingRoot = stagingRoot(context, jobId, temporaryRoot)
             require(providerComponent(source.displayName) != null) { "Source has an unsafe display name" }
-            takeReadPermission(context, source.uri)
-            val sourceDirectory =
-                File(File(context.filesDir, "manifest-v2/source-staging/$jobId"), UUID.randomUUID().toString())
+            if (temporaryRoot == null) takeReadPermission(context, source.uri)
+            val sourceDirectory = stagingRoot.resolve(UUID.randomUUID().toString())
             check(sourceDirectory.mkdirs()) { "Could not create source staging" }
             val root = File(sourceDirectory, source.displayName)
             try {

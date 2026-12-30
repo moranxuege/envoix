@@ -17,7 +17,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
-import java.io.File
 
 // Bound unpublished staging and let the UI show progress between picker batches.
 private const val PROVIDER_ROOTS_PER_BATCH = 32
@@ -85,14 +84,14 @@ internal class TransferSourcePreparationCoordinator(
                 preparation.preparingCount.value += pending
                 preparation.error.value = null
                 try {
-                    val store = jobStoreDirectory()
+                    val store = jobStoreDirectory(preparation)
                     preparation.jobStoreDirectory.value = store
                     val jobId =
                         preparation.preparedJobId.value
                             ?: jobGateway.create(store, compressionPolicy).jobId.also {
                                 preparation.preparedJobId.value = it
                                 preparation.stagingRootDirectory.value =
-                                    File(appContext.filesDir, "manifest-v2/source-staging/$it").absolutePath
+                                    ManifestV2SourceStager.stagingRoot(appContext, it, preparation.temporaryRoot).absolutePath
                             }
                     val batchSize = if (directory) 1 else PROVIDER_ROOTS_PER_BATCH
                     for (batch in fresh.chunked(batchSize)) {
@@ -127,7 +126,7 @@ internal class TransferSourcePreparationCoordinator(
                 for (uri in uris) {
                     ensureActive()
                     val source = ManifestV2SourceStager.sourceFromUri(appContext, uri, directory)
-                    staged += source to ManifestV2SourceStager.stage(appContext, jobId, source)
+                    staged += source to ManifestV2SourceStager.stage(appContext, jobId, source, preparation.temporaryRoot)
                 }
             }
             if (!preparation.acceptsPreparationChanges()) return
@@ -183,7 +182,7 @@ internal class TransferSourcePreparationCoordinator(
                     withContext(NonCancellable) {
                         val snapshot =
                             jobGateway.resolveSourceIssue(
-                                jobStoreDirectory(),
+                                jobStoreDirectory(preparation),
                                 jobId,
                                 source.rootItemId,
                                 ManifestV2SourceDecision.RemoveSelection,
@@ -213,7 +212,7 @@ internal class TransferSourcePreparationCoordinator(
                 if (!preparation.acceptsPreparationChanges()) return@withLock
                 val snapshot =
                     jobGateway.resolveSourceIssue(
-                        jobStoreDirectory(),
+                        jobStoreDirectory(preparation),
                         jobId,
                         source.rootItemId,
                         ManifestV2SourceDecision.ApprovePartial,
@@ -242,7 +241,14 @@ internal class TransferSourcePreparationCoordinator(
                 preparation.error.value = null
                 try {
                     check(previous in preparation.preparedSources) { messages.selectionChanged }
-                    attachBatch(preparation, jobStoreDirectory(), jobId, listOf(uri), previous.source.directory, previous)
+                    attachBatch(
+                        preparation,
+                        jobStoreDirectory(preparation),
+                        jobId,
+                        listOf(uri),
+                        previous.source.directory,
+                        previous,
+                    )
                 } catch (canceled: CancellationException) {
                     throw canceled
                 } catch (error: Throwable) {
@@ -254,5 +260,6 @@ internal class TransferSourcePreparationCoordinator(
         }
     }
 
-    private fun jobStoreDirectory(): String = TransferService.jobStoreDirectory(appContext).absolutePath
+    private fun jobStoreDirectory(preparation: TransferDraftPreparationState): String =
+        (preparation.temporaryRoot?.resolve("jobs") ?: TransferService.jobStoreDirectory(appContext)).absolutePath
 }
