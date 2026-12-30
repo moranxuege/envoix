@@ -35,6 +35,36 @@ final class ManifestV2AppUITests: XCTestCase {
         )
     }
 
+    func testBrowserShareRequiresASelectionWithoutOpeningAPairingRoom() {
+        for (language, locale, title) in [
+            ("en", "en_US", "Share in a browser"),
+            ("zh-Hans", "zh_CN", "通过浏览器分享"),
+        ] {
+            launch(
+                language: language,
+                locale: locale,
+                extraArguments: ["--ui-testing-discovery-fixtures"]
+            )
+            let share = button("connect_browser_share")
+            share.assertExists()
+            XCTAssertEqual(share.label, title)
+            share.tap()
+
+            button("send_file_picker").assertExists()
+            button("send_folder_picker").assertExists()
+            let start = button("browser_share_start")
+            start.assertExists()
+            XCTAssertFalse(start.isEnabled)
+            XCTAssertFalse(element("browser_share_url").exists)
+            XCTAssertFalse(element("send_room_qr").exists)
+            XCTAssertFalse(element("send_start_button").exists)
+            button("mobile_sheet_done").tap()
+            element("connection_hub").assertExists()
+            XCTAssertFalse(element("one_time_room").exists)
+            app.terminate()
+        }
+    }
+
     func testNearbySendHandoffKeepsEverySourcePickerUsable() {
         for (pickerIdentifier, sheetIdentifier) in [
             ("send_photo_picker", "send_photo_picker_sheet"),
@@ -46,6 +76,7 @@ final class ManifestV2AppUITests: XCTestCase {
                 locale: "en_US",
                 extraArguments: ["--ui-testing-discovery-fixtures"]
             )
+            element("connection_hub").assertExists()
             openNearbySend()
             assertPickerCanPresent(
                 from: pickerIdentifier,
@@ -73,10 +104,7 @@ final class ManifestV2AppUITests: XCTestCase {
         button("mobile_page_back").tap()
         element("connection_hub").assertExists()
 
-        let nearbyPeer = button("nearby_peer_card")
-        nearbyPeer.assertExists()
-        nearbyPeer.tap()
-        element("one_time_room").assertExists()
+        openNearbyRoom()
         button("open_activity").tap()
         element("activity_page").assertExists()
         button("mobile_page_back").tap()
@@ -100,12 +128,16 @@ final class ManifestV2AppUITests: XCTestCase {
 
         element("ipad_sidebar").assertExists()
         button("ipad_new_window").assertExists()
-        element("ipad_sidebar_activity").tap()
-        element("activity_page").assertExists()
-        element("ipad_sidebar_settings").tap()
-        element("settings_page").assertExists()
-        element("ipad_sidebar_connect").tap()
-        element("connection_hub").assertExists()
+        // A SwiftUI Label gives its icon and text the same identifier.
+        // The containing cell owns selection, even when the icon is first.
+        for (row, page) in [
+            ("ipad_sidebar_activity", "activity_page"),
+            ("ipad_sidebar_settings", "settings_page"),
+            ("ipad_sidebar_connect", "connection_hub"),
+        ] {
+            app.cells.containing(.any, identifier: row).firstMatch.pressWhenReady()
+            element(page).assertExists()
+        }
     }
 
     func testNearbyAvailabilityMenuStopsAndRestartsTheVisibleList() {
@@ -182,14 +214,7 @@ final class ManifestV2AppUITests: XCTestCase {
         element("nearby_display_name").assertExists()
         element("nearby_visibility_menu").assertExists()
 
-        let nearbyPeer = button("nearby_peer_card")
-        nearbyPeer.assertExists()
-        nearbyPeer.tap()
-        element("one_time_room").assertExists()
-        element("room_context_authenticated").assertExists()
-
-        button("room_add_files").tap()
-        element("send_content_scroll").assertExists()
+        openNearbySend()
         element("send_photo_picker").assertExists()
         let filePicker = element("send_file_picker")
         filePicker.assertExists()
@@ -205,14 +230,15 @@ final class ManifestV2AppUITests: XCTestCase {
         element("one_time_room").assertExists()
     }
 
-    private func openNearbySend() {
-        element("connection_hub").assertExists()
-        let nearbyPeer = button("nearby_peer_card")
-        nearbyPeer.assertExists()
-        nearbyPeer.tap()
+    private func openNearbyRoom() {
+        button("nearby_peer_card").pressWhenReady()
         element("one_time_room").assertExists()
         element("room_context_authenticated").assertExists()
-        button("room_add_files").tap()
+    }
+
+    private func openNearbySend() {
+        openNearbyRoom()
+        button("room_add_files").pressWhenReady()
         element("send_content_scroll").assertExists()
         XCTAssertFalse(element("nearby_invite_delivery_progress").exists)
     }
@@ -221,11 +247,7 @@ final class ManifestV2AppUITests: XCTestCase {
         from identifier: String,
         sheetIdentifier: String
     ) {
-        let source = button(identifier)
-        source.assertExists()
-        XCTAssertTrue(source.isEnabled)
-        XCTAssertTrue(source.isHittable)
-        source.tap()
+        button(identifier).pressWhenReady()
 
         // System picker remote views can keep their covered source marked
         // hittable. The app-owned sheet is the stable handoff contract.
@@ -248,7 +270,17 @@ final class ManifestV2AppUITests: XCTestCase {
 }
 
 private extension XCUIElement {
+    func pressWhenReady(file: StaticString = #filePath, line: UInt = #line) {
+        assertExists(file: file, line: line)
+        XCTAssertTrue(isEnabled, file: file, line: line)
+        XCTAssertTrue(isHittable, file: file, line: line)
+        // Send a single deliberate touch. Retrying could open a second
+        // room or picker if the first presentation is still pending.
+        let pressDuration: TimeInterval = 0.15
+        press(forDuration: pressDuration)
+    }
+
     func assertExists(timeout: TimeInterval = 5, file: StaticString = #filePath, line: UInt = #line) {
-        XCTAssertTrue(waitForExistence(timeout: timeout), "Missing UI element: \(identifier)", file: file, line: line)
+        XCTAssertTrue(waitForExistence(timeout: timeout), file: file, line: line)
     }
 }
