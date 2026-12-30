@@ -629,6 +629,7 @@ struct OpenPayload {
     file: fs::File,
     hasher: PayloadHash,
     bytes: u64,
+    fully_synced: bool,
 }
 
 // A job can reuse 1,024 roots. Retain the verified open object's revision
@@ -1607,6 +1608,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
                 file,
                 hasher,
                 bytes: expected_bytes,
+                fully_synced: false,
             },
         );
         Ok(())
@@ -1644,8 +1646,22 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
                 .revision()
                 .check(&payload.file.metadata().await?)?;
         }
+        let end = payload
+            .bytes
+            .checked_add(u64::from(block.plaintext_length))
+            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
         payload.file.write_all(&block.encoded_bytes).await?;
-        payload.file.sync_data().await?;
+        // Tokio can defer OS write errors until flush, even when sync succeeds.
+        payload.file.flush().await?;
+        // A final write can satisfy both the block and verification barriers.
+        // Empty files and resumed suffixes still need the verification sync.
+        if end == entry.plaintext_size {
+            payload.file.sync_all().await?;
+            payload.fully_synced = true;
+        } else {
+            payload.file.sync_data().await?;
+            payload.fully_synced = false;
+        }
         match &mut payload.hasher {
             PayloadHash::Streaming(hasher, revision) => {
                 *revision = Revision::of(&payload.file.metadata().await?);
@@ -1658,10 +1674,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
                 entry.entry_id,
             ),
         }
-        payload.bytes = payload
-            .bytes
-            .checked_add(block.plaintext_length as u64)
-            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
+        payload.bytes = end;
         if let PayloadHash::Indexed(blocks) = &payload.hasher {
             let next = (blocks.len() * crate::block_tree::BLOCK).min(entry.plaintext_size);
             if next != payload.bytes {
@@ -1701,7 +1714,9 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
             .payloads
             .get_mut(&entry.entry_id)
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
-        payload.file.sync_all().await?;
+        if !payload.fully_synced {
+            payload.file.sync_all().await?;
+        }
         let metadata = payload.file.metadata().await?;
         payload.hasher.revision().check(&metadata)?;
         let digest = match &payload.hasher {
@@ -1981,6 +1996,7 @@ async fn reserve_keep_both_name(
             Ok(mut file) => {
                 file.write_all(format!("{}:{root_id}", encode_job_id(job_id)).as_bytes())
                     .await?;
+                file.flush().await?;
                 file.sync_all().await?;
                 occupied.insert(key);
                 return Ok((candidate, reservation));
@@ -2019,6 +2035,7 @@ async fn reserve_exact_name(
     };
     file.write_all(format!("{}:{root_id}", encode_job_id(job_id)).as_bytes())
         .await?;
+    file.flush().await?;
     file.sync_all().await?;
     occupied.insert(key);
     Ok(reservation)

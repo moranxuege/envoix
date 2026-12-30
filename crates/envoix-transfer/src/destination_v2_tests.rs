@@ -363,13 +363,12 @@ async fn stage_test_file(
     verified
 }
 
-async fn write_test_file(
+async fn begin_test_file(
     destination: &mut LocalDestinationProviderV2,
     manifest: &ManifestV2,
     entry_id: u32,
-) -> VerifiedEntryV2 {
+) -> EntryBlockV2 {
     let entry = &manifest.entries[entry_id as usize];
-    let digest = ContentDigestV2(*blake3::hash(FILE_BYTES).as_bytes());
     let identity = JobGenerationV2 {
         job_id: manifest.job_id,
         generation: manifest.generation,
@@ -387,25 +386,52 @@ async fn write_test_file(
         )
         .await
         .unwrap();
-    destination
-        .write_block(
-            entry,
-            &EntryBlockV2 {
-                identity,
-                entry_id: entry.entry_id,
-                block_index: 0,
-                plaintext_offset: 0,
-                plaintext_length: FILE_BYTES.len() as u32,
-                encoded_bytes: FILE_BYTES.to_vec(),
-            },
-        )
-        .await
-        .unwrap();
+    EntryBlockV2 {
+        identity,
+        entry_id: entry.entry_id,
+        block_index: 0,
+        plaintext_offset: 0,
+        plaintext_length: FILE_BYTES.len() as u32,
+        encoded_bytes: FILE_BYTES.to_vec(),
+    }
+}
+
+async fn write_test_file(
+    destination: &mut LocalDestinationProviderV2,
+    manifest: &ManifestV2,
+    entry_id: u32,
+) -> VerifiedEntryV2 {
+    let entry = &manifest.entries[entry_id as usize];
+    let digest = ContentDigestV2(*blake3::hash(FILE_BYTES).as_bytes());
+    let block = begin_test_file(destination, manifest, entry_id).await;
+    destination.write_block(entry, &block).await.unwrap();
     VerifiedEntryV2 {
         entry_id,
         final_digest: Some(digest),
         completion_choice: EntryCompletionChoiceV2::PayloadComplete,
     }
+}
+
+#[tokio::test]
+async fn failed_background_write_does_not_credit_the_block() {
+    let directory = tempdir().unwrap();
+    let offer = offer();
+    let plan = DestinationWritePlanV2::create(&offer, request(directory.path().join("received")))
+        .await
+        .unwrap();
+    let mut provider = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    let block = begin_test_file(&mut provider, &offer.manifest, 0).await;
+    // Tokio can accept the buffer before the OS reports the failed write.
+    let read_only = fs::File::open(provider.root_staging_path(0)).await.unwrap();
+    provider.payloads.get_mut(&0).unwrap().file = read_only;
+    let result = provider
+        .write_block(&offer.manifest.entries[0], &block)
+        .await;
+    assert!(result.is_err());
+    assert_eq!(provider.payloads[&0].bytes, 0);
+    assert!(provider.block_checkpoint(0).is_none());
 }
 
 #[tokio::test]

@@ -1686,8 +1686,17 @@ where
         }
     }
 
-    loop {
-        match connection.recv_manifest_v2_frame().await? {
+    let report_block = |total: &mut u64, bytes: u32| -> Result<(), ManifestV2DataError> {
+        *total = total
+            .checked_add(u64::from(bytes))
+            .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
+        progress.on_stage(TransferStage::FirstPayload);
+        progress.on_progress(*total, total_plaintext_bytes);
+        Ok(())
+    };
+    let mut frame = connection.recv_manifest_v2_frame().await?;
+    let (completion, pending_bytes) = loop {
+        frame = match frame {
             ManifestV2Frame::EntryContentDigest(digest_frame) => {
                 if digest_frame.identity != identity || digest_frame.entry_id != entry.entry_id {
                     return Err(ManifestV2DataError::IdentityMismatch);
@@ -1746,6 +1755,7 @@ where
                         },
                     ))
                     .await?;
+                connection.recv_manifest_v2_frame().await?
             }
             ManifestV2Frame::EntryBlock(block) => {
                 let encoding = validate_block(
@@ -1758,7 +1768,29 @@ where
                     return Err(ManifestV2DataError::BlockOrder);
                 }
                 let block = decode_block(encoding, block)?;
-                sink.write_block(entry, &block).await?;
+                let block_length = block.plaintext_length;
+                let mut following = connection.recv_manifest_v2_frame();
+                let early = if u64::from(block_length) == entry.plaintext_size {
+                    // Race the next frame against the only payload write. If
+                    // disk wins, keep the partial read alive while we commit
+                    // the block, then finish that same read.
+                    let mut write = sink.write_block(entry, &block);
+                    tokio::select! {
+                        biased;
+                        received = &mut following => {
+                            write.await?;
+                            Some(received)
+                        }
+                        written = &mut write => {
+                            written?;
+                            None
+                        }
+                    }
+                } else {
+                    sink.write_block(entry, &block).await?;
+                    None
+                };
+                drop(block);
                 let checkpoint = &mut ledger.entries[checkpoint_index];
                 checkpoint.record_block(sink.block_checkpoint(entry.entry_id));
                 checkpoint.next_plaintext_block = checkpoint
@@ -1774,44 +1806,24 @@ where
                     .next_plaintext_block
                     .saturating_mul(checkpoint.block_bytes())
                     .min(entry.plaintext_size);
-                journal
-                    .append(&mut ledger.entries[checkpoint_index])
-                    .await?;
-                progress.on_stage(TransferStage::FirstPayload);
-                *completed_plaintext_bytes = completed_plaintext_bytes
-                    .checked_add(block.plaintext_length as u64)
-                    .ok_or(ManifestV2DataError::ArithmeticOverflow)?;
-                progress.on_progress(*completed_plaintext_bytes, total_plaintext_bytes);
-            }
-            ManifestV2Frame::EntryComplete(completion) => {
-                if completion.identity != identity || completion.entry_id != entry.entry_id {
-                    return Err(ManifestV2DataError::IdentityMismatch);
-                }
-                if ledger.entries[checkpoint_index]
-                    .content_digest
-                    .is_some_and(|digest| digest != completion.final_digest)
+                if let Some(Ok(ManifestV2Frame::EntryComplete(done))) = &early
+                    && done.identity == identity
+                    && done.entry_id == entry.entry_id
+                    && done.final_size == entry.plaintext_size
+                    && done.completion_choice == EntryCompletionChoiceV2::PayloadComplete
                 {
-                    retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
-                    return Err(ManifestV2DataError::DigestConflict);
+                    // Completion persists the full checkpoint after verification.
+                    // Credit these bytes only once that record is durable.
+                    break (*done, block_length);
                 }
-                if completion.final_size != entry.plaintext_size {
-                    retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
-                    return Err(ManifestV2DataError::FinalMismatch);
+                journal.append(checkpoint).await?;
+                report_block(completed_plaintext_bytes, block_length)?;
+                match early {
+                    Some(received) => received?,
+                    None => following.await?,
                 }
-                ledger.entries[checkpoint_index].completion = Some(completion);
-                progress.on_phase(ManifestV2ProgressPhase::Verifying);
-                let result = receive_file_completion(
-                    entry,
-                    checkpoint_index,
-                    ledger,
-                    journal,
-                    sink,
-                    completion.final_digest,
-                )
-                .await;
-                progress.on_phase(ManifestV2ProgressPhase::Transferring);
-                return result;
             }
+            ManifestV2Frame::EntryComplete(completion) => break (completion, 0),
             ManifestV2Frame::Cancel(cancel) if cancel.identity == identity => {
                 return Err(ManifestV2DataError::UnexpectedFrame("peer canceled entry"));
             }
@@ -1825,8 +1837,39 @@ where
                     "receiving entry payload",
                 ));
             }
-        }
+        };
+    };
+    if completion.identity != identity || completion.entry_id != entry.entry_id {
+        return Err(ManifestV2DataError::IdentityMismatch);
     }
+    if ledger.entries[checkpoint_index]
+        .content_digest
+        .is_some_and(|digest| digest != completion.final_digest)
+    {
+        retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
+        return Err(ManifestV2DataError::DigestConflict);
+    }
+    if completion.final_size != entry.plaintext_size {
+        retire_mismatch(entry, checkpoint_index, ledger, journal, sink).await?;
+        return Err(ManifestV2DataError::FinalMismatch);
+    }
+    ledger.entries[checkpoint_index].completion = Some(completion);
+    progress.on_phase(ManifestV2ProgressPhase::Verifying);
+    let result = receive_file_completion(
+        entry,
+        checkpoint_index,
+        ledger,
+        journal,
+        sink,
+        completion.final_digest,
+    )
+    .await;
+    progress.on_phase(ManifestV2ProgressPhase::Transferring);
+    result?;
+    if pending_bytes > 0 {
+        report_block(completed_plaintext_bytes, pending_bytes)?;
+    }
+    Ok(())
 }
 
 async fn receive_file_completion<S>(

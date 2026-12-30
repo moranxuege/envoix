@@ -17,6 +17,7 @@ use crate::{
 };
 
 struct ChannelConnection {
+    reading_frame: bool,
     smart: bool,
     sent_lengths: Vec<usize>,
     digest_proposals: Vec<u32>,
@@ -30,6 +31,7 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
     let (right_to_left, left_incoming) = unbounded_channel();
     (
         ChannelConnection {
+            reading_frame: false,
             smart: false,
             sent_lengths: Vec::new(),
             digest_proposals: Vec::new(),
@@ -38,6 +40,7 @@ fn connection_pair() -> (ChannelConnection, ChannelConnection) {
             incoming: left_incoming,
         },
         ChannelConnection {
+            reading_frame: false,
             smart: false,
             sent_lengths: Vec::new(),
             digest_proposals: Vec::new(),
@@ -78,7 +81,11 @@ impl ManifestV2FrameConnection for ChannelConnection {
     }
 
     async fn recv_manifest_v2_frame(&mut self) -> Result<ManifestV2Frame, ProtocolError> {
-        Ok(self.incoming.recv().await.expect("peer frame"))
+        assert!(!self.reading_frame, "a partially read frame was abandoned");
+        self.reading_frame = true;
+        let frame = self.incoming.recv().await.expect("peer frame");
+        self.reading_frame = false;
+        Ok(frame)
     }
 
     fn export_keying_material(
@@ -97,10 +104,13 @@ impl ManifestV2FrameConnection for ChannelConnection {
 #[derive(Default)]
 struct RecordingProgress {
     phases: Mutex<Vec<ManifestV2ProgressPhase>>,
+    payload: tokio::sync::watch::Sender<u64>,
 }
 
 impl ManifestV2ProgressSink for RecordingProgress {
-    fn on_progress(&self, _completed_plaintext_bytes: u64, _total_plaintext_bytes: u64) {}
+    fn on_progress(&self, completed_plaintext_bytes: u64, _total_plaintext_bytes: u64) {
+        self.payload.send_replace(completed_plaintext_bytes);
+    }
 
     fn on_phase(&self, phase: ManifestV2ProgressPhase) {
         self.phases.lock().unwrap().push(phase);
@@ -1347,6 +1357,101 @@ impl StagedFile {
         sink.reconcile_resume_with_repair(&mut self.ledger, &self.store, enabled)
             .await?;
         Ok(sink)
+    }
+}
+
+#[tokio::test]
+async fn single_block_completion_is_one_durable_delta_when_ready() {
+    let bytes = crate::test_support::FILE_BYTES;
+    for complete in [true, false] {
+        let mut staged = StagedFile::interrupted(bytes, 1, complete).await;
+        let journal = fs::read_to_string(staged.store.ledger_path(staged.ledger.identity))
+            .await
+            .unwrap();
+        // Snapshot, EntryStart and either the complete file or its resumable block.
+        assert_eq!(journal.lines().count(), 3);
+        let restored = staged
+            .store
+            .load(staged.ledger.identity)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(restored.entries, staged.ledger.entries);
+        staged.reopen().await.unwrap();
+        let entry = &staged.ledger.entries[0];
+        assert_eq!(entry.next_plaintext_block, 1);
+        assert_eq!(entry.completion.is_some(), complete);
+        assert_eq!(entry.plaintext_bytes, bytes.len() as u64);
+    }
+}
+
+#[tokio::test]
+async fn single_block_retires_invalid_contents_with_an_immediate_or_delayed_completion() {
+    for ready in [true, false] {
+        let bytes = crate::test_support::FILE_BYTES;
+        let mut staged = StagedFile::new(bytes, 0, false).await;
+        let mut sink = staged.reopen().await.unwrap();
+        let identity = staged.ledger.identity;
+        let (sender, mut receiver) = connection_pair();
+        let send = |frame| sender.outgoing.send(frame).unwrap();
+        send(ManifestV2Frame::EntryStart(
+            staged.ledger.entries[0].start.unwrap(),
+        ));
+        send(ManifestV2Frame::EntryBlock(EntryBlockV2 {
+            identity,
+            entry_id: 0,
+            block_index: 0,
+            plaintext_offset: 0,
+            plaintext_length: bytes.len() as u32,
+            encoded_bytes: bytes.to_vec(),
+        }));
+        let complete = || {
+            send(ManifestV2Frame::EntryComplete(EntryCompleteV2 {
+                identity,
+                entry_id: 0,
+                final_size: bytes.len() as u64,
+                final_digest: ContentDigestV2([0; 32]),
+                completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+            }))
+        };
+
+        if ready {
+            complete();
+        }
+        let progress = RecordingProgress::default();
+        let receive = ManifestV2DataPlane::receive(
+            &staged.offer,
+            &mut staged.ledger,
+            &staged.store,
+            &mut sink,
+            &mut receiver,
+            &progress,
+            &NoopManifestV2ResultGate,
+        );
+        let delayed = async {
+            if !ready {
+                // The sender withholds completion until it sees a durable block.
+                let mut payload = progress.payload.subscribe();
+                payload.wait_for(|bytes| *bytes > 0).await.unwrap();
+                let saved = staged.store.load(identity).await.unwrap().unwrap();
+                assert_eq!(saved.entries[0].next_plaintext_block, 1);
+                assert!(saved.entries[0].completion.is_none());
+                complete();
+            }
+        };
+        let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            tokio::join!(receive, delayed)
+        })
+        .await
+        .expect("a slow peer must not hold back a durable block");
+        assert!(matches!(result, Err(ManifestV2DataError::FinalMismatch)));
+        let retired = staged.store.load(identity).await.unwrap().unwrap();
+        assert_eq!(retired.entries[0].next_plaintext_block, 0);
+        assert!(retired.entries[0].completion.is_none());
+        assert!(retired.entries[0].payload_retired);
+        if ready {
+            assert_eq!(*progress.payload.borrow(), 0);
+        }
     }
 }
 

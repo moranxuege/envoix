@@ -606,7 +606,11 @@ Rules:
    is `PayloadOpen`; sender stops at the next complete compression-block boundary.
 4. A complete block is decode-verified, BLAKE3-fed, flushed according to the
    provider contract, then its checkpoint is committed. Partial block bytes are
-   never resumable.
+   never resumable. For a single-block file, a matching `EntryComplete` already
+   read during the write lets the receiver journal the verified block and its
+   completion together. Progress follows that durable record. If the frame is
+   pending or carries another operation, the receiver checkpoints the block
+   without waiting for completion. This requires no new wire behavior.
 5. `ReuseChosen` retires all payload checkpoints for that entry. Payload frames
    after the committed choice are rejected as stale; duplicate digest/complete
    frames with identical bytes replay the prior response.
