@@ -64,6 +64,7 @@ import java.util.Locale
 @Composable
 internal fun RememberedRoomsScreen(
     state: RememberedRoomsUiState,
+    onRetryStorage: () -> Unit,
     onBack: () -> Unit,
     onOpenRoom: (String) -> Unit,
     onDismissError: () -> Unit,
@@ -106,6 +107,18 @@ internal fun RememberedRoomsScreen(
                                 color = colors.accent,
                                 strokeWidth = 3.dp,
                             )
+                        }
+                    }
+                state.storageIssue != null ->
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 16.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                        ) {
+                            Text(appString(state.storageIssue), color = colors.muted)
+                            TextButton(onClick = onRetryStorage, modifier = Modifier.testTag("saved_devices_retry")) {
+                                Text(appString(R.string.common_retry))
+                            }
                         }
                     }
                 state.peers.isEmpty() ->

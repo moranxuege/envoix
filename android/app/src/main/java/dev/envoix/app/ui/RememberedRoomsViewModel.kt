@@ -1,10 +1,14 @@
 package dev.envoix.app.ui
 
 import android.app.Application
+import androidx.annotation.StringRes
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import dev.envoix.app.R
 import dev.envoix.app.RememberedPeerStore
 import dev.envoix.app.RememberedPeerSummary
+import dev.envoix.app.ffi.FfiApplicationErrorCode
+import dev.envoix.app.ffi.FfiApplicationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +24,7 @@ internal data class RememberedRoomsUiState(
     val connections: Map<String, RememberedRoomConnectionState> = emptyMap(),
     val transfers: Map<String, RememberedRoomTransferState> = emptyMap(),
     val loading: Boolean = true,
+    @StringRes val storageIssue: Int? = null,
     val error: String? = null,
 )
 
@@ -139,7 +144,16 @@ internal class RememberedRoomsViewModel(
         }
     }
 
-    fun refreshOutbox() = transferCoordinator.refreshOutbox()
+    fun refreshOutbox() {
+        transferCoordinator.refreshOutbox()
+        if (mutableUiState.value.storageIssue != null) retryStorage()
+    }
+
+    fun retryStorage() {
+        mutableUiState.update { it.copy(loading = true) }
+        // Notify the connection manager too so a recovered queue can resume.
+        store.requestRefresh()
+    }
 
     fun retryOutbox(id: String) = transferCoordinator.retryOutbox(id)
 
@@ -166,14 +180,18 @@ internal class RememberedRoomsViewModel(
                     state.copy(
                         peers = peers,
                         loading = false,
+                        storageIssue = null,
                         error = null,
                     )
                 },
                 onFailure = { error ->
-                    state.copy(
-                        loading = false,
-                        error = error.message ?: "Saved rooms could not be loaded.",
-                    )
+                    val issue =
+                        when ((error as? FfiApplicationException.Failed)?.code) {
+                            FfiApplicationErrorCode.UNSUPPORTED_PERSISTENT_STATE -> R.string.saved_devices_incompatible
+                            FfiApplicationErrorCode.STATE_ALREADY_OWNED -> R.string.saved_devices_busy
+                            else -> R.string.saved_devices_unavailable
+                        }
+                    state.copy(loading = false, storageIssue = issue, error = null)
                 },
             )
         }

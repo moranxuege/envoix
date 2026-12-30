@@ -404,6 +404,7 @@ class MainActivity : ComponentActivity() {
                         WorkflowScreen.Rooms ->
                             RememberedRoomsScreen(
                                 state = rememberedRooms,
+                                onRetryStorage = rememberedRoomsVm::retryStorage,
                                 onBack = workflowVm::navigateBack,
                                 onOpenRoom = workflowVm::openRememberedRoom,
                                 onDismissError = rememberedRoomsVm::clearError,

@@ -328,6 +328,9 @@
     <string name="remembered_outbox_summary">%1$s · %2$d · %3$s</string>
     <string name="remembered_room_name">Room name</string>
     <string name="remembered_rooms_unavailable">Rooms unavailable</string>
+    <string name="saved_devices_incompatible">This version cannot read your saved devices. Your data is unchanged. You can still use a temporary room.</string>
+    <string name="saved_devices_busy">Saved devices are in use. Try again when the other session closes.</string>
+    <string name="saved_devices_unavailable">Could not open saved devices. You can retry or use a temporary room.</string>
     <string name="remembered_connection_offline">Offline</string>
     <string name="remembered_connection_waiting">Waiting for device</string>
     <string name="remembered_connection_connecting">Connecting…</string>

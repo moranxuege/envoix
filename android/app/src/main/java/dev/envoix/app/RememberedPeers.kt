@@ -54,8 +54,17 @@ internal data class LoadedRememberedPeer(
  * the protected credential bytes and transient in-process session leases.
  */
 internal class RememberedPeerStore private constructor(
-    private val engine: FfiApplicationEngine,
+    openEngine: () -> FfiApplicationEngine,
 ) : Closeable {
+    // A failed initializer stays retryable. Never replace an unavailable
+    // persistent store with a temporary one or reopen a closed owner.
+    private val owner = lazy(openEngine)
+    private var closed = false
+    private val engine: FfiApplicationEngine
+        get() {
+            check(!closed) { "Saved device storage is closed" }
+            return owner.value
+        }
     private val activeRelationships = mutableSetOf<String>()
     private val mutableChanges =
         MutableSharedFlow<Unit>(
@@ -190,7 +199,16 @@ internal class RememberedPeerStore private constructor(
         activeRelationships.remove(relationshipId)
     }
 
-    override fun close() = engine.close()
+    fun requestRefresh() {
+        mutableChanges.tryEmit(Unit)
+    }
+
+    @Synchronized
+    override fun close() {
+        if (closed) return
+        closed = true
+        if (owner.isInitialized()) owner.value.close()
+    }
 
     companion object {
         private const val ENGINE_DIRECTORY = "application-engine-v2"
@@ -209,17 +227,16 @@ internal class RememberedPeerStore private constructor(
             stateDirectory: File,
             vaultDirectory: File,
             keyAlias: String,
-        ): RememberedPeerStore = open(stateDirectory, AndroidApplicationVault(vaultDirectory, keyAlias))
+        ): RememberedPeerStore = persistentOwner(stateDirectory, AndroidApplicationVault(vaultDirectory, keyAlias)).also { it.engine }
 
-        private fun open(
+        internal fun persistentOwner(
             stateDirectory: File,
             vault: FfiApplicationVault,
-        ): RememberedPeerStore {
-            validateApplicationBinding(envoixCoreInfo(), envoixApplicationBindingInfo())
-            return RememberedPeerStore(
-                FfiApplicationEngine.openPersistent(stateDirectory.absolutePath, vault),
-            )
-        }
+        ): RememberedPeerStore =
+            RememberedPeerStore {
+                validateApplicationBinding(envoixCoreInfo(), envoixApplicationBindingInfo())
+                FfiApplicationEngine.openPersistent(stateDirectory.absolutePath, vault)
+            }
 
         private fun openForApplication(context: Context): RememberedPeerStore {
             val stateDirectory = File(context.noBackupFilesDir, ENGINE_DIRECTORY)
@@ -230,7 +247,7 @@ internal class RememberedPeerStore private constructor(
                     "Android Relationship v1 state was retained but is not imported; re-pair for v0.3",
                 )
             }
-            return open(
+            return persistentOwner(
                 stateDirectory = stateDirectory,
                 vault =
                     AndroidApplicationVault(

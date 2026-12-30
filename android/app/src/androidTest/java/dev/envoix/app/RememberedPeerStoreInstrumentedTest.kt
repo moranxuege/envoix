@@ -197,6 +197,50 @@ class RememberedPeerStoreInstrumentedTest {
     }
 
     @Test
+    fun retryingOwnerWaitsForTheStoreAndPreservesItsExistingPairing() {
+        val environment = TestEnvironment(context)
+        try {
+            val retrying = environment.retryingOwner()
+            val relationship =
+                environment.open().use { first ->
+                    val pending = first.prepare("Existing peer", "udp://broker.example:8555", "")
+                    assertTrue(first.create(pending, opaqueCredential(7), 4))
+                    assertApplicationError(FfiApplicationErrorCode.STATE_ALREADY_OWNED) { retrying.peers() }
+                    pending.relationshipId
+                }
+            retrying.use {
+                assertEquals(relationship, it.peers().single().relationshipId)
+                assertEquals(4L, it.peers().single().generation)
+                assertApplicationError(FfiApplicationErrorCode.STATE_ALREADY_OWNED) { environment.open().close() }
+            }
+            assertThrows(IllegalStateException::class.java) { retrying.peers() }
+            environment.open().use { assertEquals(relationship, it.peers().single().relationshipId) }
+        } finally {
+            environment.cleanup()
+        }
+    }
+
+    @Test
+    fun closingAnUnavailableOwnerDoesNotOpenOrReplaceLegacyData() {
+        val environment = TestEnvironment(context)
+        try {
+            val root = environment.stateDirectory.apply { mkdirs() }
+            val legacy = root.resolve("engine-state-v1.json")
+            legacy.writeText("legacy marker")
+            environment.retryingOwner().close()
+            environment.retryingOwner().use { store ->
+                repeat(2) {
+                    assertApplicationError(FfiApplicationErrorCode.UNSUPPORTED_PERSISTENT_STATE) { store.peers() }
+                }
+            }
+            assertEquals("legacy marker", legacy.readText())
+            assertFalse(root.resolve("engine-state-v2.json").exists())
+        } finally {
+            environment.cleanup()
+        }
+    }
+
+    @Test
     fun vaultRejectsUnsafeReferencesAndOversizedValuesBeforeCryptography() {
         val environment = TestEnvironment(context)
         val vault = AndroidApplicationVault(environment.vaultDirectory, environment.keyAlias)
@@ -246,6 +290,9 @@ private class TestEnvironment(
     val keyAlias = "dev.envoix.application-vault.test.${UUID.randomUUID()}"
 
     fun open(): RememberedPeerStore = RememberedPeerStore.openForTesting(stateDirectory, vaultDirectory, keyAlias)
+
+    fun retryingOwner(): RememberedPeerStore =
+        RememberedPeerStore.persistentOwner(stateDirectory, AndroidApplicationVault(vaultDirectory, keyAlias))
 
     fun credentialFiles(): List<File> = vaultDirectory.listFiles()?.filter { it.isFile && it.extension == "bin" }.orEmpty()
 

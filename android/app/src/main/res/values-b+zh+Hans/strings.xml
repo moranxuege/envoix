@@ -311,6 +311,9 @@
     <string name="remembered_outbox_summary">%1$s · %2$d 项 · %3$s</string>
     <string name="remembered_room_name">房间名称</string>
     <string name="remembered_rooms_unavailable">房间不可用</string>
+    <string name="saved_devices_incompatible">当前版本无法读取已保存的设备。原数据已保留，你仍可使用临时房间。</string>
+    <string name="saved_devices_busy">已保存的设备正被其他会话使用。请在会话结束后重试。</string>
+    <string name="saved_devices_unavailable">暂时无法读取已保存的设备。你可以重试或使用临时房间。</string>
     <string name="remembered_connection_offline">离线</string>
     <string name="remembered_connection_waiting">正在等待设备</string>
     <string name="remembered_connection_connecting">正在连接…</string>
