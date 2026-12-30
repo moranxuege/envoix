@@ -374,12 +374,24 @@ impl FfiTransferJobV2 {
     pub async fn cancel_job(&self) -> Result<FfiTransferJobSnapshotV2, EnvoixError> {
         on_ffi_runtime(async {
             let mut job = self.job.lock().await;
-            if job.lifecycle() != JobLifecycle::Canceled {
-                let mut draft = job.clone();
-                draft.cancel().map_err(op_err)?;
-                self.commit_draft(&mut job, draft).await?;
-            }
+            self.store
+                .cancel_saved_job(&mut job)
+                .await
+                .map_err(op_err)?;
             Ok(snapshot(&job))
+        })
+        .await
+    }
+
+    /// Freeze the selection for an offline outbox. True means every payload
+    /// is backed by the store snapshot and original file grants can end.
+    pub async fn seal_for_outbox(&self) -> Result<bool, EnvoixError> {
+        on_ffi_runtime(async {
+            let mut job = self.job.lock().await;
+            self.store
+                .seal_saved_for_outbox(&mut job)
+                .await
+                .map_err(op_err)
         })
         .await
     }
@@ -911,6 +923,8 @@ mod tests {
             let blocked = store.join(format!(".job-{}.tmp", before.job_id));
             std::fs::create_dir(&blocked).unwrap();
             assert!(job.seal_for_send().await.is_err());
+            assert!(job.seal_for_outbox().await.is_err());
+            assert!(!store.join(format!("job-{}.cache", before.job_id)).exists());
             assert!(job.clone_sealed_job().await.is_err());
             assert_eq!(job.snapshot().await, before);
             assert!(job.cancel_job().await.is_err());
@@ -1111,6 +1125,59 @@ mod tests {
             );
         });
         assert_eq!(std::fs::read(&source).unwrap(), b"payload");
+    }
+
+    #[test]
+    fn offline_handle_reuses_its_copy_after_restore_and_cleans_it_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = dir.path().join("jobs");
+        let file = dir.path().join("source.txt");
+        std::fs::write(&file, b"frozen").unwrap();
+        crate::ffi_runtime().block_on(async {
+            let directory = store.to_string_lossy().into_owned();
+            let job = create_transfer_job_v2(directory.clone(), FfiCompressionPolicyV2::Smart)
+                .await
+                .unwrap();
+            let selection = job
+                .add_local_paths(vec![file.to_string_lossy().into_owned()])
+                .await
+                .unwrap();
+            assert!(job.seal_for_outbox().await.unwrap());
+            let offer = job.seal_for_send().await.unwrap();
+            let cache = store.join(format!("job-{}.cache", selection.job_id));
+            assert!(cache.is_dir());
+            drop(job);
+            std::fs::write(&file, b"new contents").unwrap();
+
+            let restored = restore_transfer_job_v2(directory, selection.job_id.clone())
+                .await
+                .unwrap();
+            assert!(restored.seal_for_outbox().await.unwrap());
+            assert_eq!(restored.seal_for_send().await.unwrap(), offer);
+            let sealed = restored.clone_sealed_job().await.unwrap();
+            let source = sealed.source_for_sealed_entry(0).unwrap();
+            use tokio::io::AsyncReadExt as _;
+            let mut bytes = Vec::new();
+            source
+                .open()
+                .await
+                .unwrap()
+                .read_to_end(&mut bytes)
+                .await
+                .unwrap();
+            assert_eq!(bytes, b"frozen");
+
+            let blocked = store.join(format!(".job-{}.tmp", selection.job_id));
+            std::fs::create_dir(&blocked).unwrap();
+            assert!(restored.cancel_job().await.is_err());
+            assert!(cache.is_dir());
+            source.hash().await.unwrap();
+            std::fs::remove_dir(blocked).unwrap();
+            restored.cancel_job().await.unwrap();
+            assert!(!cache.exists());
+            assert!(restored.seal_for_outbox().await.is_err());
+            assert_eq!(std::fs::read(file).unwrap(), b"new contents");
+        });
     }
 
     #[test]

@@ -19,74 +19,112 @@ struct TransferCacheSummary: Equatable {
     }
 }
 
+/// Sample the queue once so removing an entry cannot separate a job from
+/// its source protection. An unreadable queue aborts the entire operation.
+struct TransferCacheOwners: Sendable {
+    let drafts: Set<UUID>
+    let jobs: Set<String>
+    let activities: Set<String>
+
+    init(
+        outbox: RememberedRoomOutboxStore,
+        localDraftIDs: [UUID?] = [],
+        localJobIDs: Set<String> = [],
+        activityIDs: Set<String> = []
+    ) throws {
+        let entries = try outbox.entries()
+        drafts = Set(entries.compactMap(\.shareDraftID)).union(localDraftIDs.compactMap { $0 })
+        jobs = Set(entries.map(\.jobID)).union(localJobIDs)
+        activities = activityIDs
+    }
+}
+
 struct TransferCacheStore {
     private let fileManager: FileManager
     private let receiveStagingRoot: URL
+    private let jobsRoot: URL
     private let includeSharedDrafts: Bool
 
     init(
         fileManager: FileManager = .default,
         applicationSupportDirectory: URL? = nil,
         includeSharedDrafts: Bool = true
-    ) {
+    ) throws {
         self.fileManager = fileManager
         self.includeSharedDrafts = includeSharedDrafts
-        let supportDirectory = applicationSupportDirectory
+        guard let supportDirectory = applicationSupportDirectory
             ?? fileManager.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? fileManager.temporaryDirectory
+        else { throw ShareDraftStoreError.applicationSupportUnavailable }
         receiveStagingRoot = supportDirectory
             .appendingPathComponent("envoix/receive-staging", isDirectory: true)
+        jobsRoot = Self.manifestRoot(in: supportDirectory)
+            .appendingPathComponent("jobs", isDirectory: true)
     }
 
-    func reconcile(
-        protectingDraftIDs: Set<UUID>,
-        protectingActivityIDs: Set<String>,
-        createdBefore: Date
-    ) throws {
-        try cleanReceiveStaging(
-            protectingActivityIDs: protectingActivityIDs,
-            createdBefore: createdBefore
-        )
+    static func manifestRoot(in support: URL) -> URL {
+        support.appendingPathComponent("envoix/manifest-v2", isDirectory: true)
+    }
+
+    /// A process may exit between saving a snapshot and publishing its queue
+    /// entry. Restrict launch recovery to sending, leaving incoming data alone.
+    func reconcileSources(protecting owners: TransferCacheOwners, createdBefore: Date) throws {
+        try cleanSnapshots(protecting: owners.jobs, createdBefore: createdBefore)
         if includeSharedDrafts {
             try ShareDraftStore.live(fileManager: fileManager).reconcileCache(
-                protectingDraftIDs: protectingDraftIDs,
-                protectingActivityIDs: protectingActivityIDs,
+                protectingDraftIDs: owners.drafts,
+                protectingActivityIDs: owners.activities,
                 createdBefore: createdBefore
             )
         }
     }
 
-    func cleanUnprotected(
-        protectingDraftIDs: Set<UUID>,
-        protectingActivityIDs: Set<String>,
-        createdBefore: Date
-    ) throws {
-        try cleanReceiveStaging(
-            protectingActivityIDs: protectingActivityIDs,
-            createdBefore: createdBefore
-        )
+    func cleanUnprotected(protecting owners: TransferCacheOwners, createdBefore: Date) throws {
+        try cleanReceiveStaging(protectingActivityIDs: owners.activities, createdBefore: createdBefore)
+        try cleanSnapshots(protecting: owners.jobs, createdBefore: createdBefore)
         if includeSharedDrafts {
             try ShareDraftStore.live(fileManager: fileManager).cleanUnprotected(
-                protectingDraftIDs: protectingDraftIDs,
-                protectingActivityIDs: protectingActivityIDs,
+                protectingDraftIDs: owners.drafts,
+                protectingActivityIDs: owners.activities,
                 createdBefore: createdBefore
             )
         }
     }
 
-    func summary(
-        protectingDraftIDs: Set<UUID>,
-        protectingActivityIDs: Set<String>
-    ) throws -> TransferCacheSummary {
-        var summary = receiveStagingSummary(protectingActivityIDs: protectingActivityIDs)
+    func summary(protecting owners: TransferCacheOwners) throws -> TransferCacheSummary {
+        var summary = receiveStagingSummary(protectingActivityIDs: owners.activities)
+        for (id, url) in try snapshotDirectories() {
+            let bytes = directoryByteCount(url)
+            summary.include(total: bytes, protected: owners.jobs.contains(id) ? bytes : 0)
+        }
         if includeSharedDrafts {
             let share = try ShareDraftStore.live(fileManager: fileManager).cacheSummary(
-                protectingDraftIDs: protectingDraftIDs,
-                protectingActivityIDs: protectingActivityIDs
+                protectingDraftIDs: owners.drafts,
+                protectingActivityIDs: owners.activities
             )
             summary.include(total: share.totalBytes, protected: share.protectedBytes)
         }
         return summary
+    }
+
+    private func cleanSnapshots(protecting jobIDs: Set<String>, createdBefore: Date) throws {
+        for (id, url) in try snapshotDirectories() where !jobIDs.contains(id) {
+            guard let date = try? url.resourceValues(forKeys: [.creationDateKey]).creationDate,
+                  date < createdBefore else { continue }
+            try fileManager.removeItem(at: url)
+        }
+    }
+
+    private func snapshotDirectories() throws -> [(String, URL)] {
+        guard fileManager.fileExists(atPath: jobsRoot.path) else { return [] }
+        let prefix = "job-"
+        let suffix = ".cache"
+        return try directories(in: jobsRoot).compactMap { url in
+            let name = url.lastPathComponent
+            guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { return nil }
+            let id = String(name.dropFirst(prefix.count).dropLast(suffix.count))
+            guard RememberedRoomOutboxStore.validJobID(id) else { return nil }
+            return (id, url)
+        }
     }
 
     private func cleanReceiveStaging(
@@ -94,7 +132,7 @@ struct TransferCacheStore {
         createdBefore: Date
     ) throws {
         guard fileManager.fileExists(atPath: receiveStagingRoot.path) else { return }
-        for directory in try stagingDirectories() {
+        for directory in try directories(in: receiveStagingRoot) {
             guard !protectingActivityIDs.contains(directory.lastPathComponent) else { continue }
             let creationDate = try? directory.resourceValues(forKeys: [.creationDateKey]).creationDate
             guard let creationDate, creationDate <= createdBefore else { continue }
@@ -106,7 +144,7 @@ struct TransferCacheStore {
         protectingActivityIDs: Set<String>
     ) -> TransferCacheSummary {
         guard fileManager.fileExists(atPath: receiveStagingRoot.path),
-              let directories = try? stagingDirectories() else { return TransferCacheSummary() }
+              let directories = try? directories(in: receiveStagingRoot) else { return TransferCacheSummary() }
         var summary = TransferCacheSummary()
         for directory in directories {
             let bytes = directoryByteCount(directory)
@@ -118,14 +156,16 @@ struct TransferCacheStore {
         return summary
     }
 
-    private func stagingDirectories() throws -> [URL] {
-        try fileManager.contentsOfDirectory(
-            at: receiveStagingRoot,
+    private func directories(in root: URL) throws -> [URL] {
+        let rootValues = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+        guard rootValues.isDirectory == true, rootValues.isSymbolicLink == false else { return [] }
+        return try fileManager.contentsOfDirectory(
+            at: root,
             includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
             options: [.skipsHiddenFiles]
         ).filter { url in
             let values = try? url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-            return values?.isDirectory == true && values?.isSymbolicLink != true
+            return values?.isDirectory == true && values?.isSymbolicLink == false
         }
     }
 

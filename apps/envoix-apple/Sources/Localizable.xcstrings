@@ -2033,6 +2033,18 @@
         "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已准备文件" } }
       }
     },
+    "remembered_room.outbox.original_required" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "Keep the original files in place and unchanged." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "发送前请勿移动、修改或删除原文件。" } }
+      }
+    },
+    "remembered_room.outbox.stored_copy" : {
+      "localizations" : {
+        "en" : { "stringUnit" : { "state" : "translated", "value" : "A copy is saved with this transfer." } },
+        "zh-Hans" : { "stringUnit" : { "state" : "translated", "value" : "已为此任务保存副本。" } }
+      }
+    },
     "remembered_room.outbox.queued_until" : {
       "localizations" : {
         "en" : { "stringUnit" : { "state" : "translated", "value" : "Queued until %@" } },

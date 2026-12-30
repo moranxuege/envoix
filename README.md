@@ -186,32 +186,36 @@ Transfer. If the remembered Room is connected, the peer immediately receives
 the normal file offer; otherwise the Agent dispatches it after reconnect. A
 process restart preserves queued and in-flight state.
 
-Desktop sends use a single snapshot per task when the combined file size is
-at most 100 MiB and the shared outbox has room within its 1 GiB payload budget.
-Larger tasks, a full cache or a failed snapshot leave the entire task using
+Queued desktop sends and Apple Files selections in remembered rooms use a
+single snapshot per task when the combined file size is at most 100 MiB
+and the outbox has room within its 1 GiB payload budget per job store.
+Larger tasks, a full cache or a failed copy leave the entire task using
 original file references. Keep those originals available and unchanged.
-Delivery, rejection and cancellation release snapshots. Queued, paused and
-retryable sends expire seven days after enqueue, measured from the sealed job
-file's modification time. Envoix checks on startup, hourly while running and
-before dispatch. Active transfers are exempt. No cleanup process runs after
-quit. Expired pending sends appear as canceled. Expired retryable failures
-are removed.
+Delivery, rejection and cancellation release desktop snapshots. Queued,
+paused and retryable desktop sends expire seven days after enqueue,
+measured from the sealed job file's modification time. Envoix checks on
+startup, hourly while running and before dispatch. Active transfers are
+exempt. No cleanup process runs after quit. Expired pending sends appear
+as canceled. Expired retryable failures are removed.
 
 The Apple and Android remembered-room queues show the local removal time.
 Waiting entries and those needing attention expire seven days after they
 were first queued. A retry keeps the same deadline. An offer or transfer
 already in progress can finish. After a full exit the next launch handles
 overdue entries. Cleanup keeps the original files and any private copies
-still owned by another transfer. This queue uses the platform's source
-access or staging mechanism, independently of the desktop snapshot budget.
+still owned by another transfer.
+
+The Apple queue shows whether a task has a copy or still needs the
+originals. A snapshot needs no bookmarks. Photos, clipboard and Share
+extension imports already have a private copy. They stay in their own
+staging area and skip the snapshot pass. The 24-hour draft cleanup applies
+to unclaimed imports. A queued copy stays available until its last transfer
+releases it. At launch the app reclaims abandoned drafts and snapshots after
+checking the queue. If the queue cannot be read, manual cache cleanup stops.
+
 Android reads each source through its temporary picker grant and resumes
 from the staged copy. It requests a persistent grant only for a custom
-destination folder.
-
-On Apple platforms the 24-hour draft cleanup applies to unclaimed imports.
-A queued Photos or Share extension copy stays available until its last
-transfer releases it. At launch the app reclaims abandoned claims after
-checking the queue. If the queue cannot be read, manual cache cleanup stops.
+destination folder. Provider staging is separate from the snapshot budget.
 
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the

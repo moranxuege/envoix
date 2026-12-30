@@ -42,7 +42,7 @@ pub use web_share::*;
 #[cfg(feature = "android-jni")]
 mod android_jni;
 
-const ENVOIX_FFI_API_VERSION: u32 = 31;
+const ENVOIX_FFI_API_VERSION: u32 = 32;
 
 static FFI_RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
 static CREATED_INVITATIONS: OnceLock<Mutex<HashMap<(String, TransferRole), PeerSource>>> =
@@ -534,6 +534,7 @@ pub fn envoix_core_info() -> FfiCoreInfo {
         core_version: env!("CARGO_PKG_VERSION").to_string(),
         capabilities: vec![
             "canonical_transfer_job_v2".into(),
+            "outbox_snapshot_v1".into(),
             "foreground_web_share_v1".into(),
             "typed_staged_provider_job_v1".into(),
             "manifest_v2_session".into(),

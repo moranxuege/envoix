@@ -6,7 +6,7 @@ Status: normative for M5 and later platform migrations.
 
 The native library exposes two independent versions:
 
-- UniFFI API `31` identifies the complete native symbol/type surface.
+- UniFFI API `32` identifies the complete native symbol/type surface.
 - application binding `1` projects application contract `6`.
 
 Callers must check both `envoixCoreInfo()` and
@@ -124,6 +124,16 @@ open the persistent constructor. It accepts typed event envelopes, returns
 immutable typed snapshots, and decides typed commands against that snapshot.
 The returned effect is the only work a live platform adapter may execute.
 Replaying a snapshot or event never executes an effect.
+
+FFI API 32 adds `outbox_snapshot_v1` and the asynchronous
+`FfiTransferJobV2.sealForOutbox()` method. Use it only when queueing a
+prepared filesystem selection. A true return means all payload files use
+a private snapshot. False means the caller must retain its original file
+access or existing staging. One job store admits up to 1 GiB of snapshots,
+with a 100 MiB limit on each complete selection. A repeated seal preserves
+the original decision. Persist the queue record only after this call
+succeeds. A successful cancellation releases that job's snapshot.
+Immediate sends continue to use `sealForSend()`.
 
 The binding intentionally uses sorted record arrays instead of foreign maps so
 Swift and Kotlin receive identical ordering. Bulk file bytes, endpoint details,

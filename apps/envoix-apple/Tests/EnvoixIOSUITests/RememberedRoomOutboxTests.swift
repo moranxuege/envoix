@@ -159,6 +159,113 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertEqual(try store.entries().count, 1)
     }
 
+    @MainActor
+    private func queue(
+        _ urls: [URL],
+        using sender: TransferViewModel,
+        in outbox: RememberedRoomOutboxStore,
+        access: ShareDraftLease? = nil
+    ) async throws -> RememberedRoomOutboxEntry {
+        sender.prepareManifestSelection(selectedPaths: urls.map(\.path), sourceAccess: access)
+        let deadline = Date().addingTimeInterval(10)
+        while sender.isPreparingManifest, Date() < deadline {
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertTrue(sender.isManifestSelectionReady)
+        return try await sender.queuePreparedManifestForRememberedRoom(
+            relationshipID: "room", outbox: outbox
+        )
+    }
+
+    @MainActor
+    func testQueuedFileUsesAnIndependentCopyUntilExpiry() async throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        var now: Int64 = 10_000
+        let index = root.appendingPathComponent("outbox.json")
+        let outbox = RememberedRoomOutboxStore(fileURL: index, clockEpochMilliseconds: { now })
+        let original = root.appendingPathComponent("fixture.txt")
+        let payload = Data("original bytes".utf8)
+        try payload.write(to: original)
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        let entry = try await queue([original], using: sender, in: outbox)
+        XCTAssertFalse(entry.requiresOriginalFiles)
+        XCTAssertTrue(entry.sourcePaths.isEmpty)
+        XCTAssertTrue(entry.sourceBookmarks.isEmpty)
+        XCTAssertEqual(entry.rootNames, ["fixture.txt"])
+        XCTAssertNil(sender.preparedManifestJobID)
+        let jobs = TransferCacheStore.manifestRoot(in: root).appendingPathComponent("jobs")
+        let cache = jobs.appendingPathComponent("job-\(entry.jobID).cache")
+        let copies = try files.contentsOfDirectory(at: cache, includingPropertiesForKeys: nil)
+        XCTAssertEqual(copies.count, 1)
+        let changed = Data("new file, same path".utf8)
+        try changed.write(to: original, options: .atomic)
+        XCTAssertEqual(try Data(contentsOf: XCTUnwrap(copies.first)), payload)
+
+        let restored = RememberedRoomOutboxStore(fileURL: index, clockEpochMilliseconds: { now })
+        let cacheStore = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+        let owners = try TransferCacheOwners(outbox: restored)
+        try cacheStore.cleanUnprotected(protecting: owners, createdBefore: .distantFuture)
+        XCTAssertEqual(try cacheStore.summary(protecting: owners).protectedBytes, UInt64(payload.count))
+        now = try XCTUnwrap(entry.expiryEpochMilliseconds)
+        let expired = try XCTUnwrap(restored.refreshForExpiry().expired.first)
+        try await sender.discardExpiredRoomManifestArtifacts(expired, store: restored)
+        XCTAssertFalse(files.fileExists(atPath: cache.path))
+        XCTAssertEqual(try Data(contentsOf: original), changed)
+    }
+
+    @MainActor
+    func testTaskOverLimitRetainsEveryBookmarkAndCopiesNothing() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("outbox.json"))
+        let half: UInt64 = 50 * 1024 * 1024
+        let originals = try [half, half + 1].map { size in
+            let url = root.appendingPathComponent("\(size).bin")
+            try Data().write(to: url)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.truncate(atOffset: size)
+            return url
+        }
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        let entry = try await queue(originals, using: sender, in: outbox)
+        XCTAssertTrue(entry.requiresOriginalFiles)
+        XCTAssertEqual(entry.sourcePaths.count, originals.count)
+        XCTAssertEqual(entry.sourceBookmarks.count, originals.count)
+        XCTAssertEqual(entry.totalBytes, half * 2 + 1)
+        let cacheStore = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+        XCTAssertEqual(try cacheStore.summary(protecting: TransferCacheOwners(outbox: outbox)).totalBytes, 0)
+        _ = try outbox.remove(id: entry.id)
+        try await sender.discardQueuedRoomManifestArtifacts(entry)
+        XCTAssertTrue(originals.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
+    }
+
+    @MainActor
+    func testQueuedPhotoReusesItsClaimedDraftWithoutAnotherSnapshot() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("outbox.json"))
+        let drafts = ShareDraftStore(rootDirectory: root.appendingPathComponent("drafts"))
+        let photo = try drafts.stage(
+            data: Data([1]), contentTypeIdentifier: "public.jpeg", mediaKind: .image,
+            preferredFileName: "photo.jpg"
+        )
+        let id = photo.descriptor.id
+        try drafts.claim(id: id)
+        let entry = try await queue(
+            photo.fileURLs, using: TransferViewModel(applicationSupportDirectory: root),
+            in: outbox, access: ShareDraftLease(id: id, store: drafts)
+        )
+        XCTAssertEqual(entry.shareDraftID, id)
+        XCTAssertFalse(entry.requiresOriginalFiles)
+        XCTAssertEqual(entry.sourcePaths, photo.fileURLs.map(\.path))
+        XCTAssertTrue(entry.sourceBookmarks.isEmpty)
+        let cacheStore = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+        XCTAssertEqual(try cacheStore.summary(protecting: TransferCacheOwners(outbox: outbox)).totalBytes, 0)
+    }
+
     func testSevenDaysSinceCreationCannotBeExtendedByRetryOrLateDispatch() throws {
         let root = temporaryDirectory()
         defer { try? FileManager.default.removeItem(at: root) }
@@ -229,7 +336,7 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertEqual(try drafts.pending()?.descriptor.id, next.descriptor.id)
         XCTAssertEqual(try outbox.entries().map(\.id), [entry.id])
         let local = UUID()
-        let protected = try outbox.protectedShareDraftIDs(including: [local, nil])
+        let protected = try TransferCacheOwners(outbox: outbox, localDraftIDs: [local, nil]).drafts
         XCTAssertEqual(protected, [id, local])
         try drafts.reconcileCache(protectingDraftIDs: protected, protectingActivityIDs: [])
         let payload = try XCTUnwrap(drafts.load(id: id).fileURLs.first)
@@ -243,7 +350,7 @@ final class RememberedRoomOutboxTests: XCTestCase {
         now = Date(timeIntervalSince1970: TimeInterval(expiry) / 1_000)
         XCTAssertEqual(try outbox.refreshForExpiry().expired.map(\.id), [entry.id])
         try drafts.reconcileCache(
-            protectingDraftIDs: outbox.protectedShareDraftIDs(),
+            protectingDraftIDs: TransferCacheOwners(outbox: outbox).drafts,
             protectingActivityIDs: []
         )
         XCTAssertFalse(FileManager.default.fileExists(atPath: payload.path))
@@ -254,7 +361,7 @@ final class RememberedRoomOutboxTests: XCTestCase {
         defer { try? FileManager.default.removeItem(at: root) }
         let index = root.appendingPathComponent("outbox.json")
         let outbox = RememberedRoomOutboxStore(fileURL: index)
-        XCTAssertTrue(try outbox.protectedShareDraftIDs().isEmpty)
+        XCTAssertTrue(try TransferCacheOwners(outbox: outbox).drafts.isEmpty)
         let drafts = ShareDraftStore(rootDirectory: root.appendingPathComponent("drafts"))
         let photo = try drafts.stage(
             data: Data([1]), contentTypeIdentifier: "public.jpeg", mediaKind: .image,
@@ -263,7 +370,7 @@ final class RememberedRoomOutboxTests: XCTestCase {
         try drafts.claim(id: photo.descriptor.id)
         try Data("truncated".utf8).write(to: index)
         XCTAssertThrowsError(try drafts.cleanUnprotected(
-            protectingDraftIDs: outbox.protectedShareDraftIDs(),
+            protectingDraftIDs: TransferCacheOwners(outbox: outbox).drafts,
             protectingActivityIDs: []
         )) { error in
             guard case RememberedRoomOutboxError.corruptStore = error else {
@@ -345,6 +452,51 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertEqual(try store.reconcileInterruptedAttempts(), 1)
         XCTAssertEqual(try store.refreshForExpiry().expired.map(\.id), [sending.id])
         XCTAssertTrue(try store.entries().isEmpty)
+    }
+
+    func testSnapshotCleanupRequiresAnUnownedManagedDirectoryBeforeTheCutoff() throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let jobs = TransferCacheStore.manifestRoot(in: root).appendingPathComponent("jobs")
+        let outbox = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let entry = try enqueue(outbox, "a")
+        let activeID = String(repeating: "b", count: 32)
+        func cache(_ id: String, bytes: Int) throws -> URL {
+            let path = jobs.appendingPathComponent("job-\(id).cache", isDirectory: true)
+            try files.createDirectory(at: path, withIntermediateDirectories: true)
+            try Data(repeating: 1, count: bytes).write(to: path.appendingPathComponent("1"))
+            return path
+        }
+        let queued = try cache(entry.jobID, bytes: 3)
+        let active = try cache(activeID, bytes: 5)
+        let abandoned = try cache(String(repeating: "c", count: 32), bytes: 7)
+        let unrelated = try cache("not-a-job", bytes: 1)
+        let link = jobs.appendingPathComponent("job-\(String(repeating: "d", count: 32)).cache")
+        try files.createSymbolicLink(at: link, withDestinationURL: unrelated)
+        let regular = jobs.appendingPathComponent("job-\(String(repeating: "e", count: 32)).cache")
+        try Data([42]).write(to: regular)
+        let cacheStore = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
+        let owners = try TransferCacheOwners(outbox: outbox, localJobIDs: [activeID])
+        let summary = try cacheStore.summary(protecting: owners)
+        XCTAssertEqual(summary.protectedBytes, 8)
+        XCTAssertEqual(summary.removableBytes, 7)
+        try cacheStore.reconcileSources(protecting: owners, createdBefore: .distantPast)
+        XCTAssertTrue(files.fileExists(atPath: abandoned.path))
+        try cacheStore.reconcileSources(protecting: owners, createdBefore: .distantFuture)
+        XCTAssertFalse(files.fileExists(atPath: abandoned.path))
+        XCTAssertTrue(files.fileExists(atPath: queued.path))
+        XCTAssertTrue(files.fileExists(atPath: active.path))
+
+        _ = try outbox.remove(id: entry.id)
+        try cacheStore.cleanUnprotected(
+            protecting: TransferCacheOwners(outbox: outbox, localJobIDs: [activeID]),
+            createdBefore: .distantFuture
+        )
+        XCTAssertFalse(files.fileExists(atPath: queued.path))
+        for url in [active, unrelated, regular, link] {
+            XCTAssertTrue(files.fileExists(atPath: url.path))
+        }
     }
 
     private func enqueue(

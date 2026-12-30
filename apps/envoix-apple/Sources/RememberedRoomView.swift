@@ -176,6 +176,11 @@ struct RememberedRoomView: View {
                                 .foregroundStyle(outboxTint(entry.state))
                         }
 
+                        Text(roomText(entry.requiresOriginalFiles ? .queuedReference : .queuedCopy))
+                            .font(.caption)
+                            .foregroundStyle(Theme.muted)
+                            .fixedSize(horizontal: false, vertical: true)
+
                         if let expiry = entry.expiryEpochMilliseconds {
                             let date = Date(timeIntervalSince1970: Double(expiry) / 1_000)
                             let style = Date.FormatStyle(date: .abbreviated, time: .shortened)

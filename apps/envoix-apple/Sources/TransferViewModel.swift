@@ -409,7 +409,7 @@ final class AppModel: ObservableObject {
         }
         send.restoreActiveManifestSession(direction: .send)
         receive.restoreActiveManifestSession(direction: .receive)
-        reconcileShareDraftsAtLaunch()
+        reconcileSourcesAtLaunch()
     }
 
     var isActive: Bool {
@@ -584,31 +584,31 @@ final class AppModel: ObservableObject {
         performTransferCacheWork(clean: true)
     }
 
-    private func protectedArtifacts() throws -> (drafts: Set<UUID>, activities: Set<String>) {
-        let drafts = try RememberedRoomOutboxStore.shared.protectedShareDraftIDs(including: [
-            send.protectedShareDraftID,
-            (pendingSendSelection?.sourceAccess as? ShareDraftLease)?.id,
-        ])
+    private func protectedArtifacts() throws -> TransferCacheOwners {
         let active = activities.filter { ActivityProjectionPolicy.isPending($0.state) }
-        return (drafts, Set(active.map(\.activityId)))
+        return try TransferCacheOwners(
+            outbox: .shared,
+            localDraftIDs: [
+                send.protectedShareDraftID,
+                (pendingSendSelection?.sourceAccess as? ShareDraftLease)?.id,
+            ],
+            localJobIDs: send.protectedManifestJobIDs(),
+            activityIDs: Set(active.map(\.activityId))
+        )
     }
 
-    private func reconcileShareDraftsAtLaunch() {
+    private func reconcileSourcesAtLaunch() {
         let cutoff = Date()
         guard let owners = try? protectedArtifacts() else { return }
         Task.detached(priority: .utility) {
-            try? ShareDraftStore.live().reconcileCache(
-                protectingDraftIDs: owners.drafts,
-                protectingActivityIDs: owners.activities,
-                createdBefore: cutoff
-            )
+            try? TransferCacheStore().reconcileSources(protecting: owners, createdBefore: cutoff)
         }
     }
 
     private func performTransferCacheWork(clean: Bool) {
         guard !isCleaningTransferCache else { return }
         let cutoff = Date()
-        let owners: (drafts: Set<UUID>, activities: Set<String>)
+        let owners: TransferCacheOwners
         do {
             owners = try protectedArtifacts()
         } catch {
@@ -619,18 +619,11 @@ final class AppModel: ObservableObject {
         transferCacheError = nil
         Task.detached {
             do {
-                let store = TransferCacheStore()
+                let store = try TransferCacheStore()
                 if clean {
-                    try store.cleanUnprotected(
-                        protectingDraftIDs: owners.drafts,
-                        protectingActivityIDs: owners.activities,
-                        createdBefore: cutoff
-                    )
+                    try store.cleanUnprotected(protecting: owners, createdBefore: cutoff)
                 }
-                let summary = try store.summary(
-                    protectingDraftIDs: owners.drafts,
-                    protectingActivityIDs: owners.activities
-                )
+                let summary = try store.summary(protecting: owners)
                 await MainActor.run {
                     self.transferCacheSummary = summary
                     self.isCleaningTransferCache = false
@@ -749,12 +742,15 @@ final class TransferViewModel: ObservableObject {
     // A browser sheet owns only this unique temporary tree. In-flight
     // preparation holds the model until its final write has completed.
     let browserShareRoot: URL?
+    private let applicationSupportDirectory: URL?
 
     init(
         rememberedStore: RememberedPeerStoring = RememberedPeerStore.shared,
-        browserShareOnly: Bool = false
+        browserShareOnly: Bool = false,
+        applicationSupportDirectory: URL? = nil
     ) {
         self.rememberedStore = rememberedStore
+        self.applicationSupportDirectory = applicationSupportDirectory
         browserShareRoot = browserShareOnly ? BrowserShareWorkspace.makeRoot() : nil
     }
 
@@ -1335,31 +1331,40 @@ final class TransferViewModel: ObservableObject {
         relationshipID: String,
         outbox: RememberedRoomOutboxStore = .shared
     ) async throws -> RememberedRoomOutboxEntry {
-        guard activeSend == nil, activeReceive == nil,
+        guard browserShareRoot == nil, activeSend == nil, activeReceive == nil,
               isManifestSelectionReady,
               let preparedSelection else {
             throw RuntimeSettingsError("Finish preparing the selected files before queueing them.")
         }
+        let expected = operationID
         let shareDraftID = (preparedSelection.sourceAccess as? ShareDraftLease)?.id
+        let sourcePaths: [String]
         let sourceBookmarks: [Data]
-        if shareDraftID == nil {
-            sourceBookmarks = try preparedSelection.sourcePaths.map {
+        if shareDraftID != nil {
+            // Photos, Share extensions and clipboard imports already own a copy.
+            _ = try await preparedSelection.job.sealForSend()
+            sourcePaths = preparedSelection.sourcePaths
+            sourceBookmarks = []
+        } else if try await preparedSelection.job.sealForOutbox() {
+            sourcePaths = []
+            sourceBookmarks = []
+        } else {
+            sourcePaths = preparedSelection.sourcePaths
+            sourceBookmarks = try sourcePaths.map {
                 try makeSecurityScopedFolderBookmark(for: URL(fileURLWithPath: $0))
             }
-        } else {
-            sourceBookmarks = []
         }
-        var snapshot = await preparedSelection.job.snapshot()
-        if snapshot.state != .sealed {
-            _ = try await preparedSelection.job.sealForSend()
-            snapshot = await preparedSelection.job.snapshot()
-        }
+        let snapshot = await preparedSelection.job.snapshot()
         let summary = snapshot.inventory
         let roots = await preparedSelection.job.listRoots()
+        // A different picker or cancellation can win while files are copied.
+        try Task.checkCancellation()
+        guard expected == operationID, self.preparedManifestJobID == preparedSelection.jobID,
+              snapshot.state == .sealed else { throw CancellationError() }
         let entry = try outbox.enqueue(
             relationshipID: relationshipID,
             jobID: preparedSelection.jobID,
-            sourcePaths: preparedSelection.sourcePaths,
+            sourcePaths: sourcePaths,
             sourceBookmarks: sourceBookmarks,
             shareDraftID: shareDraftID,
             rootNames: roots.prefix(3).map(\.name),
@@ -1428,16 +1433,19 @@ final class TransferViewModel: ObservableObject {
         return activityID
     }
 
+    fileprivate func protectedManifestJobIDs() throws -> Set<String> {
+        let stored = try storedManifestSession(direction: .send)
+        return Set([nativeSendOperationJobID, activeSend?.jobID, preparedManifestJobID, stored?.jobID]
+            .compactMap { $0 })
+    }
+
     /// Queue expiry releases just one owner. A failed or paused transfer can
     /// still have a separate retry session, as can a draft loaded by a picker.
     func discardExpiredRoomManifestArtifacts(
         _ entry: RememberedRoomOutboxEntry,
         store: RememberedRoomOutboxStore
     ) async throws {
-        guard nativeSendOperationJobID != entry.jobID,
-              activeSend?.jobID != entry.jobID,
-              preparedManifestJobID != entry.jobID,
-              try storedManifestSession(direction: .send)?.jobID != entry.jobID else { return }
+        guard try !protectedManifestJobIDs().contains(entry.jobID) else { return }
         let remaining = try store.entries()
         guard !remaining.contains(where: { $0.jobID == entry.jobID }) else { return }
         let preserveDraft = entry.shareDraftID.map { id in
@@ -1457,6 +1465,9 @@ final class TransferViewModel: ObservableObject {
         _ entry: RememberedRoomOutboxEntry,
         preserveDraft: Bool = false
     ) async throws {
+        guard RememberedRoomOutboxStore.validJobID(entry.jobID) else {
+            throw RememberedRoomOutboxError.invalidRecord
+        }
         guard nativeSendOperationJobID != entry.jobID else {
             throw RuntimeSettingsError(
                 "Wait for the current transfer to finish before removing its local cache."
@@ -1481,7 +1492,8 @@ final class TransferViewModel: ObservableObject {
         ) {
             _ = try? await job.cancelJob()
         }
-        for url in [sessionURL, stagingURL, jobURL]
+        let cache = jobURL.deletingPathExtension().appendingPathExtension("cache")
+        for url in [sessionURL, stagingURL, cache, jobURL]
             where FileManager.default.fileExists(atPath: url.path) {
             try FileManager.default.removeItem(at: url)
         }
@@ -2994,11 +3006,11 @@ final class TransferViewModel: ObservableObject {
 
     private func manifestRootDirectory() throws -> URL {
         if let browserShareRoot { return browserShareRoot }
-        guard let support = FileManager.default.urls(
+        guard let support = applicationSupportDirectory ?? FileManager.default.urls(
             for: .applicationSupportDirectory,
             in: .userDomainMask
         ).first else { throw RuntimeSettingsError("Application Support is unavailable.") }
-        let directory = support.appendingPathComponent("envoix/manifest-v2", isDirectory: true)
+        let directory = TransferCacheStore.manifestRoot(in: support)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return directory
     }

@@ -111,7 +111,7 @@ mod tests {
     #[test]
     fn explicit_foreground_share_leaves_the_native_draft_editable_and_revokes_on_release() {
         let info = crate::envoix_core_info();
-        assert_eq!(info.ffi_api_version, 31);
+        assert_eq!(info.ffi_api_version, crate::ENVOIX_FFI_API_VERSION);
         assert!(
             info.capabilities
                 .iter()

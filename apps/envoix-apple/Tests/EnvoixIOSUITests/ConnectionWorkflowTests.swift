@@ -858,7 +858,8 @@ final class ConnectionWorkflowTests: XCTestCase {
         let info = envoixCoreInfo()
 
         XCTAssertEqual(info.ffiApiVersion, expectedCoreFFIAPIVersion)
-        XCTAssertEqual(expectedCoreFFIAPIVersion, 31)
+        XCTAssertEqual(expectedCoreFFIAPIVersion, 32)
+        XCTAssertTrue(info.capabilities.contains(expectedOutboxSnapshotCapability))
         XCTAssertTrue(info.capabilities.contains("foreground_web_share_v1"))
         XCTAssertTrue(info.capabilities.contains(expectedWifiAwareOnlyCapability))
         XCTAssertTrue(info.capabilities.contains(expectedRoomControlCoreCapability))

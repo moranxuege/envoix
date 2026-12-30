@@ -29,6 +29,8 @@ struct RememberedRoomOutboxEntry: Codable, Equatable, Identifiable {
     let createdAtEpochMilliseconds: Int64
     var updatedAtEpochMilliseconds: Int64
 
+    var requiresOriginalFiles: Bool { shareDraftID == nil && !sourcePaths.isEmpty }
+
     static let lifetimeMilliseconds: Int64 = 7 * 24 * 60 * 60 * 1_000
     static let validCreationTimes = 0...(Int64.max - lifetimeMilliseconds)
 
@@ -102,13 +104,6 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
             try read()
                 .filter { relationshipID == nil || $0.relationshipID == relationshipID }
                 .sorted(by: Self.oldestFirst)
-        }
-    }
-
-    /// An unreadable ownership index must never be treated as an empty queue.
-    func protectedShareDraftIDs(including localIDs: [UUID?] = []) throws -> Set<UUID> {
-        try lock.withEnvoixLock {
-            try Set(read().compactMap(\.shareDraftID)).union(localIDs.compactMap { $0 })
         }
     }
 
@@ -466,7 +461,7 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
             && entry.directoryCount <= entry.itemCount
     }
 
-    private static func validJobID(_ value: String) -> Bool {
+    static func validJobID(_ value: String) -> Bool {
         value.count == 32
             && value.unicodeScalars.allSatisfy { scalar in
                 (48...57).contains(scalar.value)
