@@ -1,28 +1,19 @@
 //! A foreground-only, read-only browser share. Neither the link nor the
 //! listener belongs to the application Engine or the durable transfer queue.
 
-use std::collections::BTreeSet;
-use std::net::{IpAddr, Ipv4Addr, SocketAddrV4};
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
-use envoix_client::web_share::WebShare;
+use envoix_client::web_share::{WebShare, private_addresses};
 use tokio::task::JoinHandle;
 
 use crate::{EnvoixError, FfiTransferJobV2, ffi_runtime, op_err, spawn_on_ffi_runtime};
 
-/// Offer concrete private IPv4 addresses. Choosing one is a user action,
-/// especially on devices with both a VPN and a Wi-Fi connection.
 #[uniffi::export]
 pub fn web_share_addresses() -> Result<Vec<String>, EnvoixError> {
-    Ok(if_addrs::get_if_addrs()
+    Ok(private_addresses()
         .map_err(op_err)?
-        .into_iter()
-        .filter_map(|iface| match iface.ip() {
-            IpAddr::V4(ip) if ip.is_private() => Some(ip),
-            _ => None,
-        })
-        .collect::<BTreeSet<_>>()
         .into_iter()
         .map(|ip| ip.to_string())
         .collect())

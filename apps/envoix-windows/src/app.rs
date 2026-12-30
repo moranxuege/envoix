@@ -9,13 +9,14 @@ use envoix_client::product::{
     PairingInvitation,
 };
 
+use crate::browser_share::BrowserShareWindow;
 use crate::controller::{
     ControllerCommand, ControllerEvent, Dashboard, Operation, RuntimeController, join_request,
     offer_decision_request,
 };
 use crate::presentation::{
-    direction_text, human_bytes, transfer_eta, transfer_path_text, transfer_phase_text,
-    transfer_rate, transfer_state_text,
+    append_unique_paths, direction_text, human_bytes, path_display_name, transfer_eta,
+    transfer_path_text, transfer_phase_text, transfer_rate, transfer_state_text,
 };
 use crate::theme::{
     ACCENT, ACCENT_DARK, ACCENT_SOFT, BACKGROUND, BORDER, DANGER, DANGER_SOFT, MUTED, SUCCESS,
@@ -53,6 +54,7 @@ pub(crate) struct EnvoixWindowsApp {
     toast: Option<(String, Instant)>,
     selected_device: Option<String>,
     selected_paths: Vec<PathBuf>,
+    browser_share: Option<BrowserShareWindow>,
     show_pair: bool,
     pair_label: String,
     pairing: Option<PairingInvitation>,
@@ -94,6 +96,7 @@ impl EnvoixWindowsApp {
             toast: None,
             selected_device: None,
             selected_paths: Vec::new(),
+            browser_share: None,
             show_pair: false,
             pair_label: String::new(),
             pairing: None,
@@ -348,6 +351,13 @@ impl EnvoixWindowsApp {
                 nav_button(ui, &mut self.page, Page::Devices, "01", "设备");
                 nav_button(ui, &mut self.page, Page::Activity, "02", "传输活动");
                 nav_button(ui, &mut self.page, Page::Inbox, "03", "收件箱");
+                ui.add_space(8.0);
+                if ui
+                    .add_enabled(self.browser_share.is_none(), quiet_button("通过浏览器分享"))
+                    .clicked()
+                {
+                    self.browser_share = Some(BrowserShareWindow::new());
+                }
                 ui.add_space(18.0);
                 ui.label(RichText::new("应用").size(10.0).strong().color(MUTED));
                 ui.add_space(8.0);
@@ -394,15 +404,17 @@ impl EnvoixWindowsApp {
             .map(|dashboard| dashboard.devices.clone())
             .unwrap_or_default();
 
-        let dropped_paths = ui.input(|input| {
-            input
-                .raw
-                .dropped_files
-                .iter()
-                .filter_map(|file| file.path.clone())
-                .collect::<Vec<_>>()
-        });
-        append_unique_paths(&mut self.selected_paths, dropped_paths);
+        if self.browser_share.is_none() {
+            let dropped_paths = ui.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|file| file.path.clone())
+                    .collect::<Vec<_>>()
+            });
+            append_unique_paths(&mut self.selected_paths, dropped_paths);
+        }
 
         ui.horizontal(|ui| {
             ui.label(
@@ -483,7 +495,8 @@ impl EnvoixWindowsApp {
             });
             ui.add_space(18.0);
 
-            let hovering_files = ui.input(|input| !input.raw.hovered_files.is_empty());
+            let hovering_files = self.browser_share.is_none()
+                && ui.input(|input| !input.raw.hovered_files.is_empty());
             egui::Frame::new()
                 .fill(if hovering_files {
                     ACCENT_SOFT
@@ -526,18 +539,7 @@ impl EnvoixWindowsApp {
                                 .color(MUTED),
                         );
                         ui.add_space(10.0);
-                        ui.horizontal(|ui| {
-                            if ui.add(quiet_button("选择文件")).clicked()
-                                && let Some(paths) = rfd::FileDialog::new().pick_files()
-                            {
-                                append_unique_paths(&mut self.selected_paths, paths);
-                            }
-                            if ui.add(quiet_button("选择文件夹")).clicked()
-                                && let Some(path) = rfd::FileDialog::new().pick_folder()
-                            {
-                                append_unique_paths(&mut self.selected_paths, vec![path]);
-                            }
-                        });
+                        source_picker(ui, &mut self.selected_paths);
                     });
 
                     if !self.selected_paths.is_empty() {
@@ -1322,6 +1324,11 @@ impl eframe::App for EnvoixWindowsApp {
                     }
                 });
             });
+        if let Some(share) = &mut self.browser_share
+            && !share.show(&context, &self.controller, source_picker)
+        {
+            self.browser_share = None;
+        }
         self.render_pair_window(&context);
         self.render_join_window(&context);
         self.render_revoke_window(&context);
@@ -1745,13 +1752,6 @@ fn security_line(ui: &mut egui::Ui, icon: &str, text: &str) {
     });
 }
 
-fn path_display_name(path: &std::path::Path) -> String {
-    path.file_name()
-        .and_then(|name| name.to_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| path.display().to_string())
-}
-
 fn write_bmp(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
 
@@ -1797,12 +1797,19 @@ fn write_bmp(path: &std::path::Path, image: &egui::ColorImage) -> std::io::Resul
     std::fs::write(path, output)
 }
 
-fn append_unique_paths(target: &mut Vec<PathBuf>, paths: Vec<PathBuf>) {
-    for path in paths {
-        if !target.contains(&path) {
-            target.push(path);
+fn source_picker(ui: &mut egui::Ui, selected: &mut Vec<PathBuf>) {
+    ui.horizontal(|ui| {
+        if ui.add(quiet_button("选择文件")).clicked()
+            && let Some(paths) = rfd::FileDialog::new().pick_files()
+        {
+            append_unique_paths(selected, paths);
         }
-    }
+        if ui.add(quiet_button("选择文件夹")).clicked()
+            && let Some(path) = rfd::FileDialog::new().pick_folder()
+        {
+            append_unique_paths(selected, vec![path]);
+        }
+    });
 }
 
 fn open_in_explorer(path: PathBuf) {

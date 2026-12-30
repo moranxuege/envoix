@@ -5,13 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-web-share = ["dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:percent-encoding"]
+web-share = ["dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:if-addrs", "dep:percent-encoding"]
 
 [dependencies]
 futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+if-addrs = { workspace = true, optional = true }
 percent-encoding = { version = "2", optional = true }
 envoix-auth.workspace = true
 envoix-error.workspace = true

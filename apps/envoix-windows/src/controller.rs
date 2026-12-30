@@ -43,6 +43,7 @@ pub(crate) enum Operation {
 }
 
 pub(crate) enum ControllerCommand {
+    BrowserShare(crate::browser_share::BrowserShareRequest),
     Refresh,
     Agent {
         operation: Operation,
@@ -70,7 +71,7 @@ impl RuntimeController {
         Self::start_with(context, open_runtime)
     }
 
-    fn start_with(
+    pub(super) fn start_with(
         context: egui::Context,
         open: impl Fn() -> Result<EnvoixRuntime, String> + Send + 'static,
     ) -> Self {
@@ -126,6 +127,16 @@ fn open_runtime() -> Result<EnvoixRuntime, String> {
         })
 }
 
+fn ready_engine<'a>(
+    engine: &'a mut Option<EnvoixRuntime>,
+    open: &impl Fn() -> Result<EnvoixRuntime, String>,
+) -> Result<&'a EnvoixRuntime, String> {
+    match engine {
+        Some(current) => Ok(current),
+        None => Ok(engine.insert(open()?)),
+    }
+}
+
 fn run_worker(
     mut commands: mpsc::UnboundedReceiver<ControllerCommand>,
     events: Sender<ControllerEvent>,
@@ -151,20 +162,21 @@ fn run_worker(
         let mut engine = None;
         let process = async {
             while let Some(command) = commands.recv().await {
-                let ready = match &engine {
-                    Some(current) => Ok(current),
-                    None => open().map(|current| &*engine.insert(current)),
-                };
                 let event = match command {
+                    ControllerCommand::BrowserShare(request) => {
+                        // Enumeration and HTTP I/O run on the window's existing runtime.
+                        tokio::spawn(request.serve());
+                        continue;
+                    }
                     ControllerCommand::Refresh => {
-                        let dashboard = match ready {
+                        let dashboard = match ready_engine(&mut engine, &open) {
                             Ok(current) => load_dashboard(current).await,
                             Err(error) => Err(error),
                         };
                         ControllerEvent::Dashboard(Box::new(dashboard))
                     }
                     ControllerCommand::Agent { operation, request } => {
-                        let result = match ready {
+                        let result = match ready_engine(&mut engine, &open) {
                             Ok(current) => Ok(current.call(request).await),
                             Err(error) => Err(error),
                         };

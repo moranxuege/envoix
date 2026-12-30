@@ -859,13 +859,8 @@ async fn share(
     use envoix_client::web_share::{LINK_LIFETIME, WebShare};
     use envoix_qr::render_terminal_qr;
 
-    let mut job = CanonicalTransferJob::new(api::CompressionPolicyV2::Never)?;
-    for path in paths {
-        job.add_local_path(path).await?;
-    }
-    job.prepare_all().await?;
-    let totals = job.seal_for_send()?.totals;
-    let share = WebShare::bind(job, std::net::SocketAddrV4::new(bind, port)).await?;
+    let share = WebShare::bind_paths(paths, std::net::SocketAddrV4::new(bind, port)).await?;
+    let totals = share.totals();
     let url = share.url();
     if json {
         println!(

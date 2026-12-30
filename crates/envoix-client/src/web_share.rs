@@ -4,7 +4,7 @@
 
 mod page;
 
-use crate::api::{CanonicalTransferJob, ManifestEntryKindV2};
+use crate::api::{CanonicalTransferJob, CompressionPolicyV2, ManifestEntryKindV2};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use futures_util::stream;
@@ -16,10 +16,12 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::{TokioIo, TokioTimer};
 use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -56,7 +58,34 @@ fn local(ip: Ipv4Addr) -> bool {
     ip.is_private() || ip.is_loopback()
 }
 
+/// Offer concrete private IPv4 addresses. The sender chooses an interface,
+/// particularly when a VPN and a Wi-Fi connection are both available.
+pub fn private_addresses() -> io::Result<Vec<Ipv4Addr>> {
+    Ok(if_addrs::get_if_addrs()?
+        .into_iter()
+        .filter_map(|iface| match iface.ip() {
+            IpAddr::V4(ip) if ip.is_private() => Some(ip),
+            _ => None,
+        })
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect())
+}
+
 impl WebShare {
+    /// Prepare desktop/CLI paths in memory, completing enumeration and
+    /// refusing unresolved sources before opening the listener.
+    pub async fn bind_paths(paths: Vec<PathBuf>, listen: SocketAddrV4) -> io::Result<Self> {
+        let mut job =
+            CanonicalTransferJob::new(CompressionPolicyV2::Never).map_err(io::Error::other)?;
+        for path in paths {
+            job.add_local_path(path).await.map_err(io::Error::other)?;
+        }
+        job.prepare_all().await.map_err(io::Error::other)?;
+        job.seal_for_send().map_err(io::Error::other)?;
+        Self::bind(job, listen).await
+    }
+
     /// Bind a single local IPv4 address. Port zero lets the OS choose.
     pub async fn bind(job: CanonicalTransferJob, listen: SocketAddrV4) -> io::Result<Self> {
         if !local(*listen.ip()) {
@@ -110,6 +139,10 @@ impl WebShare {
             address,
             state,
         })
+    }
+
+    pub fn totals(&self) -> envoix_protocol::manifest_v2::ManifestTotalsV2 {
+        self.state.job.manifest().expect("sealed selection").totals
     }
 
     pub fn expires_at(&self) -> SystemTime {

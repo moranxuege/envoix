@@ -9,7 +9,8 @@ name = "envoix-windows"
 path = "src/main.rs"
 
 [dependencies]
-envoix-client.workspace = true
+envoix-client = { workspace = true, features = ["web-share"] }
+envoix-qr.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 envoix-agent = { path = "../envoix-agent" }

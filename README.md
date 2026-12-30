@@ -55,8 +55,9 @@ requests.
 
 ## Download in a browser
 
-On Android, iOS or macOS, choose **Share in a browser** on the connection
-screen. Select files or folders and the private IPv4 address reachable from
+Choose **Share in a browser** on the Android, iOS or macOS connection
+screen or in the Windows sidebar (通过浏览器分享).
+Select files or folders and the private IPv4 address reachable from
 the receiving device. Tap **Create download link** to show a QR code and URL.
 Keep the sheet open. Stopping the share, dismissing the sheet or putting the
 mobile app in the background cancels all downloads. Reopening the app never

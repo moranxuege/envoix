@@ -1,3 +1,6 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 #[cfg(windows)]
 use envoix_client::model::TransferDirection;
 use envoix_client::model::TransferState;
@@ -81,9 +84,36 @@ pub(crate) fn human_bytes(bytes: u64) -> String {
     }
 }
 
+pub(crate) fn path_display_name(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| path.display().to_string())
+}
+
+pub(crate) fn append_unique_paths(target: &mut Vec<PathBuf>, paths: Vec<PathBuf>) {
+    if paths.is_empty() {
+        return;
+    }
+    let mut seen: HashSet<_> = target.iter().cloned().collect();
+    target.extend(paths.into_iter().filter(|path| seen.insert(path.clone())));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn picker_preserves_first_seen_order_and_distinct_roots_with_equal_names() {
+        let mut selected = vec![PathBuf::from("a/note.txt")];
+        let incoming = ["b/note.txt", "a/note.txt", "b/note.txt", "c"].map(PathBuf::from);
+        append_unique_paths(&mut selected, incoming.into());
+        assert_eq!(
+            selected,
+            ["a/note.txt", "b/note.txt", "c"].map(PathBuf::from)
+        );
+        assert_eq!(path_display_name(&selected[0]), "note.txt");
+    }
 
     #[test]
     fn terminal_delivery_is_not_presented_as_merely_sent() {
