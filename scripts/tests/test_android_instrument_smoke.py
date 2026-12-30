@@ -67,6 +67,7 @@ class AndroidInstrumentSmokeTests(unittest.TestCase):
         classes = selected.group(1).split(",")
         self.assertIn("dev.envoix.app.RememberedPeerStoreInstrumentedTest", classes)
         self.assertIn("dev.envoix.app.RoomOutboxStoreInstrumentedTest", classes)
+        self.assertIn("dev.envoix.app.ManifestSessionRecoveryInstrumentedTest", classes)
         for name in classes:
             source = ROOT / "android/app/src/androidTest/java" / (name.replace(".", "/") + ".kt")
             self.assertIn("class " + name.split(".")[-1], source.read_text())

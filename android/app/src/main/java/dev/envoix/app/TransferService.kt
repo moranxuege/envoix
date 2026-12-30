@@ -95,6 +95,9 @@ class TransferService : Service() {
             ACTION_REMOVE -> removeTransfer(intent.getLongExtra(EXTRA_ID, -1))
             ACTION_RESTORE -> restoreSessions()
         }
+        // Commands such as removing a paused card may be the only reason this
+        // instance was created. Respect newer start requests in the queue.
+        if (!foreground) stopSelfResult(startId)
         return START_NOT_STICKY
     }
 
@@ -903,28 +906,7 @@ class TransferService : Service() {
 
     private fun restoreSessions() {
         specs.values.sortedBy(ManifestSpec::id).forEach { spec ->
-            TransferRepository.restoreCard(
-                spec.id,
-                spec.direction,
-                spec.room,
-                qrPayload = spec.qrPayload,
-            )
-            TransferRepository.update(spec.id) {
-                it.copy(
-                    status =
-                        if (spec.holdState ==
-                            "canceled"
-                        ) {
-                            Status.Canceled
-                        } else if (spec.holdState == "paused") {
-                            Status.Paused
-                        } else {
-                            if (spec.qrPayload == null) Status.Pairing else Status.WaitingForPeer
-                        },
-                    jobId = spec.jobId,
-                )
-            }
-            if (spec.holdState == null && !callbacks.containsKey(spec.id)) startNative(spec)
+            if (spec.restorable && spec.holdState == null && spec.restoreCard()) startNative(spec)
         }
     }
 
@@ -1377,7 +1359,24 @@ class TransferService : Service() {
             id: Long,
         ) = command(context, ACTION_REMOVE, id)
 
-        fun restoreAll(context: Context) = command(context, ACTION_RESTORE, -1)
+        fun restoreAll(context: Context) {
+            // Activity recreation must not reset a live attempt or re-submit a
+            // failed, process-only invitation. Held cards need no Service.
+            val records =
+                try {
+                    readSessionFile(context)
+                } catch (error: Exception) {
+                    LogStore.append("transfer_sessions restore_deferred kind=${error.javaClass.simpleName}")
+                    return
+                }
+            val existing = TransferRepository.transfers.value.mapTo(mutableSetOf(), Transfer::id)
+            var needsWorker = false
+            for (spec in records) {
+                if (!spec.restorable || spec.id in existing) continue
+                if (spec.holdState == null) needsWorker = true else spec.restoreCard()
+            }
+            if (needsWorker) command(context, ACTION_RESTORE, -1)
+        }
 
         private fun command(
             context: Context,
@@ -1397,7 +1396,7 @@ class TransferService : Service() {
         fun nextSessionIdFloor(context: Context): Long {
             val persistedIds =
                 runCatching {
-                    val values = JSONArray(specFile(context).readText())
+                    val values = readSessionRows(context)
                     (0 until values.length()).map { values.getJSONObject(it).getLong("id") }
                 }.getOrDefault(emptyList())
             val retainedWorkspaceNames =
@@ -1427,19 +1426,27 @@ class TransferService : Service() {
                 .filter { it.restorable && it.direction == Direction.Send }
                 .mapNotNull(ManifestSpec::jobId)
 
-        private fun readSessionFile(context: Context): List<ManifestSpec> {
+        private fun readSessionRows(context: Context): JSONArray {
             val file = specFile(context)
             val directory = requireNotNull(file.parentFile).toPath()
-            if (Files.notExists(directory, NOFOLLOW_LINKS)) return emptyList()
+            if (Files.notExists(directory, NOFOLLOW_LINKS)) return JSONArray()
             check(Files.isDirectory(directory, NOFOLLOW_LINKS))
-            if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return emptyList()
+            if (Files.notExists(file.toPath(), NOFOLLOW_LINKS)) return JSONArray()
             check(Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS))
-            val values = JSONArray(file.readText())
+            return JSONArray(file.readText())
+        }
+
+        private fun readSessionFile(context: Context): List<ManifestSpec> {
+            val values = readSessionRows(context)
+            val ids = mutableSetOf<Long>()
             return (0 until values.length()).map {
                 val value = values.getJSONObject(it)
+                check(!value.has("restorable") || value.get("restorable") is Boolean)
                 val spec = ManifestSpec.fromJson(value)
+                check(spec.id in 1 until Long.MAX_VALUE && ids.add(spec.id))
                 if (spec.restorable) {
                     check(value.getString("direction") == spec.direction.name.lowercase())
+                    check(spec.holdState == null || spec.holdState == "paused" || spec.holdState == "canceled")
                     if (spec.direction == Direction.Send) check(spec.jobId?.let(ManifestSourceCache::validJobId) == true)
                 }
                 spec
@@ -1499,6 +1506,21 @@ private data class ManifestSpec(
     val rememberedPreviousGeneration: Long?,
     val restorable: Boolean,
 ) {
+    fun restoreCard(): Boolean =
+        TransferRepository.restoreCard(
+            id = id,
+            direction = direction,
+            room = room,
+            qrPayload = qrPayload,
+            jobId = jobId,
+            status =
+                when (holdState) {
+                    "paused" -> Status.Paused
+                    "canceled" -> Status.Canceled
+                    else -> if (qrPayload == null) Status.Pairing else Status.WaitingForPeer
+                },
+        )
+
     fun toJson(): JSONObject =
         JSONObject()
             .put("id", id)
@@ -1521,6 +1543,11 @@ private data class ManifestSpec(
             .put("restorable", restorable)
 
     companion object {
+        private fun JSONObject.optionalString(key: String): String? {
+            if (isNull(key)) return null
+            return getString(key).takeIf(String::isNotEmpty)
+        }
+
         fun fromJson(value: JSONObject) =
             ManifestSpec(
                 id = value.getLong("id"),
@@ -1528,13 +1555,13 @@ private data class ManifestSpec(
                 room = value.getString("room"),
                 broker = value.getString("broker"),
                 relay = value.optString("relay"),
-                jobId = value.optString("job_id").takeIf(String::isNotEmpty),
-                qrPayload = value.optString("qr").takeIf(String::isNotEmpty),
+                jobId = value.optionalString("job_id"),
+                qrPayload = value.optionalString("qr"),
                 invitationCreator = value.optBoolean("invitation_creator"),
                 destinationCopyApproved = value.optBoolean("destination_copy_approved"),
                 useRoom = value.getBoolean("use_room"),
                 useMdns = value.getBoolean("use_mdns"),
-                holdState = value.optString("hold_state").takeIf(String::isNotEmpty),
+                holdState = value.optionalString("hold_state"),
                 mode = value.optString("mode", "invitation"),
                 rememberConsent = false,
                 pendingRemember = null,

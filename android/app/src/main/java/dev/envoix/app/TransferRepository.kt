@@ -61,6 +61,8 @@ object TransferRepository {
         savedDestinationLabel: String? = null,
         activityGroupId: String? = null,
         activityGroupLabel: String? = null,
+        jobId: String? = null,
+        status: Status = Status.Connecting,
     ): Boolean {
         if (_transfers.value.any { it.id == id }) return false
         nextId = maxOf(nextId, id + 1)
@@ -70,6 +72,8 @@ object TransferRepository {
                 direction = direction,
                 room = room,
                 qrPayload = qrPayload,
+                jobId = jobId,
+                status = status,
                 savedUri = savedUri,
                 savedName = savedName,
                 savedDestinationLabel = savedDestinationLabel,
