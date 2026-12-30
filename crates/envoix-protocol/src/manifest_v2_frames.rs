@@ -24,6 +24,8 @@ const NONCE_BYTES: usize = 32;
 const MAX_CONTROL_FRAME_BYTES: usize = MAX_MANIFEST_V2_ENCODED_BYTES;
 pub const MAX_REPAIR_BITMAP_BYTES: usize = 1024 * 1024;
 const ENTRY_BLOCK_FIXED_PAYLOAD_BYTES: usize = COMMON_PREFIX_BYTES + 4 + 8 + 8 + 4 + 4;
+// Avoid a separate transport write for payloads up to one TLS record.
+const INLINE_BLOCK_BYTES: usize = 16 * 1024;
 const RESUME_REQUEST_FIXED_PAYLOAD_BYTES: usize =
     COMMON_PREFIX_BYTES + 4 + DIGEST_BYTES * 2 + NONCE_BYTES;
 
@@ -499,6 +501,16 @@ pub trait ManifestV2FrameConnection: Send {
 pub fn encode_manifest_v2_frame(
     frame: &ManifestV2Frame,
 ) -> Result<Vec<u8>, ManifestV2FrameCodecError> {
+    let (mut encoded, tail) = encode_frame_parts(frame)?;
+    encoded.extend_from_slice(tail);
+    Ok(encoded)
+}
+
+// The contiguous codec and the stream share all validation and length fields.
+// Keep small blocks in one write and borrow larger bodies from their owner.
+fn encode_frame_parts(
+    frame: &ManifestV2Frame,
+) -> Result<(Vec<u8>, &[u8]), ManifestV2FrameCodecError> {
     if let ManifestV2Frame::Offer(offer) = frame {
         let rebuilt = crate::manifest_v2::build_manifest_offer_v2(offer.manifest.clone())
             .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()))?;
@@ -508,27 +520,31 @@ pub fn encode_manifest_v2_frame(
             ));
         }
         return encode_manifest_offer_v2(&offer.manifest)
+            .map(|bytes| (bytes, &[][..]))
             .map_err(|error| ManifestV2FrameCodecError::Offer(error.to_string()));
     }
 
-    // Reserve the header in the same allocation as the payload. Validate the
-    // block bound before using its length as a capacity hint.
-    let capacity = match frame {
-        ManifestV2Frame::EntryBlock(block)
-            if block.encoded_bytes.len() <= MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES as usize =>
-        {
-            HEADER_BYTES + ENTRY_BLOCK_FIXED_PAYLOAD_BYTES + block.encoded_bytes.len()
-        }
-        _ => HEADER_BYTES,
+    let (capacity, body) = match frame {
+        ManifestV2Frame::EntryBlock(block) => (
+            HEADER_BYTES + ENTRY_BLOCK_FIXED_PAYLOAD_BYTES,
+            block.encoded_bytes.as_slice(),
+        ),
+        _ => (HEADER_BYTES, &[][..]),
     };
-    let mut encoded = Vec::with_capacity(capacity);
+    let (inline, tail) = if body.len() <= INLINE_BLOCK_BYTES {
+        (body, &[][..])
+    } else {
+        (&[][..], body)
+    };
+    let mut encoded = Vec::with_capacity(capacity + inline.len());
     encoded.extend_from_slice(MAGIC);
     encoded.extend_from_slice(&MANIFEST_V2_PROTOCOL_VERSION.to_be_bytes());
     let type_offset = encoded.len();
     let length_offset = type_offset + std::mem::size_of::<u16>();
     encoded.resize(HEADER_BYTES, 0);
-    let frame_type = encode_payload(frame, &mut encoded)?;
-    let payload_len = encoded.len() - HEADER_BYTES;
+    let frame_type = encode_payload_prefix(frame, &mut encoded)?;
+    encoded.extend_from_slice(inline);
+    let payload_len = encoded.len() - HEADER_BYTES + tail.len();
     if payload_len > maximum_payload_bytes(frame_type)? {
         return Err(ManifestV2FrameCodecError::FrameTooLarge);
     }
@@ -536,7 +552,7 @@ pub fn encode_manifest_v2_frame(
         u32::try_from(payload_len).map_err(|_| ManifestV2FrameCodecError::FrameTooLarge)?;
     encoded[type_offset..length_offset].copy_from_slice(&(frame_type as u16).to_be_bytes());
     encoded[length_offset..HEADER_BYTES].copy_from_slice(&payload_length.to_be_bytes());
-    Ok(encoded)
+    Ok((encoded, tail))
 }
 
 pub fn decode_manifest_v2_frame(
@@ -587,6 +603,20 @@ where
     if header.payload_length > maximum {
         return Err(ManifestV2FrameCodecError::FrameTooLarge);
     }
+    if header.frame_type == ManifestV2FrameType::EntryBlock
+        && header.payload_length >= ENTRY_BLOCK_FIXED_PAYLOAD_BYTES
+    {
+        // Only the bounded outer length controls allocation. Consume exactly
+        // this frame even if the embedded block length is inconsistent.
+        let mut prefix = [0_u8; ENTRY_BLOCK_FIXED_PAYLOAD_BYTES];
+        reader.read_exact(&mut prefix).await?;
+        let mut body = vec![0; header.payload_length - ENTRY_BLOCK_FIXED_PAYLOAD_BYTES];
+        reader.read_exact(&mut body).await?;
+        let mut fields = Reader::new(&prefix);
+        let block = fields.entry_block(Some(body))?;
+        fields.finish()?;
+        return Ok(ManifestV2Frame::EntryBlock(block));
+    }
     let mut encoded = Vec::with_capacity(HEADER_BYTES + header.payload_length);
     encoded.extend_from_slice(&header_bytes);
     encoded.resize(HEADER_BYTES + header.payload_length, 0);
@@ -601,8 +631,11 @@ pub async fn write_manifest_v2_frame<W>(
 where
     W: AsyncWrite + Unpin,
 {
-    let encoded = encode_manifest_v2_frame(frame)?;
+    let (encoded, tail) = encode_frame_parts(frame)?;
     writer.write_all(&encoded).await?;
+    if !tail.is_empty() {
+        writer.write_all(tail).await?;
+    }
     writer.flush().await?;
     Ok(())
 }
@@ -668,7 +701,7 @@ fn frame_type(value: u16) -> Result<ManifestV2FrameType, ManifestV2FrameCodecErr
     }
 }
 
-fn encode_payload(
+fn encode_payload_prefix(
     frame: &ManifestV2Frame,
     output: &mut Vec<u8>,
 ) -> Result<ManifestV2FrameType, ManifestV2FrameCodecError> {
@@ -742,7 +775,6 @@ fn encode_payload(
                 u32::try_from(value.encoded_bytes.len())
                     .map_err(|_| ManifestV2FrameCodecError::InvalidBlock)?,
             );
-            output.extend_from_slice(&value.encoded_bytes);
             Ok(ManifestV2FrameType::EntryBlock)
         }
         ManifestV2Frame::EntryComplete(value) => {
@@ -937,23 +969,7 @@ fn decode_payload(
                 decision: entry_digest_decision(reader.u8()?)?,
             })
         }
-        ManifestV2FrameType::EntryBlock => {
-            let value = EntryBlockV2 {
-                identity: reader.identity()?,
-                entry_id: reader.entry_id()?,
-                block_index: reader.u64()?,
-                plaintext_offset: reader.u64()?,
-                plaintext_length: reader.u32()?,
-                encoded_bytes: reader.bytes(MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES as usize)?,
-            };
-            if value.plaintext_length == 0
-                || value.plaintext_length > MAX_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES
-                || value.encoded_bytes.is_empty()
-            {
-                return Err(ManifestV2FrameCodecError::InvalidBlock);
-            }
-            ManifestV2Frame::EntryBlock(value)
-        }
+        ManifestV2FrameType::EntryBlock => ManifestV2Frame::EntryBlock(reader.entry_block(None)?),
         ManifestV2FrameType::EntryComplete => ManifestV2Frame::EntryComplete(EntryCompleteV2 {
             identity: reader.identity()?,
             entry_id: reader.entry_id()?,
@@ -1322,12 +1338,53 @@ impl<'a> Reader<'a> {
         Ok(count)
     }
 
-    fn bytes(&mut self, maximum: usize) -> Result<Vec<u8>, ManifestV2FrameCodecError> {
+    fn byte_length(&mut self, maximum: usize) -> Result<usize, ManifestV2FrameCodecError> {
         let length = self.u32()? as usize;
         if length > maximum {
             return Err(ManifestV2FrameCodecError::FrameTooLarge);
         }
+        Ok(length)
+    }
+
+    fn bytes(&mut self, maximum: usize) -> Result<Vec<u8>, ManifestV2FrameCodecError> {
+        let length = self.byte_length(maximum)?;
         Ok(self.exact(length)?.to_vec())
+    }
+
+    fn entry_block(
+        &mut self,
+        body: Option<Vec<u8>>,
+    ) -> Result<EntryBlockV2, ManifestV2FrameCodecError> {
+        let identity = self.identity()?;
+        let entry_id = self.entry_id()?;
+        let block_index = self.u64()?;
+        let plaintext_offset = self.u64()?;
+        let plaintext_length = self.u32()?;
+        let length = self.byte_length(MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES as usize)?;
+        let encoded_bytes = match body {
+            Some(bytes) => bytes,
+            None => self.exact(length)?.to_vec(),
+        };
+        if encoded_bytes.len() < length {
+            return Err(ManifestV2FrameCodecError::Truncated);
+        }
+        if plaintext_length == 0
+            || plaintext_length > MAX_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES
+            || length == 0
+        {
+            return Err(ManifestV2FrameCodecError::InvalidBlock);
+        }
+        if encoded_bytes.len() > length {
+            return Err(ManifestV2FrameCodecError::TrailingBytes);
+        }
+        Ok(EntryBlockV2 {
+            identity,
+            entry_id,
+            block_index,
+            plaintext_offset,
+            plaintext_length,
+            encoded_bytes,
+        })
     }
 
     fn component(&mut self) -> Result<String, ManifestV2FrameCodecError> {

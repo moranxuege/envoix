@@ -199,6 +199,147 @@ async fn framed_io_reads_exactly_one_frame() {
     assert_eq!(read_manifest_v2_frame(&mut reader).await.unwrap(), expected);
 }
 
+#[tokio::test]
+async fn large_block_io_uses_the_callers_payload_buffers() {
+    use std::{
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::ReadBuf;
+
+    #[derive(Default)]
+    struct FrameIo {
+        wire: Vec<u8>,
+        offset: usize,
+        last_write: usize,
+        last_read: usize,
+    }
+
+    impl AsyncWrite for FrameIo {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            bytes: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.last_write = bytes.as_ptr() as usize;
+            self.wire.extend_from_slice(bytes);
+            Poll::Ready(Ok(bytes.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.poll_flush(cx)
+        }
+    }
+
+    impl AsyncRead for FrameIo {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            self.last_read = buf.initialize_unfilled().as_ptr() as usize;
+            let count = (self.wire.len() - self.offset).min(buf.remaining());
+            buf.put_slice(&self.wire[self.offset..self.offset + count]);
+            self.offset += count;
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    let block = EntryBlockV2 {
+        identity: identity(),
+        entry_id: 1,
+        block_index: 1,
+        plaintext_offset: u64::from(crate::manifest_v2::DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES),
+        plaintext_length: crate::manifest_v2::DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
+        encoded_bytes: vec![
+            0x55;
+            crate::manifest_v2::DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES as usize
+        ],
+    };
+    let mut stream = FrameIo::default();
+    let original = block.encoded_bytes.as_ptr() as usize;
+    let frame = ManifestV2Frame::EntryBlock(block);
+    write_manifest_v2_frame(&mut stream, &frame).await.unwrap();
+    assert!(stream.wire == encode_manifest_v2_frame(&frame).unwrap());
+    let decoded = read_manifest_v2_frame(&mut stream).await.unwrap();
+    assert_eq!(decoded, frame);
+    let ManifestV2Frame::EntryBlock(received) = decoded else {
+        unreachable!()
+    };
+    assert_eq!(stream.last_read, received.encoded_bytes.as_ptr() as usize);
+    assert_eq!(stream.last_write, original);
+
+    let mut block = received;
+    block.plaintext_length = 0;
+    let mut wire = Vec::new();
+    assert!(matches!(
+        write_manifest_v2_frame(&mut wire, &ManifestV2Frame::EntryBlock(block)).await,
+        Err(ManifestV2FrameCodecError::InvalidBlock)
+    ));
+    assert!(wire.is_empty());
+}
+
+#[tokio::test]
+async fn fragmented_stream_keeps_inline_and_borrowed_block_boundaries() {
+    let completion = &frames()[5];
+    for length in [INLINE_BLOCK_BYTES, INLINE_BLOCK_BYTES + 1] {
+        let block = ManifestV2Frame::EntryBlock(EntryBlockV2 {
+            identity: identity(),
+            entry_id: 1,
+            block_index: 0,
+            plaintext_offset: 0,
+            plaintext_length: length as u32,
+            encoded_bytes: vec![0x5a; length],
+        });
+        // Even the frame header needs multiple reads.
+        let (mut writer, mut reader) = tokio::io::duplex(HEADER_BYTES - 1);
+        let send = async {
+            write_manifest_v2_frame(&mut writer, &block).await.unwrap();
+            write_manifest_v2_frame(&mut writer, completion)
+                .await
+                .unwrap();
+            writer.shutdown().await.unwrap();
+        };
+        let receive = async {
+            assert_eq!(read_manifest_v2_frame(&mut reader).await.unwrap(), block);
+            assert_eq!(
+                &read_manifest_v2_frame(&mut reader).await.unwrap(),
+                completion
+            );
+        };
+        tokio::join!(send, receive);
+    }
+}
+
+#[tokio::test]
+async fn streamed_blocks_match_the_canonical_codec_and_stop_at_the_frame_boundary() {
+    let next = encode_manifest_v2_frame(&frames()[5]).unwrap();
+    for frame in frames() {
+        let mut wire = Vec::new();
+        write_manifest_v2_frame(&mut wire, &frame).await.unwrap();
+        assert_eq!(wire, encode_manifest_v2_frame(&frame).unwrap());
+        wire.extend_from_slice(&next);
+        let mut bytes = wire.as_slice();
+        assert_eq!(read_manifest_v2_frame(&mut bytes).await.unwrap(), frame);
+        assert_eq!(bytes, next);
+    }
+
+    let end = HEADER_BYTES + ENTRY_BLOCK_FIXED_PAYLOAD_BYTES;
+    for length in [0, 2, 4, MAX_MANIFEST_V2_BLOCK_ENCODED_BYTES + 1] {
+        let mut wire = encode_manifest_v2_frame(&frames()[4]).unwrap();
+        wire[end - size_of::<u32>()..end].copy_from_slice(&length.to_be_bytes());
+        let expected = decode_manifest_v2_frame(&wire).unwrap_err();
+        wire.extend_from_slice(&next);
+        let mut bytes = wire.as_slice();
+        let actual = read_manifest_v2_frame(&mut bytes).await.unwrap_err();
+        assert_eq!(actual.to_string(), expected.to_string());
+        assert_eq!(bytes, next);
+    }
+}
+
 #[test]
 fn malformed_headers_and_noncanonical_fields_are_rejected() {
     let mut encoded = encode_manifest_v2_frame(&frames()[2]).unwrap();
@@ -251,7 +392,10 @@ fn single_buffer_matches_v2_header_and_payload_layout() {
             continue;
         }
         let mut payload = Vec::new();
-        let kind = encode_payload(&frame, &mut payload).unwrap();
+        let kind = encode_payload_prefix(&frame, &mut payload).unwrap();
+        if let ManifestV2Frame::EntryBlock(block) = &frame {
+            payload.extend_from_slice(&block.encoded_bytes);
+        }
         let mut expected = MAGIC.to_vec();
         expected.extend_from_slice(&MANIFEST_V2_PROTOCOL_VERSION.to_be_bytes());
         expected.extend_from_slice(&(kind as u16).to_be_bytes());
