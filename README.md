@@ -212,7 +212,9 @@ Waiting entries and those needing attention expire seven days after they
 were first queued. A retry keeps the same deadline. An offer or transfer
 already in progress can finish. After a full exit the next launch handles
 overdue entries. Cleanup keeps the original files and any private copies
-still owned by another transfer.
+still owned by another transfer. An outstanding offer or a running transfer
+blocks removal of the whole room. The app checks these conditions before
+discarding any queued files.
 
 The Apple queue shows whether a task has a copy or still needs the
 originals. A snapshot needs no bookmarks. Photos, clipboard and Share
@@ -230,6 +232,11 @@ queue and resumable sessions. An unreadable index defers cleanup. Recovery
 leaves original documents, incoming files and destination receipts alone.
 Queue inspection needs no idle service. Finishing or canceling a send
 releases its staged copy once the last native reader and queue owner let go.
+
+Android opens without a notification prompt. To see transfer notifications,
+choose **Settings → Manage transfer notifications**. Opening a picker keeps
+remembered connections available while you select files. Closing the last
+window releases that connection request even if the picker never returns.
 
 On macOS, the signed application owns the runtime and reuses the original
 Keychain group. Quitting stops transfers and keeps queued sends. See the

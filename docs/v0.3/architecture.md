@@ -259,12 +259,20 @@ to switch owners and preserve pairings. The old
 
 ### Android
 
-Android embeds the Engine and exposes work through a Compose presentation and
-OS-managed service/work APIs. Android Keystore, ContentResolver/MediaStore,
-notifications, nearby discovery, and background scheduling remain Kotlin
-adapters. Product state transitions do not remain in `TransferService` or
-composables. The process opens one persistent Engine handle; the migrated
-Relationship slice reads and mutates only that Engine state.
+The Android process shares an Engine handle for saved relationships. Kotlin
+adapters own Keystore access, ContentResolver and MediaStore operations,
+notifications, discovery and the foreground transfer service. The service
+runs for active work. Inspecting the queue and restoring paused cards do not
+start it.
+
+Each retained connection workflow reports whether its window is in the
+foreground or waiting for a system picker. The connection manager holds a
+token per interested window. Clearing the last workflow stops reconnects,
+including when Android discards a picker result. Each outbox refresh sends
+the complete set of rooms waiting to offer files or receive a reply. An
+unchanged set requires no new device lookup. Forgetting a room checks the
+whole queue for busy jobs before releasing files, then retires the room's
+event listener after native shutdown.
 
 Compose feature screens receive immutable UI state and intent callbacks. For
 example, the Connection Hub renders `DiscoveryUiState` and nearby presence
