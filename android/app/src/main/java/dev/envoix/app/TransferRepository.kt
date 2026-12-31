@@ -19,6 +19,9 @@ object TransferRepository {
 
     private var nextId = 1L
 
+    // A card can disappear before a StateFlow collector observes its terminal state.
+    private val terminalListeners = mutableMapOf<Long, (Transfer) -> Unit>()
+
     /** Raise the id floor to clear every persisted record. Called at app start
      *  (before any card can be created): a new card allocated before the
      *  service restores old records must not reuse a persisted id - the new
@@ -35,8 +38,10 @@ object TransferRepository {
         room: String,
         activityGroupId: String? = null,
         activityGroupLabel: String? = null,
+        onTerminal: ((Transfer) -> Unit)? = null,
     ): Long {
         val id = nextId++
+        if (onTerminal != null) terminalListeners[id] = onTerminal
         _transfers.value = _transfers.value +
             Transfer(
                 id = id,
@@ -139,12 +144,22 @@ object TransferRepository {
         return matches
     }
 
-    @Synchronized
     fun update(
         id: Long,
         transform: (Transfer) -> Transfer,
     ) {
-        _transfers.value = _transfers.value.map { if (it.id == id) transform(it) else it }
+        val (finished, listener) =
+            synchronized(this) {
+                val current = _transfers.value
+                val index = current.indexOfFirst { it.id == id }
+                if (index < 0) return
+                val next = transform(current[index])
+                val callback = if (next.status.isTerminal) terminalListeners.remove(id) else null
+                _transfers.value = current.toMutableList().apply { set(index, next) }
+                if (callback == null) return
+                next to callback
+            }
+        listener(finished)
     }
 
     /** Append an (already compacted) native-core log line to the newest transfer
@@ -169,6 +184,7 @@ object TransferRepository {
 
     @Synchronized
     fun remove(id: Long) {
+        terminalListeners.remove(id)
         _transfers.value = _transfers.value.filterNot { it.id == id }
     }
 

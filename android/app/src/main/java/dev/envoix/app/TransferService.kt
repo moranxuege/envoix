@@ -1252,6 +1252,7 @@ class TransferService : Service() {
             rememberLabel: String?,
             rememberedRelationshipId: String?,
             invitationCreator: Boolean = qrPayload != null,
+            onTerminal: ((Transfer) -> Unit)? = null,
         ): Long {
             // Own the prepared job with a visible card before crossing the
             // foreground-service boundary. Credential-store or service-launch
@@ -1263,7 +1264,7 @@ class TransferService : Service() {
                 } else {
                     room
                 }
-            val id = TransferRepository.create(Direction.Send, activityReference)
+            val id = TransferRepository.create(Direction.Send, activityReference, onTerminal = onTerminal)
             TransferRepository.update(id) { it.copy(jobId = jobId) }
             try {
                 launch(

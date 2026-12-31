@@ -69,6 +69,40 @@ class ManifestSessionRecoveryInstrumentedTest {
             assertFalse(TransferRepository.transfers.value.any { it.id == id })
         }
 
+    @Test
+    fun sendReportsItsFirstTerminalResultEvenWhenHistoryIsImmediatelyDismissed() =
+        isolated { context, _ ->
+            val results = mutableListOf<Transfer>()
+            val immediate =
+                object : ContextWrapper(context) {
+                    override fun startForegroundService(service: Intent): ComponentName? {
+                        val send = TransferRepository.transfers.value.single { it.jobId == context.job }
+                        val id = send.id
+                        TransferRepository.update(id) { it.copy(status = Status.Delivered) }
+                        TransferRepository.update(id) { it.copy(error = "late update") }
+                        TransferRepository.remove(id)
+                        return service.component
+                    }
+                }
+            val id =
+                TransferService.startSend(
+                    immediate,
+                    "fixture",
+                    "127.0.0.1:1",
+                    "",
+                    context.job,
+                    qrPayload = null,
+                    rememberLabel = null,
+                    rememberedRelationshipId = null,
+                    invitationCreator = true,
+                    onTerminal = { results.add(it) },
+                )
+            assertEquals(id, results.single().id)
+            assertEquals(Status.Delivered, results.single().status)
+            assertNull(results.single().error)
+            assertTrue(TransferRepository.transfers.value.none { it.id == id })
+        }
+
     private fun isolated(test: (RecordingContext, Long) -> Unit) {
         val root = Files.createTempDirectory("envoix-session-restore").toFile()
         val id = TransferRepository.create(Direction.Send, "fixture")
