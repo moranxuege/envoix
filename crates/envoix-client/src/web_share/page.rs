@@ -69,8 +69,22 @@ pub(super) fn listing(
 <html lang="{lang}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <meta name="robots" content="noindex,nofollow"><title>{title} · Envoix</title><style>{STYLE}</style></head>
 <body><main><header><strong><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 6h15m-5-4 5 4-5 4M20 18H5l5-4m-5 4 5 4"/></svg>Envoix</strong><span>LAN / HTTP</span></header>
-<h1>{title}</h1><p>{total} · {size}</p><ul>"#
+<h1>{title}</h1><p>{total} · {size}</p>"#
     );
+    if !state.archive_names.is_empty() {
+        let label = if chinese {
+            "下载全部 (ZIP)"
+        } else {
+            "Download all as ZIP"
+        };
+        write!(
+            html,
+            r#"<a class="archive" href="{}{ARCHIVE_PATH}" download>{DOWNLOAD}{label}</a>"#,
+            state.prefix
+        )
+        .unwrap();
+    }
+    html.push_str("<ul>");
     let offset = (page - 1) * PAGE_SIZE;
     for &id in state.files.iter().skip(offset).take(PAGE_SIZE) {
         let entry = &manifest.entries[id as usize];

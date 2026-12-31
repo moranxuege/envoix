@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [features]
-web-share = ["dep:futures-util", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:if-addrs", "dep:percent-encoding"]
+web-share = [
+    "dep:async_zip", "dep:futures-util", "dep:http-body-util", "dep:hyper",
+    "dep:hyper-util", "dep:if-addrs", "dep:percent-encoding", "dep:tokio-util",
+]
 
 [dependencies]
-futures-util = { version = "0.3", default-features = false, features = ["std"], optional = true }
+async_zip = { package = "astral_async_zip", version = "0.0.24", default-features = false, optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "io"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio"], optional = true }
@@ -26,6 +30,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-util = { workspace = true, features = ["compat", "io"], optional = true }
 toml.workspace = true
 zeroize.workspace = true
 

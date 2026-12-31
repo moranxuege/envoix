@@ -88,9 +88,13 @@ Use a trusted local network with device-to-device traffic enabled.
 Keep the URL private and do not forward the port. Use the native transfer
 flow for authenticated peers, private content and delivery proofs.
 
-The page lists individual files from the sealed selection, including nested
-files. Empty folders are omitted. Each browser can download independently
-and request a byte range while the link is open. Keep the originals unchanged.
+The page lists nested files and supports independent byte ranges on each
+file. For folders or multiple files, **Download all as ZIP** includes every
+page and preserves empty subfolders. Select at least one regular file.
+Envoix streams the ZIP without compression or a temporary archive. It makes
+names portable and adds numbered suffixes to avoid collisions. A ZIP download
+restarts from the beginning after interruption. For resume, use individual
+file links. Keep the originals unchanged and the share open until completion.
 `--json` prints one `web_share_ready` event containing the temporary URL, so
 treat that output as private.
 

@@ -62,6 +62,9 @@ async fn browser_downloads_are_independent_and_support_resume() {
     let html = String::from_utf8(body).unwrap();
     assert!(html.contains("测试 &amp; photos.txt"));
     assert!(html.contains(&download));
+    assert!(!html.contains("Download all"));
+    let archive = get(address, &format!("{prefix}/all.zip"), "").await;
+    assert!(archive.0.starts_with("HTTP/1.1 404"));
     assert!(!html.contains(&temp.path().to_string_lossy().to_string()));
     let (full, span, suffix) = tokio::join!(
         get(address, &download, ""),
@@ -241,6 +244,165 @@ fn browser_ranges_are_bounded_to_the_advertised_length() {
     assert_eq!(byte_range("bytes=0-", 0), None);
 }
 
+async fn checked_archive(bytes: Vec<u8>) -> std::collections::BTreeMap<String, Vec<u8>> {
+    use async_zip::base::read::mem::ZipFileReader;
+
+    let zip = ZipFileReader::new(bytes).await.unwrap();
+    let mut contents = std::collections::BTreeMap::new();
+    for (index, entry) in zip.file().entries().iter().enumerate() {
+        let name = entry.filename().as_str().unwrap();
+        let mut reader = zip.reader_with_entry(index).await.unwrap();
+        let mut bytes = Vec::new();
+        reader.read_to_end_checked(&mut bytes).await.unwrap();
+        assert_eq!(bytes.len() as u64, entry.uncompressed_size());
+        assert!(contents.insert(name.to_owned(), bytes).is_none());
+    }
+    contents
+}
+
+#[tokio::test]
+async fn archive_disambiguates_roots_and_streams_independent_file_cursors() {
+    let temp = tempfile::tempdir().unwrap();
+    let left = temp.path().join("first");
+    let right = temp.path().join("second");
+    fs::create_dir(&left).await.unwrap();
+    fs::create_dir(&right).await.unwrap();
+    let original = left.join("Report.txt");
+    let duplicate = right.join("report.TXT");
+    let data = (0..3 * STREAM_CHUNK + 7)
+        .map(|i| i as u8)
+        .collect::<Vec<_>>();
+    fs::write(&original, &data).await.unwrap();
+    fs::write(&duplicate, b"").await.unwrap();
+    let share = WebShare::bind_paths(
+        vec![original, duplicate],
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    )
+    .await
+    .unwrap();
+    let address = share.address;
+    let prefix = share.state.prefix.clone();
+    let server = tokio::spawn(share.serve());
+    // A Range header on the generated representation requests the entire ZIP.
+    let request =
+        format!("GET {prefix}/all.zip HTTP/1.0\r\nHost: {address}\r\nRange: bytes=3-8\r\n\r\n");
+    let path = format!("{prefix}/d/0");
+    let (zip, part) = tokio::join!(
+        fetch(address, &request),
+        get(address, &path, "Range: bytes=3-8\r\n")
+    );
+    assert!(zip.0.contains("200 OK"));
+    assert!(zip.0.contains("accept-ranges: none"));
+    assert!(part.0.contains("206 Partial Content"));
+    assert_eq!(part.1, &data[3..=8]);
+    let mut contents = checked_archive(zip.1).await;
+    assert_eq!(contents.remove("Report.txt").unwrap(), data);
+    assert_eq!(contents.remove("report (1).TXT").unwrap(), b"");
+    assert!(contents.is_empty());
+    server.abort();
+}
+
+#[tokio::test]
+async fn archive_production_stops_on_body_drop_and_source_change() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("payload");
+    fs::write(&file, vec![7; 8 * STREAM_CHUNK]).await.unwrap();
+    let share = WebShare::bind(
+        sealed(temp.path()).await,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    )
+    .await
+    .unwrap();
+    let state = &share.state;
+    let mut body = state.archive_response(false).into_body();
+    let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
+    assert!(frame.len() <= STREAM_CHUNK);
+    drop(body);
+    assert_eq!(Arc::strong_count(state), 1);
+
+    let mut body = state.archive_response(false).into_body();
+    assert!(body.frame().await.unwrap().is_ok());
+    fs::write(&file, b"truncated").await.unwrap();
+    assert!(body.collect().await.is_err());
+    fs::remove_file(file).await.unwrap();
+    assert!(
+        state
+            .archive_response(false)
+            .into_body()
+            .collect()
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn folder_share_offers_one_archive_without_replacing_individual_downloads() {
+    let temp = tempfile::tempdir().unwrap();
+    let folder = temp.path().join("project");
+    fs::create_dir_all(folder.join("empty")).await.unwrap();
+    fs::write(folder.join("说明.txt"), "正文").await.unwrap();
+    fs::write(folder.join("second.bin"), b"second")
+        .await
+        .unwrap();
+    let share = WebShare::bind(
+        sealed(&folder).await,
+        SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0),
+    )
+    .await
+    .unwrap();
+    let address = share.address;
+    let prefix = share.state.prefix.clone();
+    let path = format!("{prefix}/all.zip");
+    let server = tokio::spawn(share.serve());
+    fs::write(folder.join("late.txt"), "not selected")
+        .await
+        .unwrap();
+
+    let (_, page) = get(address, &prefix, "Accept-Language: zh-CN\r\n").await;
+    let html = String::from_utf8(page).unwrap();
+    assert!(html.contains(&format!("href=\"{path}\"")));
+    assert!(html.contains("下载全部"));
+    assert_eq!(html.matches("/d/").count(), 2);
+    for invalid in [
+        "/all.zip".to_owned(),
+        format!("{path}?entry=1"),
+        format!("{path}/"),
+    ] {
+        assert!(
+            get(address, &invalid, "")
+                .await
+                .0
+                .starts_with("HTTP/1.1 404")
+        );
+    }
+    let (headers, data) = fetch(
+        address,
+        &format!("HEAD {path} HTTP/1.1\r\nHost: {address}\r\n\r\n"),
+    )
+    .await;
+    assert!(headers.starts_with("HTTP/1.1 200"));
+    assert!(headers.contains("content-type: application/zip"));
+    assert!(headers.contains("cache-control: no-store"));
+    assert!(data.is_empty());
+
+    // HTTP/1.0 uses connection close for framing so this tiny client can
+    // inspect the archive without implementing a chunk decoder.
+    let request = format!("GET {path} HTTP/1.0\r\nHost: {address}\r\n\r\n");
+    let (one, two) = tokio::join!(fetch(address, &request), fetch(address, &request));
+    assert!(one.0.contains("200 OK"));
+    assert_eq!(one.1, two.1);
+    let mut contents = checked_archive(one.1).await;
+    assert_eq!(contents.remove("project/").unwrap(), b"");
+    assert_eq!(contents.remove("project/empty/").unwrap(), b"");
+    assert_eq!(
+        contents.remove("project/说明.txt").unwrap(),
+        "正文".as_bytes()
+    );
+    assert_eq!(contents.remove("project/second.bin").unwrap(), b"second");
+    assert!(contents.is_empty());
+    server.abort();
+}
+
 #[tokio::test]
 async fn long_lists_use_bounded_pages_and_do_not_expose_local_paths() {
     let temp = tempfile::tempdir().unwrap();
@@ -266,6 +428,18 @@ async fn long_lists_use_bounded_pages_and_do_not_expose_local_paths() {
     assert_eq!(last.matches("<li>").count(), 1);
     assert!(first.contains("?page=2"));
     assert!(last.contains("?page=1"));
+    assert!(first.contains("Download all as ZIP"));
+    assert!(last.contains("Download all as ZIP"));
+    let request = format!("GET {prefix}/all.zip HTTP/1.0\r\nHost: {address}\r\n\r\n");
+    let (_, archive) = fetch(address, &request).await;
+    let contents = checked_archive(archive).await;
+    assert_eq!(
+        contents
+            .values()
+            .filter(|data| data.as_slice() == b"photo")
+            .count(),
+        page::PAGE_SIZE + 1
+    );
     for bad in ["0", "3", "-1", "18446744073709551616"] {
         let (head, _) = get(address, &format!("{prefix}?page={bad}"), "").await;
         assert!(head.starts_with("HTTP/1.1 404"));

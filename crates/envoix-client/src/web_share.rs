@@ -1,13 +1,16 @@
 //! Read-only, foreground HTTP sharing of a sealed selection on a trusted LAN.
-//! Each request opens one validated manifest entry. No peer, download history
-//! or link is registered with the Agent or rendezvous service.
+//! Readers open one sealed file at a time, including during ZIP downloads.
+//! No peer, history or link is registered with the Agent or rendezvous service.
 
+mod archive;
 mod page;
+
+use archive::ARCHIVE_PATH;
 
 use crate::api::{CanonicalTransferJob, CompressionPolicyV2, ManifestEntryKindV2};
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use futures_util::stream;
+use futures_util::{StreamExt, TryStreamExt, stream};
 use http_body_util::{BodyExt, Full, StreamBody, combinators::UnsyncBoxBody};
 use hyper::body::{Bytes, Frame};
 use hyper::header::{self, HeaderMap, HeaderValue};
@@ -51,6 +54,7 @@ pub struct WebShare {
 struct ShareState {
     job: CanonicalTransferJob,
     files: Vec<u32>,
+    archive_names: Vec<String>,
     prefix: String,
     authority: String,
     expires: Instant,
@@ -117,6 +121,11 @@ impl WebShare {
                 "select at least one regular file",
             ));
         }
+        let archive_names = if manifest.entries.len() > 1 {
+            job.portable_entry_names().map_err(io::Error::other)?
+        } else {
+            Vec::new()
+        };
         let mut secret = [0; TOKEN_BYTES];
         getrandom::fill(&mut secret)
             .map_err(|_| io::Error::other("could not create a temporary link"))?;
@@ -132,6 +141,7 @@ impl WebShare {
         let state = Arc::new(ShareState {
             job,
             files,
+            archive_names,
             authority,
             prefix: format!("/s/{}", URL_SAFE_NO_PAD.encode(secret)),
             expires: Instant::now() + LINK_LIFETIME,
@@ -253,7 +263,7 @@ impl ShareState {
         )
     }
 
-    async fn handle(&self, request: Request<hyper::body::Incoming>) -> Response<Body> {
+    async fn handle(self: &Arc<Self>, request: Request<hyper::body::Incoming>) -> Response<Body> {
         let headers = request.headers();
         let uri = request.uri();
         if self.remaining().is_zero()
@@ -277,6 +287,9 @@ impl ShareState {
         }
         if path.is_empty() || path == "/" {
             return page::listing(self, uri.query(), headers);
+        }
+        if path == ARCHIVE_PATH && uri.query().is_none() && !self.archive_names.is_empty() {
+            return self.archive_response(request.method() == Method::HEAD);
         }
         let Some(id) = path
             .strip_prefix("/d/")
@@ -321,15 +334,9 @@ impl ShareState {
         } else {
             0..size
         };
-        let Ok(source) = self.job.source_for_sealed_entry(id) else {
+        let Ok(chunks) = self.open_chunks(id, range.clone()).await else {
             return error(StatusCode::CONFLICT);
         };
-        let Ok(mut file) = source.open().await else {
-            return error(StatusCode::CONFLICT);
-        };
-        if range.start != 0 && file.seek(io::SeekFrom::Start(range.start)).await.is_err() {
-            return error(StatusCode::CONFLICT);
-        }
         let length = range.end - range.start;
         let mut response = Response::builder()
             .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -346,30 +353,47 @@ impl ShareState {
         let content = if head || length == 0 {
             body(Bytes::new())
         } else {
-            // One independent cursor per reader. Never read past the sealed
-            // length. A changed or truncated source must not complete the body.
-            let frames = stream::try_unfold(
-                (file, source, length),
-                |(mut file, source, left)| async move {
-                    if left == 0 {
-                        return Ok::<_, io::Error>(None);
-                    }
-                    let count = left.min(STREAM_CHUNK as u64) as usize;
-                    let mut bytes = vec![0; count];
-                    file.read_exact(&mut bytes).await?;
-                    source
-                        .verify_unchanged()
-                        .await
-                        .map_err(|_| io::Error::other("source changed"))?;
-                    Ok(Some((
-                        Frame::data(Bytes::from(bytes)),
-                        (file, source, left - count as u64),
-                    )))
-                },
-            );
-            StreamBody::new(frames).boxed_unsync()
+            StreamBody::new(chunks.map_ok(Frame::data)).boxed_unsync()
         };
         response.body(content).expect("validated download headers")
+    }
+
+    async fn open_chunks(
+        &self,
+        id: u32,
+        range: Range<u64>,
+    ) -> io::Result<stream::BoxStream<'static, io::Result<Bytes>>> {
+        let source = self
+            .job
+            .source_for_sealed_entry(id)
+            .map_err(io::Error::other)?;
+        let mut file = source.open().await.map_err(io::Error::other)?;
+        if range.start != 0 {
+            file.seek(io::SeekFrom::Start(range.start)).await?;
+        }
+        let length = range.end - range.start;
+        // One independent cursor per reader. Never read past the sealed
+        // length. A changed or truncated source must not complete the body.
+        let chunks = stream::try_unfold(
+            (file, source, length),
+            |(mut file, source, left)| async move {
+                if left == 0 {
+                    return Ok::<_, io::Error>(None);
+                }
+                let count = left.min(STREAM_CHUNK as u64) as usize;
+                let mut bytes = vec![0; count];
+                file.read_exact(&mut bytes).await?;
+                source
+                    .verify_unchanged()
+                    .await
+                    .map_err(|_| io::Error::other("source changed"))?;
+                Ok(Some((
+                    Bytes::from(bytes),
+                    (file, source, left - count as u64),
+                )))
+            },
+        );
+        Ok(chunks.boxed())
     }
 }
 
