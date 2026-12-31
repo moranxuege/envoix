@@ -2,6 +2,7 @@ package dev.envoix.app
 
 import android.content.Context
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.system.Os
 import android.system.OsConstants
 import androidx.documentfile.provider.DocumentFile
@@ -21,7 +22,6 @@ import java.io.FileOutputStream
 import java.net.URLConnection
 import java.nio.file.Files
 import java.nio.file.StandardCopyOption
-import java.util.Locale
 
 /**
  * Owns Android's public destination plan and the post-verification save.
@@ -56,7 +56,8 @@ class ManifestV2DestinationWriter(
             return planReply(existing.getJSONArray("roots"))
         }
 
-        val batchNames = request.reservedNames.mapTo(mutableSetOf(), ::nameKey)
+        val existing = tree?.let(::treeNames) ?: MediaStoreSaver.downloadNamesInFolder(context, settings.saveFolder)
+        val names = ManifestV2DestinationNames(existing, request.reservedNames)
         val roots = JSONArray()
         for (root in requestedRoots) {
             val requestedName = root.requestedName
@@ -64,18 +65,7 @@ class ManifestV2DestinationWriter(
             check(tree != null || isFile) {
                 "Choose a save folder before receiving one or more directories"
             }
-            val plannedName =
-                if (tree != null) {
-                    allocateTreeName(tree, requestedName, isFile, batchNames)
-                } else {
-                    MediaStoreSaver.planDownloadName(
-                        context,
-                        requestedName,
-                        settings.saveFolder,
-                        batchNames,
-                    )
-                }
-            batchNames += nameKey(plannedName)
+            val plannedName = names.allocate(requestedName, isFile)
             roots.put(
                 JSONObject()
                     .put("root_id", root.rootId.toLong())
@@ -374,22 +364,17 @@ class ManifestV2DestinationWriter(
         source.inputStream().use { input -> output.use { input.copyTo(it) } }
     }
 
-    private fun allocateTreeName(
-        parent: DocumentFile,
-        requested: String,
-        preserveExtension: Boolean,
-        batchNames: Set<String>,
-    ): String {
-        for (suffix in 0 until MAX_NAME_ATTEMPTS) {
-            val candidate =
-                if (suffix == 0) {
-                    requested
-                } else {
-                    manifestV2KeepBothName(requested, suffix, preserveExtension)
-                }
-            if (nameKey(candidate) !in batchNames && parent.findFile(candidate) == null) return candidate
+    private fun treeNames(tree: DocumentFile): Set<String> {
+        val parent = tree.uri
+        val children = DocumentsContract.buildChildDocumentsUriUsingTree(parent, DocumentsContract.getTreeDocumentId(parent))
+        val name = DocumentsContract.Document.COLUMN_DISPLAY_NAME
+        val cursor = context.contentResolver.query(children, arrayOf(name), null, null, null)
+        return checkNotNull(cursor) { "Could not list the selected folder" }.use {
+            val column = it.getColumnIndexOrThrow(name)
+            buildSet {
+                while (it.moveToNext()) add(it.getString(column))
+            }
         }
-        error("Could not allocate a non-conflicting destination name")
     }
 
     private fun savedRootMatches(
@@ -572,8 +557,6 @@ class ManifestV2DestinationWriter(
 
     private fun mimeType(name: String): String = URLConnection.guessContentTypeFromName(name) ?: "application/octet-stream"
 
-    private fun nameKey(name: String): String = name.lowercase(Locale.ROOT)
-
     private fun destinationId(
         treeUri: String,
         folder: String,
@@ -597,7 +580,6 @@ class ManifestV2DestinationWriter(
 
     private companion object {
         const val JOURNAL_SCHEMA_VERSION = 2
-        const val MAX_NAME_ATTEMPTS = 10_000
         const val KIND_FILE = "file"
         const val STATE_PLANNED = "planned"
         const val STATE_CREATING = "creating"
@@ -626,17 +608,4 @@ private fun FfiDestinationCommitRootV2.identity(): DestinationRootIdentity = Des
 private fun Long.checkedUInt(name: String): UInt {
     require(this in 0..UInt.MAX_VALUE.toLong()) { "$name exceeded the Android range" }
     return toUInt()
-}
-
-internal fun manifestV2KeepBothName(
-    name: String,
-    suffix: Int,
-    preserveExtension: Boolean,
-): String {
-    val dot = if (preserveExtension) name.lastIndexOf('.').takeIf { it > 0 } else null
-    return if (dot == null) {
-        "$name ($suffix)"
-    } else {
-        "${name.substring(0, dot)} ($suffix)${name.substring(dot)}"
-    }
 }

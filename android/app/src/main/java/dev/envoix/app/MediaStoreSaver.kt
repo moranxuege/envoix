@@ -89,15 +89,14 @@ object MediaStoreSaver {
         folder: String,
         reservedKeys: Set<String>,
     ): String {
-        val occupied =
-            downloadNames(context, downloadRelativePath(folder))
-                .mapTo(mutableSetOf()) { it.lowercase(java.util.Locale.ROOT) }
-                .apply { addAll(reservedKeys) }
-        return nameSequence(displayName)
-            .take(NAME_ATTEMPTS)
-            .firstOrNull { it.lowercase(java.util.Locale.ROOT) !in occupied }
-            ?: error("Could not allocate a non-conflicting Downloads name")
+        val names = ManifestV2DestinationNames(downloadNamesInFolder(context, folder), reservedKeys)
+        return names.allocate(displayName, file = true)
     }
+
+    internal fun downloadNamesInFolder(
+        context: Context,
+        folder: String,
+    ): Set<String> = downloadNames(context, downloadRelativePath(folder))
 
     /** Reserve the already accepted Downloads name exactly. */
     fun reserveDownloadExact(
@@ -358,9 +357,7 @@ object MediaStoreSaver {
         return Reserved(uri, mediaStorePending = true, displayName = candidate)
     }
 
-    /** [name], then "name (1)"…"name (99)", then random-suffixed candidates — an
-     *  endless sequence consumed one-per-collision by [commit] (bounded there by
-     *  [NAME_ATTEMPTS]). `internal` so the deterministic prefix is unit-testable. */
+    /** Single-file publishing keeps the legacy random suffix after 99 collisions. */
     internal fun nameSequence(name: String): Sequence<String> =
         sequence {
             val dot = name.lastIndexOf('.')
@@ -484,9 +481,9 @@ object MediaStoreSaver {
                 arrayOf(relativePath),
                 null,
             )
-        cursor?.use {
-            val column = cursor.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
-            while (cursor.moveToNext()) names += cursor.getString(column)
+        checkNotNull(cursor) { "Could not list Downloads" }.use {
+            val column = it.getColumnIndexOrThrow(MediaStore.Downloads.DISPLAY_NAME)
+            while (it.moveToNext()) names += it.getString(column)
         }
         return names
     }
@@ -509,7 +506,6 @@ object MediaStoreSaver {
         return "${Environment.DIRECTORY_DOWNLOADS}/$sub/"
     }
 
-    private const val NAME_ATTEMPTS = 200
     private const val ALNUM = "abcdefghijklmnopqrstuvwxyz0123456789"
     private const val SHA256_ALGORITHM = "SHA-256"
     private const val SHA256_HEX_LENGTH = 64

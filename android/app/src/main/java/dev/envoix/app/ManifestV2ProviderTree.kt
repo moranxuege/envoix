@@ -11,7 +11,7 @@ import java.text.Normalizer
 // Mirror the Manifest v2 bounds before copying a provider tree into private storage.
 private const val MAX_ENTRIES = 10_000
 private const val MAX_DEPTH = 64
-private const val MAX_COMPONENT_BYTES = 255
+internal const val MANIFEST_V2_COMPONENT_BYTES = 255
 private const val MAX_PATH_BYTES = 4096
 private const val COPY_BUFFER_BYTES = 64 * 1024
 
@@ -26,7 +26,7 @@ internal fun providerComponent(raw: String?): String? {
     if (raw.isNullOrBlank() || raw == "." || raw == "..") return null
     val name = Normalizer.normalize(raw, Normalizer.Form.NFC)
     if (name.any { it.isISOControl() || it == '/' || it == '\\' }) return null
-    return name.takeIf { it.toByteArray().size <= MAX_COMPONENT_BYTES }
+    return name.takeIf { it.toByteArray().size <= MANIFEST_V2_COMPONENT_BYTES }
 }
 
 internal suspend fun stageProviderTree(
