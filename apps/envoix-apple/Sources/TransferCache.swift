@@ -155,7 +155,7 @@ struct TransferCacheStore {
     /// paths inside a manifest, or walk the destination and receipt trees.
     private func senderArtifacts(
         includingJobState: Bool,
-        for jobID: String? = nil
+        for jobIDs: Set<String>? = nil
     ) throws -> [(String, URL)] {
         var artifacts: [(String, URL)] = []
         func children(_ root: URL) throws -> [URL] {
@@ -177,7 +177,7 @@ struct TransferCacheStore {
                 let name = url.lastPathComponent
                 guard name.hasPrefix(prefix), name.hasSuffix(suffix) else { continue }
                 let id = String(name.dropFirst(prefix.count).dropLast(suffix.count))
-                if let jobID, id != jobID { continue }
+                if let jobIDs, !jobIDs.contains(id) { continue }
                 guard RememberedRoomOutboxStore.validJobID(id), try itemType(url) == type else { continue }
                 artifacts.append((id, url))
             }
@@ -194,13 +194,24 @@ struct TransferCacheStore {
     }
 
     func discardSenderArtifacts(jobID: String) throws {
-        guard RememberedRoomOutboxStore.validJobID(jobID) else {
+        try discardSenderArtifacts(jobIDs: [jobID])
+    }
+
+    func discardSenderArtifacts(jobIDs: Set<String>) throws {
+        guard !jobIDs.isEmpty else { return }
+        guard jobIDs.allSatisfy(RememberedRoomOutboxStore.validJobID) else {
             throw RememberedRoomOutboxError.invalidRecord
         }
         try checkSessionStorage()
-        for (_, url) in try senderArtifacts(includingJobState: true, for: jobID) {
-            try fileManager.removeItem(at: url)
+        var firstError: Error?
+        for (_, url) in try senderArtifacts(includingJobState: true, for: jobIDs) {
+            do {
+                try fileManager.removeItem(at: url)
+            } catch {
+                if firstError == nil { firstError = error }
+            }
         }
+        if let firstError { throw firstError }
     }
 
     private func cleanSenderArtifacts(

@@ -53,6 +53,7 @@ enum RememberedRoomOutboxError: LocalizedError {
     case invalidRecord
     case full
     case roomFull
+    case roomBusy
     case corruptStore
 
     var errorDescription: String? {
@@ -61,6 +62,8 @@ enum RememberedRoomOutboxError: LocalizedError {
             return "The prepared transfer cannot be queued."
         case .full:
             return "Too many room transfers are queued."
+        case .roomBusy:
+            return "Wait for the current room offer or transfer to finish before forgetting it."
         case .roomFull:
             return "Too many transfers are queued for this room."
         case .corruptStore:
@@ -347,6 +350,24 @@ final class RememberedRoomOutboxStore: @unchecked Sendable {
         }
     }
 
+    /// Verify every owner before replacing the index. Only a successfully
+    /// committed removal may release the corresponding files.
+    func removeAllInactive(
+        relationshipID: String,
+        isSending: (String) -> Bool
+    ) throws -> [RememberedRoomOutboxEntry] {
+        try lock.withEnvoixLock {
+            let current = try read()
+            let owned = current.filter { $0.relationshipID == relationshipID }
+            guard !owned.isEmpty else { return [] }
+            guard owned.allSatisfy({
+                ($0.state == .queued || $0.state == .needsAttention) && !isSending($0.jobID)
+            }) else { throw RememberedRoomOutboxError.roomBusy }
+            try write(current.filter { $0.relationshipID != relationshipID })
+            return owned
+        }
+    }
+
     /**
      * An interrupted offer may already have reached the peer. Require explicit
      * confirmation before retrying so a process restart cannot duplicate files.
@@ -570,12 +591,10 @@ final class RememberedRoomOutboxController: ObservableObject {
             scheduleExpiry(after: snapshot.nextExpiryMilliseconds)
             guard !snapshot.expired.isEmpty else { return }
             Task { [weak self, store] in
-                for entry in snapshot.expired {
-                    do {
-                        try await model.send.discardExpiredRoomManifestArtifacts(entry, store: store)
-                    } catch {
-                        self?.publish(error)
-                    }
+                do {
+                    try await model.send.discardExpiredRoomManifestArtifacts(snapshot.expired, store: store)
+                } catch {
+                    self?.publish(error)
                 }
             }
         } catch {
@@ -713,9 +732,9 @@ final class RememberedRoomOutboxController: ObservableObject {
                 activeDispatch = nil
                 refresh()
                 if let removed {
-                    Task { [weak self] in
+                    Task { [weak self, store] in
                         do {
-                            try await model.send.discardQueuedRoomManifestArtifacts(removed)
+                            try await model.send.discardQueuedRoomManifestArtifacts([removed], store: store)
                         } catch {
                             self?.errorMessage =
                                 "Delivery finished, but some local cache files could not be cleaned: "
@@ -813,7 +832,7 @@ final class RememberedRoomOutboxController: ObservableObject {
             }
             refresh()
             do {
-                try await model.send.discardQueuedRoomManifestArtifacts(removed)
+                try await model.send.discardQueuedRoomManifestArtifacts([removed], store: store)
             } catch {
                 let message =
                     "The queued transfer was removed, but some local cache files could not be cleaned: "
@@ -830,57 +849,26 @@ final class RememberedRoomOutboxController: ObservableObject {
 
     func removeAll(
         relationshipID: String,
-        model: AppModel
+        sender: TransferViewModel
     ) async -> RememberedRoomForgetPreparation {
-        let roomEntries: [RememberedRoomOutboxEntry]
+        let removedEntries: [RememberedRoomOutboxEntry]
         do {
-            roomEntries = try store.entries(relationshipID: relationshipID)
+            removedEntries = try store.removeAllInactive(
+                relationshipID: relationshipID,
+                isSending: sender.ownsNativeSendJob(jobID:)
+            )
         } catch {
+            refresh()
             publish(error)
             return .blocked(error.localizedDescription)
         }
-        guard roomEntries.allSatisfy({
-            $0.state == .queued || $0.state == .needsAttention
-        }) else {
-            return .blocked(
-                "Wait for the current room offer or transfer to finish before forgetting it."
-            )
-        }
-        guard roomEntries.allSatisfy({
-            !model.send.ownsNativeSendJob(jobID: $0.jobID)
-        }) else {
-            return .blocked(
-                "Wait for the current transfer to finish before forgetting this room."
-            )
-        }
-        var removedEntries: [RememberedRoomOutboxEntry] = []
-        for entry in roomEntries {
-            do {
-                guard let removed = try store.remove(id: entry.id) else {
-                    throw RuntimeSettingsError(
-                        "A queued transfer changed before this room could be forgotten."
-                    )
-                }
-                removedEntries.append(removed)
-            } catch {
-                refresh()
-                publish(error)
-                return .blocked(error.localizedDescription)
-            }
-        }
         refresh()
-        var cleanupErrors: [String] = []
-        for entry in removedEntries {
-            do {
-                try await model.send.discardQueuedRoomManifestArtifacts(entry)
-            } catch {
-                cleanupErrors.append(error.localizedDescription)
-            }
-        }
-        if !cleanupErrors.isEmpty {
+        do {
+            try await sender.discardQueuedRoomManifestArtifacts(removedEntries, store: store)
+        } catch {
             let message =
                 "Queued transfers were removed, but some local cache files could not be cleaned: "
-                + cleanupErrors.joined(separator: "; ")
+                + error.localizedDescription
             errorMessage = message
             return .ready(cleanupWarning: message)
         }

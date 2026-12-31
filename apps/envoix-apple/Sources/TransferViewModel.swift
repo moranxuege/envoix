@@ -898,18 +898,18 @@ final class TransferViewModel: ObservableObject {
                 // Serialize with any outstanding Rust import or outbox seal
                 // before removing the draft's private files.
                 let canceled = try await job.cancelJob()
-                try await discardSenderArtifacts(jobID: canceled.jobId)
+                try await discardSenderArtifacts(jobIDs: [canceled.jobId])
             } catch {
                 eventLog.append("draft_cleanup_deferred kind=\(type(of: error))")
             }
         }
     }
 
-    private func discardSenderArtifacts(jobID: String) async throws {
+    private func discardSenderArtifacts(jobIDs: Set<String>) async throws {
         let directory = applicationSupportDirectory
         try await Task.detached(priority: .utility) {
             try TransferCacheStore(applicationSupportDirectory: directory)
-                .discardSenderArtifacts(jobID: jobID)
+                .discardSenderArtifacts(jobIDs: jobIDs)
         }.value
     }
 
@@ -1208,44 +1208,49 @@ final class TransferViewModel: ObservableObject {
         Set([nativeSendOperationJobID, activeSend?.jobID, preparedManifestJobID].compactMap { $0 })
     }
 
-    /// Queue expiry releases just one owner. A failed or paused transfer can
-    /// still have a separate retry session, as can a draft loaded by a picker.
+    /// Expiry removes the queue's ownership only. A separate retry or picker
+    /// can still need its copy.
     func discardExpiredRoomManifestArtifacts(
-        _ entry: RememberedRoomOutboxEntry,
+        _ entries: [RememberedRoomOutboxEntry],
         store: RememberedRoomOutboxStore
     ) async throws {
-        guard !protectedManifestJobIDs.contains(entry.jobID) else { return }
-        let remaining = try store.entries()
-        guard !remaining.contains(where: { $0.jobID == entry.jobID }) else { return }
-        let preserveDraft = entry.shareDraftID.map { id in
-            protectedShareDraftID == id
-                || appModel?.pendingSendSelection?.id == id
-                || remaining.contains { $0.shareDraftID == id }
-        } ?? false
-        try await discardQueuedRoomManifestArtifacts(entry, preserveDraft: preserveDraft)
+        let protected = protectedManifestJobIDs
+        try await discardQueuedRoomManifestArtifacts(
+            entries.filter { !protected.contains($0.jobID) }, store: store
+        )
     }
 
-    /**
-     * Removes only app-owned artifacts for an outbox entry. Original Files
-     * selections are never deleted; a Share/Photos draft is an app-owned copy
-     * and is discarded with the sealed job.
-     */
+    /// Clean up a committed removal in one pass, never the user's original files.
     func discardQueuedRoomManifestArtifacts(
-        _ entry: RememberedRoomOutboxEntry,
-        preserveDraft: Bool = false
+        _ entries: [RememberedRoomOutboxEntry],
+        store: RememberedRoomOutboxStore,
+        draftStore: ShareDraftStore? = nil
     ) async throws {
-        guard RememberedRoomOutboxStore.validJobID(entry.jobID) else {
-            throw RememberedRoomOutboxError.invalidRecord
-        }
-        guard nativeSendOperationJobID != entry.jobID else {
+        guard !entries.isEmpty else { return }
+        let removed = try Set(entries.map(\.jobID)).subtracting(store.entries().map(\.jobID))
+        if let nativeSendOperationJobID, removed.contains(nativeSendOperationJobID) {
             throw RuntimeSettingsError(
                 "Wait for the current transfer to finish before removing its local cache."
             )
         }
-        try await discardSenderArtifacts(jobID: entry.jobID)
+        // Explicit removal retires this job's retry without erasing its history.
+        if transferActivity?.state == .failed, let id = activeSend?.jobID, removed.contains(id) {
+            activeSend = nil
+        }
+        let released = removed.subtracting(protectedManifestJobIDs)
+        guard !released.isEmpty else { return }
+        try await discardSenderArtifacts(jobIDs: released)
 
-        if !preserveDraft, let shareDraftID = entry.shareDraftID {
-            try ShareDraftStore.live().discard(id: shareDraftID)
+        let drafts = Set(entries.filter { released.contains($0.jobID) }.compactMap(\.shareDraftID))
+        guard !drafts.isEmpty else { return }
+        // Recheck after disk work. Another room or the picker can own the
+        // same Photos or Share extension import.
+        let owners = try TransferCacheOwners(
+            outbox: store,
+            localDraftIDs: [protectedShareDraftID, appModel?.pendingSendSelection?.id]
+        )
+        for id in drafts.subtracting(owners.drafts) {
+            try (draftStore ?? ShareDraftStore.live()).discard(id: id)
         }
     }
 

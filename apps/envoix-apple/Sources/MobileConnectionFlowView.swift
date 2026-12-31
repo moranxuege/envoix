@@ -1764,7 +1764,7 @@ struct MobileConnectionFlowView: View {
         Task { @MainActor in
             let preparation = await rememberedOutbox.removeAll(
                 relationshipID: relationshipID,
-                model: model
+                sender: model.send
             )
             let cleanupWarning: String?
             switch preparation {

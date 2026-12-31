@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import Envoix_iOS
 
@@ -255,7 +256,7 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertEqual(try cacheStore.summary(protecting: owners).protectedBytes, UInt64(payload.count))
         now = try XCTUnwrap(entry.expiryEpochMilliseconds)
         let expired = try XCTUnwrap(restored.refreshForExpiry().expired.first)
-        try await sender.discardExpiredRoomManifestArtifacts(expired, store: restored)
+        try await sender.discardExpiredRoomManifestArtifacts([expired], store: restored)
         XCTAssertFalse(files.fileExists(atPath: cache.path))
         XCTAssertEqual(try Data(contentsOf: original), changed)
     }
@@ -283,7 +284,7 @@ final class RememberedRoomOutboxTests: XCTestCase {
         let cacheStore = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
         XCTAssertEqual(try cacheStore.summary(protecting: TransferCacheOwners(outbox: outbox)).totalBytes, 0)
         _ = try outbox.remove(id: entry.id)
-        try await sender.discardQueuedRoomManifestArtifacts(entry)
+        try await sender.discardQueuedRoomManifestArtifacts([entry], store: outbox)
         XCTAssertTrue(originals.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
     }
 
@@ -309,6 +310,95 @@ final class RememberedRoomOutboxTests: XCTestCase {
         XCTAssertTrue(entry.sourceBookmarks.isEmpty)
         let cacheStore = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
         XCTAssertEqual(try cacheStore.summary(protecting: TransferCacheOwners(outbox: outbox)).totalBytes, 0)
+    }
+
+    @MainActor
+    func testForgettingOneRoomCommitsOnceAndPreservesOtherRooms() async throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let url = root.appendingPathComponent("index.json")
+        let store = RememberedRoomOutboxStore(fileURL: url)
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        let controller = RememberedRoomOutboxController(store: store)
+        let original = root.appendingPathComponent("original.txt")
+        try Data([42]).write(to: original)
+        let jobs = TransferCacheStore.manifestRoot(in: root).appendingPathComponent("jobs")
+        var copies: [URL] = []
+        for _ in 0..<3 {
+            let entry = try await queue([original], using: sender, in: store)
+            copies.append(jobs.appendingPathComponent("job-\(entry.jobID).cache"))
+        }
+        let other = try store.enqueue(
+            relationshipID: "other", jobID: String(repeating: "b", count: 32),
+            rootNames: ["other"], itemCount: 1, directoryCount: 0, totalBytes: 1
+        )
+        let offer = try XCTUnwrap(store.claimNext(relationshipID: "room"))
+        guard case .blocked = await controller.removeAll(relationshipID: "room", sender: sender) else {
+            return XCTFail("An outstanding offer must protect the whole room")
+        }
+        XCTAssertEqual(try store.entries().count, 4)
+        XCTAssertTrue(copies.allSatisfy { files.fileExists(atPath: $0.path) })
+        XCTAssertTrue(try store.markNeedsAttention(
+            id: offer.id, message: "retry", expectedOfferID: try XCTUnwrap(offer.offerID)
+        ))
+
+        XCTAssertThrowsError(try store.removeAllInactive(
+            relationshipID: "room", isSending: { $0 == offer.jobID }
+        ))
+        XCTAssertEqual(try store.entries().count, 4)
+
+        // Notifications are posted on the main queue after the store lock is released.
+        func flushChanges() async {
+            await withCheckedContinuation { continuation in
+                DispatchQueue.main.async { continuation.resume() }
+            }
+        }
+        await flushChanges()
+        var changes = 0
+        let observer = NotificationCenter.default.publisher(for: RememberedRoomOutboxStore.didChange)
+            .filter { ($0.object as? RememberedRoomOutboxStore) === store }
+            .sink { _ in changes += 1 }
+        defer { observer.cancel() }
+        guard case .ready(nil) = await controller.removeAll(relationshipID: "room", sender: sender) else {
+            return XCTFail("Inactive files should be removable together")
+        }
+        await flushChanges()
+        XCTAssertEqual(changes, 1)
+        XCTAssertEqual(try RememberedRoomOutboxStore(fileURL: url).entries(), [other])
+        XCTAssertTrue(copies.allSatisfy { !files.fileExists(atPath: $0.path) })
+        XCTAssertEqual(try Data(contentsOf: original), Data([42]))
+    }
+
+    @MainActor
+    func testQueueRemovalKeepsPhotoUntilTheLastRoomReleasesIt() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let drafts = ShareDraftStore(rootDirectory: root.appendingPathComponent("drafts"))
+        let photo = try drafts.stage(
+            data: Data([23]), contentTypeIdentifier: "public.jpeg", mediaKind: .image,
+            preferredFileName: "photo.jpg"
+        )
+        let id = photo.descriptor.id
+        try drafts.claim(id: id)
+        let store = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("index.json"))
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        let first = try await queue(
+            photo.fileURLs, using: sender, in: store, access: ShareDraftLease(id: id, store: drafts)
+        )
+        let second = try store.enqueue(
+            relationshipID: "other", jobID: String(repeating: "c", count: 32),
+            sourcePaths: first.sourcePaths, shareDraftID: id, rootNames: first.rootNames,
+            itemCount: 1, directoryCount: 0, totalBytes: 1
+        )
+
+        let removed = try XCTUnwrap(store.remove(id: first.id))
+        try await sender.discardQueuedRoomManifestArtifacts([removed], store: store, draftStore: drafts)
+        XCTAssertEqual(try Data(contentsOf: photo.fileURLs[0]), Data([23]))
+        XCTAssertEqual(try store.entries(), [second])
+        let last = try XCTUnwrap(store.remove(id: second.id))
+        try await sender.discardQueuedRoomManifestArtifacts([last], store: store, draftStore: drafts)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: photo.fileURLs[0].path))
     }
 
     func testSevenDaysSinceCreationCannotBeExtendedByRetryOrLateDispatch() throws {
@@ -626,6 +716,12 @@ final class RememberedRoomOutboxTests: XCTestCase {
         let owners = try TransferCacheOwners(outbox: outbox)
         let cache = try TransferCacheStore(applicationSupportDirectory: root, includeSharedDrafts: false)
         XCTAssertThrowsError(try cache.discardSenderArtifacts(jobID: "../originals"))
+        let valid = jobs.appendingPathComponent("job-\(String(repeating: "a", count: 32)).json")
+        try Data([42]).write(to: valid)
+        XCTAssertThrowsError(try cache.discardSenderArtifacts(jobIDs: [
+            String(repeating: "a", count: 32), "../originals"
+        ]))
+        XCTAssertTrue(files.fileExists(atPath: valid.path))
         try cache.discardSenderArtifacts(jobID: id)
         try cache.discardSenderArtifacts(jobID: foreignID.lowercased())
         try cache.reconcileSources(protecting: owners, createdBefore: .distantFuture)
