@@ -103,6 +103,40 @@ class ManifestSessionRecoveryInstrumentedTest {
             assertTrue(TransferRepository.transfers.value.none { it.id == id })
         }
 
+    @Test
+    fun rejectedOutboxClaimPublishesNoCardAndStartsNoService() =
+        isolated { context, _ ->
+            var reserved: Long? = null
+            var notified = false
+            val failure = IllegalStateException("Queue write failed")
+            val result =
+                runCatching {
+                    TransferService.startSend(
+                        context,
+                        "fixture",
+                        "127.0.0.1:1",
+                        "",
+                        context.job,
+                        qrPayload = null,
+                        rememberLabel = null,
+                        rememberedRelationshipId = null,
+                        invitationCreator = true,
+                        beforeStart = { id ->
+                            reserved = id
+                            assertFalse(Thread.holdsLock(TransferRepository))
+                            assertTrue(TransferRepository.transfers.value.none { it.id == id })
+                            throw failure
+                        },
+                        onTerminal = { notified = true },
+                    )
+                }
+            assertEquals(failure, result.exceptionOrNull())
+            assertTrue(reserved != null)
+            assertFalse(notified)
+            assertEquals(0, context.starts)
+            assertTrue(TransferRepository.transfers.value.none { it.id == reserved })
+        }
+
     private fun isolated(test: (RecordingContext, Long) -> Unit) {
         val root = Files.createTempDirectory("envoix-session-restore").toFile()
         val id = TransferRepository.create(Direction.Send, "fixture")
@@ -123,6 +157,8 @@ class ManifestSessionRecoveryInstrumentedTest {
         var starts = 0
 
         override fun getFilesDir(): File = root
+
+        override fun startForegroundService(service: Intent): ComponentName? = startService(service)
 
         override fun startService(service: Intent): ComponentName? {
             assertEquals(TransferService::class.java.name, service.component?.className)

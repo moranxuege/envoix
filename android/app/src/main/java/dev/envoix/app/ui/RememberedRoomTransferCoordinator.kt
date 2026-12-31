@@ -74,14 +74,14 @@ internal class RememberedRoomTransferCoordinator private constructor(
     private var cachedOutbox = emptyList<RoomOutboxEntry>()
     private var outboxExpiryJob: Job? = null
     private val pendingOutgoing = mutableMapOf<String, PendingOutgoing>()
-    private val completedSends = ArrayDeque<CompletedSend>()
+    private val pendingResults = ArrayDeque<OutgoingResult>()
+    private var didReconcileLaunch = false
     private val transferRelationships = mutableMapOf<Long, String>()
     private val incomingExpiryJobs = mutableMapOf<String, Job>()
     private var activeRelationships = emptySet<String>()
 
     init {
         scope.launch {
-            runCatching { outbox.reconcileInterruptedAttempts() }
             reloadOutbox()
             launch {
                 outbox.changes.collect {
@@ -453,7 +453,11 @@ internal class RememberedRoomTransferCoordinator private constructor(
         val snapshot =
             runCatching {
                 relationshipMutationLock.withLock {
-                    settleCompletedSends()
+                    if (!didReconcileLaunch) {
+                        outbox.reconcileInterruptedAttempts()
+                        didReconcileLaunch = true
+                    }
+                    settlePendingResults()
                     outbox.refreshForExpiry().also { it.expired.forEach(::releaseArtifacts) }
                 }
             }.getOrElse { error ->
@@ -534,7 +538,7 @@ internal class RememberedRoomTransferCoordinator private constructor(
 
     private suspend fun dispatchIfPossible() {
         dispatchLock.withLock {
-            if (pendingOutgoing.isNotEmpty()) return
+            if (pendingOutgoing.isNotEmpty() || pendingResults.isNotEmpty()) return
             if (cachedOutbox.any {
                     it.state == RoomOutboxState.Offering ||
                         it.state == RoomOutboxState.Transferring
@@ -564,11 +568,7 @@ internal class RememberedRoomTransferCoordinator private constructor(
                     InviteCodec.generate("send", it.broker, it.relay)
                 }
             if (peer == null || invitation == null) {
-                outbox.markNeedsAttention(
-                    claimed.id,
-                    "A fresh transfer invitation could not be created.",
-                    expectedOfferId = offerId,
-                )
+                failOffer(claimed.id, offerId, "A fresh transfer invitation could not be created.")
                 return
             }
             pendingOutgoing[offerId] =
@@ -593,12 +593,11 @@ internal class RememberedRoomTransferCoordinator private constructor(
                     )
                 }
             if (result.isFailure) {
-                pendingOutgoing.remove(offerId)
-                outbox.markNeedsAttention(
-                    claimed.id,
+                finishRejectedOffer(
+                    claimed.relationshipId,
+                    offerId,
                     result.exceptionOrNull()?.message
                         ?: "The file offer could not be delivered.",
-                    expectedOfferId = offerId,
                 )
             }
         }
@@ -630,14 +629,15 @@ internal class RememberedRoomTransferCoordinator private constructor(
                     rememberLabel = null,
                     rememberedRelationshipId = null,
                     invitationCreator = true,
+                    beforeStart = { id ->
+                        check(outbox.markTransferring(entryId, offerId, id)) {
+                            "The queued transfer changed before the send could start."
+                        }
+                    },
                     onTerminal = { finishOutgoing(entryId, it) },
                 )
             }.getOrElse { error ->
-                outbox.markNeedsAttention(
-                    entryId,
-                    error.message ?: "The accepted transfer could not start.",
-                    expectedOfferId = offerId,
-                )
+                failOffer(entryId, offerId, error.message ?: "The accepted transfer could not start.")
                 return
             }
         val currentLabel =
@@ -652,74 +652,71 @@ internal class RememberedRoomTransferCoordinator private constructor(
             groupId = TransferActivityGroup.remembered(relationshipId),
             groupLabel = currentLabel,
         )
-        if (!outbox.markTransferring(entryId, offerId, transferId)) {
-            TransferService.cancel(appContext, transferId)
-            return
-        }
         transferRelationships[transferId] = relationshipId
         reloadOutbox()
     }
 
-    private suspend fun finishRejectedOffer(
+    private fun finishRejectedOffer(
         relationshipId: String,
         offerId: String,
         message: String,
     ) {
         val pending = takePendingOffer(relationshipId, offerId) ?: return
-        outbox.markNeedsAttention(
-            pending.entry.id,
-            message,
-            expectedOfferId = offerId,
-        )
-        reloadOutbox()
+        failOffer(pending.entry.id, offerId, message)
     }
 
-    private suspend fun interruptPendingOffer(
+    private fun interruptPendingOffer(
         relationshipId: String,
         message: String,
     ) {
-        val pending =
-            pendingOutgoing.values.firstOrNull {
-                it.entry.relationshipId == relationshipId
-            } ?: return
-        val offerId = pending.entry.offerId ?: return
-        pendingOutgoing.remove(offerId)
-        outbox.markNeedsAttention(
-            pending.entry.id,
-            message,
-            expectedOfferId = offerId,
-        )
-        reloadOutbox()
+        val pending = pendingOutgoing.values.firstOrNull { it.entry.relationshipId == relationshipId }
+        val offerId = pending?.entry?.offerId ?: return
+        finishRejectedOffer(relationshipId, offerId, message)
+    }
+
+    private fun failOffer(
+        entryId: String,
+        offerId: String,
+        message: String,
+    ) {
+        pendingResults.addLast(OutgoingResult.NeedsAttention(entryId, message, offerId = offerId))
+        // The caller may still hold dispatchLock.
+        scope.launch { reloadOutbox() }
     }
 
     private fun finishOutgoing(
         entryId: String,
         transfer: Transfer,
     ) {
-        // Dispatch on the coordinator so even a synchronous start failure is
-        // settled after markTransferring has recorded the attempt id.
-        val result = CompletedSend(entryId, transfer.id, transfer.status, transfer.error)
+        val id = transfer.id
+        val result =
+            if (transfer.status == Status.Delivered) {
+                OutgoingResult.Delivered(entryId, id)
+            } else {
+                OutgoingResult.NeedsAttention(entryId, transfer.error ?: "The transfer did not finish.", transferId = id)
+            }
         scope.launch {
-            transferRelationships.remove(result.transferId)
-            completedSends.addLast(result)
+            transferRelationships.remove(id)
+            pendingResults.addLast(result)
             reloadOutbox()
         }
     }
 
-    private fun settleCompletedSends() {
-        while (completedSends.isNotEmpty()) {
-            val result = completedSends.first()
-            if (result.status == Status.Delivered) {
-                outbox.remove(result.entryId, expectedTransferId = result.transferId)?.let(::releaseArtifacts)
-            } else {
-                outbox.markNeedsAttention(
-                    result.entryId,
-                    result.error ?: "The transfer did not finish.",
-                    expectedTransferId = result.transferId,
-                )
+    private fun settlePendingResults() {
+        while (pendingResults.isNotEmpty()) {
+            when (val result = pendingResults.first()) {
+                is OutgoingResult.Delivered ->
+                    outbox.remove(result.entryId, expectedTransferId = result.transferId)?.let(::releaseArtifacts)
+                is OutgoingResult.NeedsAttention ->
+                    outbox.markNeedsAttention(
+                        result.entryId,
+                        result.message,
+                        expectedOfferId = result.offerId,
+                        expectedTransferId = result.transferId,
+                    )
             }
             // Leave the result for the next refresh if persistence throws.
-            completedSends.removeFirst()
+            pendingResults.removeFirst()
         }
     }
 
@@ -834,12 +831,19 @@ internal class RememberedRoomTransferCoordinator private constructor(
         ManifestSourceCache.releaseIfUnused(appContext, entry.jobId, excludingEntryId = entry.id)
     }
 
-    private data class CompletedSend(
-        val entryId: String,
-        val transferId: Long,
-        val status: Status,
-        val error: String?,
-    )
+    private sealed interface OutgoingResult {
+        data class Delivered(
+            val entryId: String,
+            val transferId: Long,
+        ) : OutgoingResult
+
+        data class NeedsAttention(
+            val entryId: String,
+            val message: String,
+            val offerId: String? = null,
+            val transferId: Long? = null,
+        ) : OutgoingResult
+    }
 
     private data class PendingOutgoing(
         val entry: RoomOutboxEntry,

@@ -31,18 +31,19 @@ object TransferRepository {
         nextId = maxOf(nextId, min)
     }
 
-    /** Allocate an id + seed a Connecting card; returns the id. */
-    @Synchronized
+    /** Reserve an id, then publish a Connecting card once its owner accepts it. */
     fun create(
         direction: Direction,
         room: String,
         activityGroupId: String? = null,
         activityGroupLabel: String? = null,
+        beforePublish: ((Long) -> Unit)? = null,
         onTerminal: ((Transfer) -> Unit)? = null,
     ): Long {
-        val id = nextId++
-        if (onTerminal != null) terminalListeners[id] = onTerminal
-        _transfers.value = _transfers.value +
+        val id = synchronized(this) { nextId++ }
+        // A room claim can write to disk. Never hold the card lock across it.
+        beforePublish?.invoke(id)
+        val transfer =
             Transfer(
                 id = id,
                 direction = direction,
@@ -50,6 +51,10 @@ object TransferRepository {
                 activityGroupId = activityGroupId,
                 activityGroupLabel = activityGroupLabel,
             )
+        synchronized(this) {
+            if (onTerminal != null) terminalListeners[id] = onTerminal
+            _transfers.value = _transfers.value + transfer
+        }
         return id
     }
 

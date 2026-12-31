@@ -1252,6 +1252,7 @@ class TransferService : Service() {
             rememberLabel: String?,
             rememberedRelationshipId: String?,
             invitationCreator: Boolean = qrPayload != null,
+            beforeStart: ((Long) -> Unit)? = null,
             onTerminal: ((Transfer) -> Unit)? = null,
         ): Long {
             // Own the prepared job with a visible card before crossing the
@@ -1264,7 +1265,13 @@ class TransferService : Service() {
                 } else {
                     room
                 }
-            val id = TransferRepository.create(Direction.Send, activityReference, onTerminal = onTerminal)
+            val id =
+                TransferRepository.create(
+                    Direction.Send,
+                    activityReference,
+                    beforePublish = beforeStart,
+                    onTerminal = onTerminal,
+                )
             TransferRepository.update(id) { it.copy(jobId = jobId) }
             try {
                 launch(
