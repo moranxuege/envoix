@@ -52,36 +52,55 @@ pub(crate) fn bind_object_revision(hash: &mut blake3::Hasher, metadata: &Metadat
 }
 
 pub(crate) async fn open_private(path: &Path, create: bool) -> io::Result<(fs::File, Metadata)> {
-    let mut options = fs::OpenOptions::new();
+    let mut options = std::fs::OpenOptions::new();
     options.write(true).create(create).truncate(false);
     #[cfg(unix)]
-    options.mode(0o600);
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     open(path, options, true).await
 }
 
 pub(crate) async fn open_private_append(path: &Path) -> io::Result<fs::File> {
-    let mut options = fs::OpenOptions::new();
+    let mut options = std::fs::OpenOptions::new();
     options.append(true);
     open(path, options, true).await.map(|(file, _)| file)
 }
 
 pub(crate) async fn open_read_only(path: &Path, private: bool) -> io::Result<(fs::File, Metadata)> {
-    open(path, fs::OpenOptions::new(), private).await
+    open(path, std::fs::OpenOptions::new(), private).await
 }
 
 async fn open(
     path: &Path,
-    mut options: fs::OpenOptions,
+    options: std::fs::OpenOptions,
     private: bool,
 ) -> io::Result<(fs::File, Metadata)> {
+    let path = path.to_owned();
+    // Opening the descriptor and checking its metadata are one filesystem
+    // operation from the async caller's perspective.
+    let (file, metadata) =
+        tokio::task::spawn_blocking(move || open_checked(&path, options, private))
+            .await
+            .map_err(io::Error::other)??;
+    Ok((fs::File::from_std(file), metadata))
+}
+
+pub(crate) fn open_checked(
+    path: &Path,
+    mut options: std::fs::OpenOptions,
+    private: bool,
+) -> io::Result<(std::fs::File, Metadata)> {
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt as _;
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt as _;
     options.read(true);
     #[cfg(unix)]
     options
         .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32);
     #[cfg(windows)]
     options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
-    let file = options.open(path).await?;
-    let metadata = file.metadata().await?;
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
     if !metadata.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -103,10 +122,9 @@ async fn open(
 /// Volume serial and both halves of the file index from the checked handle.
 #[cfg(windows)]
 pub(crate) fn checked_windows_file_key(
-    file: &fs::File,
+    file: &impl std::os::windows::io::AsRawHandle,
     private: bool,
 ) -> io::Result<(u32, u32, u32)> {
-    use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_REPARSE_POINT, GetFileInformationByHandle,
     };
