@@ -64,6 +64,170 @@ async fn platform_preplanned_root_name_is_frozen_into_accept() {
 }
 
 #[tokio::test]
+async fn planning_ignores_internal_names_and_rejects_invalid_platform_components() {
+    let temporary = tempdir().unwrap();
+    let target = temporary.path().join("received");
+    let offer = offer();
+    for name in ["nested/item", "two\\parts", "..", ".envoix-ledgers-v2"] {
+        let mut destination = request(target.clone());
+        destination.preplanned_root_names = Some(vec![RootPlanV2 {
+            root_id: 0,
+            planned_name: name.to_owned(),
+        }]);
+        assert!(
+            matches!(
+                DestinationWritePlanV2::create(&offer, destination).await,
+                Err(DestinationPlanErrorV2::InvalidEntryState)
+            ),
+            "{name}"
+        );
+    }
+    let mut manifest = offer.manifest;
+    let name = ".envoix-ledgers-v2";
+    manifest.entries[0].component = name.to_owned();
+    manifest.roots[0].requested_name = name.to_owned();
+    let internal = build_manifest_offer_v2(manifest).unwrap();
+    let plan = DestinationWritePlanV2::create(&internal, request(target))
+        .await
+        .unwrap();
+    assert_eq!(plan.root_plans[0].planned_name, ".envoix-ledgers-v2 (1)");
+}
+
+#[tokio::test]
+async fn planning_rolls_back_the_entire_batch_on_a_late_reservation_conflict() {
+    let temporary = tempdir().unwrap();
+    let target = temporary.path().join("received");
+    let existing = DestinationWritePlanV2::create(&offer(), request(target.clone()))
+        .await
+        .unwrap();
+    let held = &existing.reservations[0];
+    let owner = fs::read(held).await.unwrap();
+    let multi = small_roots_offer((reservations::MAX_OPEN_MARKERS + 2) as u32);
+    let mut destination = request(target.clone());
+    let mut names = multi
+        .manifest
+        .roots
+        .iter()
+        .map(|root| RootPlanV2 {
+            root_id: root.root_id,
+            planned_name: root.requested_name.clone(),
+        })
+        .collect::<Vec<_>>();
+    names
+        .last_mut()
+        .unwrap()
+        .planned_name
+        .clone_from(&existing.root_plans[0].planned_name);
+    destination.preplanned_root_names = Some(names);
+    assert!(matches!(
+        DestinationWritePlanV2::create(&multi, destination).await,
+        Err(DestinationPlanErrorV2::DestinationContended)
+    ));
+    assert_eq!(fs::read(held).await.unwrap(), owner);
+    assert_eq!(
+        std::fs::read_dir(held.parent().unwrap()).unwrap().count(),
+        1
+    );
+    let mut retry = request(target);
+    retry.preplanned_root_names = Some(vec![RootPlanV2 {
+        root_id: 0,
+        planned_name: multi.manifest.roots[0].requested_name.clone(),
+    }]);
+    DestinationWritePlanV2::create(&small_roots_offer(1), retry)
+        .await
+        .unwrap();
+    assert_eq!(fs::read(held).await.unwrap(), owner);
+}
+
+#[tokio::test]
+async fn planning_persisted_names_and_reservations_must_correspond_in_order() {
+    let temporary = tempdir().unwrap();
+    let mut plan = finalization_plan(&small_roots_offer(2), temporary.path(), true).await;
+    plan.reservations.swap(0, 1);
+    assert!(matches!(
+        plan.validate_shape(),
+        Err(DestinationPlanErrorV2::InvalidEntryState)
+    ));
+    plan.reservations.swap(0, 1);
+    plan.staging_directory.set_file_name("another-job");
+    assert!(matches!(
+        plan.validate_shape(),
+        Err(DestinationPlanErrorV2::InvalidEntryState)
+    ));
+}
+
+#[tokio::test]
+async fn planning_failed_store_write_frees_names_for_a_new_attempt() {
+    let temporary = tempdir().unwrap();
+    let offer = small_roots_offer(2);
+    let destination = request(temporary.path().join("received"));
+    let store = DestinationPlanStoreV2::new(temporary.path().join("plans"));
+    let path = store.path(offer.manifest.job_id, offer.manifest.generation);
+    fs::create_dir_all(path.with_extension("tmp"))
+        .await
+        .unwrap();
+    assert!(
+        store
+            .create_and_save(&offer, destination.clone())
+            .await
+            .is_err()
+    );
+    assert!(!path.exists());
+    fs::remove_dir(path.with_extension("tmp")).await.unwrap();
+    let plan = store.create_and_save(&offer, destination).await.unwrap();
+    for (root, planned) in offer.manifest.roots.iter().zip(&plan.root_plans) {
+        assert_eq!(root.requested_name, planned.planned_name);
+    }
+    let other_generation = plan.generation + 1;
+    fs::copy(&path, store.path(plan.job_id, other_generation))
+        .await
+        .unwrap();
+    assert!(matches!(
+        store.load(plan.job_id, other_generation).await,
+        Err(DestinationPlanErrorV2::InvalidEntryState)
+    ));
+    assert_eq!(
+        store.load(plan.job_id, plan.generation).await.unwrap(),
+        Some(plan)
+    );
+}
+
+#[tokio::test]
+async fn planning_does_not_publish_under_a_replaced_reservation() {
+    let temporary = tempdir().unwrap();
+    let (manifest, mut provider, verified) = staged_small_roots(temporary.path(), 1).await;
+    let marker = provider.plan.reservations[0].clone();
+    let destination = provider.plan.target_path_for_root(0).unwrap();
+    let other_owner = format!("{}:0", encode_job_id(JobIdV2([0x62; 16])));
+    fs::write(&marker, other_owner.as_bytes()).await.unwrap();
+    let result = provider.commit_job(&manifest, &verified).await;
+    assert!(matches!(
+        result,
+        Err(ManifestV2DataError::Destination(
+            DestinationPlanErrorV2::ReservationLost
+        ))
+    ));
+    assert!(!destination.exists());
+    assert_eq!(fs::read(marker).await.unwrap(), other_owner.as_bytes());
+}
+
+#[tokio::test]
+async fn planning_replaying_a_save_preserves_the_next_jobs_reservation() {
+    let temporary = tempdir().unwrap();
+    let (manifest, mut provider, verified) = staged_small_roots(temporary.path(), 1).await;
+    let marker = provider.plan.reservations[0].clone();
+    let results = provider.commit_job(&manifest, &verified).await.unwrap();
+    assert!(!marker.exists());
+    let other_owner = format!("{}:0", encode_job_id(JobIdV2([0x62; 16])));
+    fs::write(&marker, other_owner.as_bytes()).await.unwrap();
+    assert_eq!(
+        provider.commit_job(&manifest, &verified).await.unwrap(),
+        results
+    );
+    assert_eq!(fs::read(marker).await.unwrap(), other_owner.as_bytes());
+}
+
+#[tokio::test]
 async fn late_collision_fails_without_changing_the_accepted_name() {
     let temporary = tempdir().unwrap();
     let target = temporary.path().join("received");
@@ -294,6 +458,9 @@ fn portable_components_keep_distinct_siblings_safe_across_platforms() {
     assert_eq!(allocate("a_b (1).txt"), "a_b (1).txt");
     assert_eq!(allocate("a?b.TXT"), "a_b (2).TXT");
     assert_eq!(allocate("a_b.txt"), "a_b (3).txt");
+    let directory =
+        allocate_in_memory_name("A_B.txt", false, &mut occupied, str::to_lowercase).unwrap();
+    assert_eq!(directory, "A_B.txt (1)");
 }
 
 #[test]
@@ -742,10 +909,7 @@ async fn finalization_uses_only_a_current_stamp_for_direct_save() {
     }
 }
 
-async fn staged_small_roots(
-    directory: &Path,
-    count: u32,
-) -> (ManifestV2, LocalDestinationProviderV2, Vec<VerifiedEntryV2>) {
+fn small_roots_offer(count: u32) -> ManifestOfferV2 {
     let mut manifest = offer().manifest;
     let root = manifest.roots.pop().unwrap();
     let entry = manifest.entries.pop().unwrap();
@@ -765,7 +929,14 @@ async fn staged_small_roots(
     }
     manifest.totals.file_count = count;
     manifest.totals.total_plaintext_bytes = u64::from(count) * FILE_BYTES.len() as u64;
-    let offer = build_manifest_offer_v2(manifest).unwrap();
+    build_manifest_offer_v2(manifest).unwrap()
+}
+
+async fn staged_small_roots(
+    directory: &Path,
+    count: u32,
+) -> (ManifestV2, LocalDestinationProviderV2, Vec<VerifiedEntryV2>) {
+    let offer = small_roots_offer(count);
     let plan = finalization_plan(&offer, directory, true).await;
     let mut provider = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
         .await

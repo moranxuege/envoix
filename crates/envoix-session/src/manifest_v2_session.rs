@@ -1136,16 +1136,10 @@ where
             .map_err(session_destination_error)?;
             plan
         }
-        None if initial_request => {
-            let plan = DestinationWritePlanV2::create(offer, destination.clone())
-                .await
-                .map_err(session_destination_error)?;
-            plan_store
-                .save(&plan)
-                .await
-                .map_err(session_destination_error)?;
-            plan
-        }
+        None if initial_request => plan_store
+            .create_and_save(offer, destination.clone())
+            .await
+            .map_err(session_destination_error)?,
         None => {
             return Err(CoreError::Cause {
                 cause: TransferCause::ReceiverDestinationUnavailable,

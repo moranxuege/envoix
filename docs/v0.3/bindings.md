@@ -167,8 +167,11 @@ not re-enter the application Engine that invoked it.
 
 `ManifestV2PlatformDestination` is the typed exception to Rust-owned local
 filesystem output. It freezes public root names before Accept and asynchronously
-commits platform-owned roots before receiver results or delivery proof. The
-port exchanges bounded records only; invitation material and file bytes never
+commits platform-owned roots before receiver results or delivery proof. A
+provider must choose a distinct single component for every root and skip
+all `reserved_names` supplied by the core, including the staging, reservation
+and ledger directories. The core checks this plan before claiming names.
+The port exchanges bounded records. Invitation material and file bytes never
 cross it. A successful platform completion returns final root names and URIs,
 while private verified staging paths remain internal.
 

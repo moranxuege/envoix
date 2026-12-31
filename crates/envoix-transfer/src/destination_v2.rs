@@ -2,6 +2,8 @@
 
 #[path = "receiver_blocks.rs"]
 mod receiver_blocks;
+#[path = "reservations_v2.rs"]
+mod reservations;
 
 use crate::local_file::{open_private, open_read_only};
 use receiver_blocks::{Revision, VerifiedBlocks};
@@ -22,6 +24,7 @@ use envoix_protocol::manifest_v2::{
 use envoix_protocol::manifest_v2_frames::{
     EntryBlockV2, EntryCompletionChoiceV2, EntryDispositionV2, EntryPlanV2, EntryResultKindV2,
     EntryStartV2, JobGenerationV2, ManifestAcceptV2, ProofCapabilityV2, RootPlanV2,
+    validate_destination_component_v2,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -34,6 +37,10 @@ pub const POST_SAVE_RESERVE_BYTES: u64 = 64 * 1024 * 1024;
 pub const AUTO_RECEIVE_PLAINTEXT_LIMIT_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 const LOCAL_SAVE_LEDGER_SCHEMA_VERSION: u16 = 1;
+const DIRECT_STAGING_DIR: &str = ".envoix-staging-v2";
+const COPY_STAGING_DIR: &str = "envoix-staging-v2";
+const RESERVATIONS_DIR: &str = ".envoix-reservations-v2";
+const LEDGERS_DIR: &str = ".envoix-ledgers-v2";
 // Limit crash-time adoption to at most one block of small direct files.
 // Directories, large files and explicit copies keep individual save barriers.
 const MAX_SAVE_BATCH_ROOTS: usize = 64;
@@ -116,6 +123,22 @@ pub struct DestinationRequestV2 {
     /// Platform providers may allocate public root names before Accept. When
     /// supplied, the private staging plan must preserve them exactly.
     pub preplanned_root_names: Option<Vec<RootPlanV2>>,
+}
+
+impl DestinationRequestV2 {
+    /// Internal folders that can first appear after a public name is chosen.
+    pub const RESERVED_NAMES: [&'static str; 3] =
+        [DIRECT_STAGING_DIR, RESERVATIONS_DIR, LEDGERS_DIR];
+
+    pub fn valid_root_name(name: &str) -> bool {
+        validate_destination_component_v2(name).is_ok() && !Self::reserved_name(name)
+    }
+
+    fn reserved_name(name: &str) -> bool {
+        Self::RESERVED_NAMES
+            .iter()
+            .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    }
 }
 
 impl fmt::Debug for DestinationRequestV2 {
@@ -213,6 +236,12 @@ impl DestinationWritePlanV2 {
         offer: &ManifestOfferV2,
         mut request: DestinationRequestV2,
     ) -> Result<Self, DestinationPlanErrorV2> {
+        if let Some(roots) = &request.preplanned_root_names {
+            if roots.len() != offer.manifest.roots.len() {
+                return Err(DestinationPlanErrorV2::InvalidEntryState);
+            }
+            validate_root_names(roots)?;
+        }
         fs::create_dir_all(&request.target_directory).await?;
         request.target_directory = fs::canonicalize(&request.target_directory).await?;
         if let Some(staging) = &request.copy_staging_directory {
@@ -270,66 +299,33 @@ impl DestinationWritePlanV2 {
         let staging_directory = match mode {
             DestinationModeV2::DirectSave => request
                 .target_directory
-                .join(".envoix-staging-v2")
+                .join(DIRECT_STAGING_DIR)
                 .join(&job_hex),
             DestinationModeV2::CopyAfterVerify => request
                 .copy_staging_directory
                 .ok_or(DestinationPlanErrorV2::MissingCopyStaging)?
-                .join("envoix-staging-v2")
+                .join(COPY_STAGING_DIR)
                 .join(&job_hex),
         };
         fs::create_dir_all(&staging_directory).await?;
         restrict_private_directory(&staging_directory).await?;
-        let reservation_directory = request.target_directory.join(".envoix-reservations-v2");
+        let reservation_directory = request.target_directory.join(RESERVATIONS_DIR);
         fs::create_dir_all(&reservation_directory).await?;
         restrict_private_directory(&reservation_directory).await?;
-        let mut occupied_names = destination_names(&request.target_directory).await?;
-        let mut root_plans = Vec::with_capacity(offer.manifest.roots.len());
-        let mut reservations = Vec::with_capacity(offer.manifest.roots.len());
-        if let Some(preplanned) = request.preplanned_root_names.take() {
-            validate_preplanned_roots(&offer.manifest, &preplanned)?;
-            for root in preplanned {
-                let reservation = reserve_exact_name(
-                    &reservation_directory,
-                    &root.planned_name,
-                    &mut occupied_names,
-                    offer.manifest.job_id,
-                    root.root_id,
-                )
-                .await?;
-                root_plans.push(root);
-                reservations.push(reservation);
-            }
-        } else {
-            for root in &offer.manifest.roots {
-                let base = provider_safe_component(&root.requested_name);
-                let preserve_extension = offer.manifest.entries[root.root_entry_id as usize].kind
-                    == ManifestEntryKindV2::RegularFile;
-                let (planned_name, reservation) = reserve_keep_both_name(
-                    &reservation_directory,
-                    &base,
-                    preserve_extension,
-                    &mut occupied_names,
-                    offer.manifest.job_id,
-                    root.root_id,
-                )
-                .await?;
-                root_plans.push(RootPlanV2 {
-                    root_id: root.root_id,
-                    planned_name,
-                });
-                reservations.push(reservation);
-            }
-        }
+        let storage_domain =
+            local_storage_domain(&request.target_directory, request.stable_object_identity).await?;
+        // The last fallible step acquires the complete batch or rolls it back.
+        let (root_plans, reservations) = reservations::reserve(
+            request.target_directory.clone(),
+            &offer.manifest,
+            request.preplanned_root_names,
+        )
+        .await?;
         Ok(Self {
             job_id: offer.manifest.job_id,
             generation: offer.manifest.generation,
             mode,
-            storage_domain: local_storage_domain(
-                &request.target_directory,
-                request.stable_object_identity,
-            )
-            .await?,
+            storage_domain,
             plan_revision: 1,
             root_plans,
             exceptional_transfer_approved: exceptional_transfer,
@@ -410,9 +406,10 @@ impl DestinationWritePlanV2 {
                 .as_ref()
                 .ok_or(DestinationPlanErrorV2::MissingCopyStaging)?;
             let staging = fs::canonicalize(staging).await?;
-            if !self
-                .staging_directory
-                .starts_with(staging.join("envoix-staging-v2"))
+            if self.staging_directory
+                != staging
+                    .join(COPY_STAGING_DIR)
+                    .join(encode_job_id(self.job_id))
             {
                 return Err(DestinationPlanErrorV2::InvalidEntryState);
             }
@@ -456,43 +453,35 @@ impl DestinationWritePlanV2 {
     }
 
     fn validate_shape(&self) -> Result<(), DestinationPlanErrorV2> {
-        let unique_root_names = self
-            .root_plans
-            .iter()
-            .map(|root| name_equivalence_key(&root.planned_name))
-            .collect::<HashSet<_>>();
-        let unique_reservations = self.reservations.iter().collect::<HashSet<_>>();
         if self.job_id.0 == [0; 16]
             || self.generation == 0
             || self.plan_revision == 0
             || self.root_plans.is_empty()
             || self.root_plans.len() != self.reservations.len()
-            || unique_root_names.len() != self.root_plans.len()
-            || unique_reservations.len() != self.reservations.len()
             || self
                 .reuse_entry_ids
                 .windows(2)
                 .any(|pair| pair[0] >= pair[1])
-            || self.root_plans.iter().enumerate().any(|(index, root)| {
-                root.root_id != index as u32
-                    || root.planned_name.is_empty()
-                    || provider_safe_component(&root.planned_name) != root.planned_name
-            })
         {
             return Err(DestinationPlanErrorV2::InvalidEntryState);
         }
-        let reservation_directory = self.target_directory.join(".envoix-reservations-v2");
-        if self.reservations.iter().any(|reservation| {
-            reservation.parent() != Some(reservation_directory.as_path())
-                || reservation.extension().and_then(|value| value.to_str()) != Some("reservation")
-        }) {
-            return Err(DestinationPlanErrorV2::InvalidEntryState);
+        validate_root_names(&self.root_plans)?;
+        let directory = self.target_directory.join(RESERVATIONS_DIR);
+        for (root, path) in self.root_plans.iter().zip(&self.reservations) {
+            if *path != reservations::marker(&directory, &root.planned_name) {
+                return Err(DestinationPlanErrorV2::InvalidEntryState);
+            }
         }
-        if self.mode == DestinationModeV2::DirectSave
-            && !self
+        let job = encode_job_id(self.job_id);
+        let valid_staging = match self.mode {
+            DestinationModeV2::DirectSave => {
+                self.staging_directory == self.target_directory.join(DIRECT_STAGING_DIR).join(job)
+            }
+            DestinationModeV2::CopyAfterVerify => self
                 .staging_directory
-                .starts_with(self.target_directory.join(".envoix-staging-v2"))
-        {
+                .ends_with(Path::new(COPY_STAGING_DIR).join(job)),
+        };
+        if !valid_staging {
             return Err(DestinationPlanErrorV2::InvalidEntryState);
         }
         Ok(())
@@ -570,6 +559,36 @@ impl DestinationPlanStoreV2 {
         }
     }
 
+    /// Transfer ownership of the new reservations to a durable plan. A
+    /// disconnect during the first save must not abandon just the markers.
+    pub async fn create_and_save(
+        &self,
+        offer: &ManifestOfferV2,
+        request: DestinationRequestV2,
+    ) -> Result<DestinationWritePlanV2, DestinationPlanErrorV2> {
+        let plan = DestinationWritePlanV2::create(offer, request).await?;
+        let store = self.clone();
+        tokio::spawn(async move {
+            if let Err(error) = store.save(&plan).await {
+                // The rename may have succeeded before the directory sync
+                // failed. Only roll back when publication is known to be absent.
+                let path = store.path(plan.job_id, plan.generation);
+                if fs::symlink_metadata(path)
+                    .await
+                    .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+                    && let Err(cleanup) =
+                        reservations::release(plan.reservations, plan.job_id).await
+                {
+                    tracing::warn!(kind = ?cleanup.kind(), "destination plan rollback incomplete");
+                }
+                return Err(error);
+            }
+            Ok(plan)
+        })
+        .await
+        .map_err(std::io::Error::other)?
+    }
+
     pub async fn save(&self, plan: &DestinationWritePlanV2) -> Result<(), DestinationPlanErrorV2> {
         plan.validate_shape()?;
         fs::create_dir_all(&self.directory).await?;
@@ -594,6 +613,9 @@ impl DestinationPlanStoreV2 {
         let plan: DestinationWritePlanV2 = serde_json::from_slice(&bytes)
             .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
         plan.validate_shape()?;
+        if plan.job_id != job_id || plan.generation != generation {
+            return Err(DestinationPlanErrorV2::InvalidEntryState);
+        }
         Ok(Some(plan))
     }
 
@@ -788,8 +810,7 @@ impl LocalDestinationProviderV2 {
         if fs::canonicalize(&plan.target_directory).await? != plan.target_directory {
             return Err(DestinationPlanErrorV2::InvalidEntryState);
         }
-        let plan_store =
-            DestinationPlanStoreV2::new(plan.target_directory.join(".envoix-ledgers-v2"));
+        let plan_store = DestinationPlanStoreV2::new(plan.target_directory.join(LEDGERS_DIR));
         if let Some(durable_plan) = plan_store.load(plan.job_id, plan.generation).await? {
             if durable_plan.plan_revision < plan.plan_revision
                 || durable_plan.storage_domain != plan.storage_domain
@@ -807,14 +828,11 @@ impl LocalDestinationProviderV2 {
         }
         restrict_private_directory(&plan.staging_directory).await?;
         let (entry_paths, entry_overrides) = build_entry_paths(&plan, &manifest)?;
-        let save_ledger_path = plan
-            .target_directory
-            .join(".envoix-ledgers-v2")
-            .join(format!(
-                "save-{}-{}.json",
-                encode_job_id(plan.job_id),
-                plan.generation
-            ));
+        let save_ledger_path = plan.target_directory.join(LEDGERS_DIR).join(format!(
+            "save-{}-{}.json",
+            encode_job_id(plan.job_id),
+            plan.generation
+        ));
         let manifest_digest = build_manifest_offer_v2(manifest.clone())
             .map_err(|_| DestinationPlanErrorV2::InvalidEntryState)?
             .structural_digest;
@@ -1252,7 +1270,7 @@ impl LocalDestinationProviderV2 {
         if self.plan.mode == DestinationModeV2::CopyAfterVerify {
             self.plan
                 .target_directory
-                .join(".envoix-staging-v2")
+                .join(DIRECT_STAGING_DIR)
                 .join(encode_job_id(self.plan.job_id))
                 .join(format!("copy-root-{root_id}"))
         } else {
@@ -1434,9 +1452,12 @@ impl LocalDestinationProviderV2 {
             .plan
             .target_path_for_root(root_id)
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
-        if !fs::try_exists(&self.plan.reservations[root_id as usize]).await? {
-            return Err(DestinationPlanErrorV2::ReservationLost);
-        }
+        reservations::check(
+            self.plan.reservations[root_id as usize].clone(),
+            self.plan.job_id,
+            root_id,
+        )
+        .await?;
         match exclusive_rename(source, &final_path) {
             Ok(()) => Ok(()),
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -1799,13 +1820,7 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
                 final_component_override: override_name,
             });
         }
-        for reservation in &self.plan.reservations {
-            match fs::remove_file(reservation).await {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
+        reservations::release(self.plan.reservations.clone(), self.plan.job_id).await?;
         Ok(results)
     }
 
@@ -1894,7 +1909,7 @@ fn build_entry_paths(
 ) -> Result<(Vec<PathBuf>, Vec<Option<String>>), DestinationPlanErrorV2> {
     let mut paths = Vec::with_capacity(manifest.entries.len());
     let mut overrides = Vec::with_capacity(manifest.entries.len());
-    let mut occupied: BTreeMap<u32, HashMap<String, u32>> = BTreeMap::new();
+    let mut occupied: BTreeMap<u32, HashMap<String, [u32; 2]>> = BTreeMap::new();
     for entry in &manifest.entries {
         let root = &manifest.roots[entry.root_id as usize];
         if entry.entry_id == root.root_entry_id {
@@ -1928,17 +1943,6 @@ fn build_entry_paths(
     Ok((paths, overrides))
 }
 
-async fn destination_names(directory: &Path) -> Result<HashSet<String>, std::io::Error> {
-    let mut names = HashSet::new();
-    let mut entries = fs::read_dir(directory).await?;
-    while let Some(entry) = entries.next_entry().await? {
-        if let Some(name) = entry.file_name().to_str() {
-            names.insert(name_equivalence_key(name));
-        }
-    }
-    Ok(names)
-}
-
 async fn discover_known_reuse_entries(
     offer: &ManifestOfferV2,
     target_directory: &Path,
@@ -1969,93 +1973,14 @@ async fn discover_known_reuse_entries(
     Ok(reusable)
 }
 
-async fn reserve_keep_both_name(
-    reservation_directory: &Path,
-    base: &str,
-    preserve_extension: bool,
-    occupied: &mut HashSet<String>,
-    job_id: JobIdV2,
-    root_id: u32,
-) -> Result<(String, PathBuf), DestinationPlanErrorV2> {
-    for suffix in 0_u32..10_000 {
-        let candidate = if suffix == 0 {
-            base.to_owned()
-        } else {
-            component_with_suffix(base, suffix, preserve_extension)
-        };
-        let key = name_equivalence_key(&candidate);
-        if occupied.contains(&key) {
-            continue;
-        }
-        let reservation_key = blake3::hash(key.as_bytes()).to_hex().to_string();
-        let reservation = reservation_directory.join(format!("{reservation_key}.reservation"));
-        match fs::OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&reservation)
-            .await
-        {
-            Ok(mut file) => {
-                file.write_all(format!("{}:{root_id}", encode_job_id(job_id)).as_bytes())
-                    .await?;
-                file.flush().await?;
-                file.sync_all().await?;
-                occupied.insert(key);
-                return Ok((candidate, reservation));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error.into()),
-        }
-    }
-    Err(DestinationPlanErrorV2::NameExhausted)
-}
-
-async fn reserve_exact_name(
-    reservation_directory: &Path,
-    planned_name: &str,
-    occupied: &mut HashSet<String>,
-    job_id: JobIdV2,
-    root_id: u32,
-) -> Result<PathBuf, DestinationPlanErrorV2> {
-    let key = name_equivalence_key(planned_name);
-    if occupied.contains(&key) {
-        return Err(DestinationPlanErrorV2::DestinationContended);
-    }
-    let reservation_key = blake3::hash(key.as_bytes()).to_hex().to_string();
-    let reservation = reservation_directory.join(format!("{reservation_key}.reservation"));
-    let mut file = match fs::OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&reservation)
-        .await
-    {
-        Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err(DestinationPlanErrorV2::DestinationContended);
-        }
-        Err(error) => return Err(error.into()),
-    };
-    file.write_all(format!("{}:{root_id}", encode_job_id(job_id)).as_bytes())
-        .await?;
-    file.flush().await?;
-    file.sync_all().await?;
-    occupied.insert(key);
-    Ok(reservation)
-}
-
-fn validate_preplanned_roots(
-    manifest: &ManifestV2,
-    roots: &[RootPlanV2],
-) -> Result<(), DestinationPlanErrorV2> {
-    let mut names = HashSet::new();
-    if roots.len() != manifest.roots.len()
-        || roots.iter().enumerate().any(|(index, root)| {
-            root.root_id != index as u32
-                || root.planned_name.is_empty()
-                || provider_safe_component(&root.planned_name) != root.planned_name
-                || !names.insert(name_equivalence_key(&root.planned_name))
-        })
-    {
+fn validate_root_names(roots: &[RootPlanV2]) -> Result<(), DestinationPlanErrorV2> {
+    let mut names = HashSet::with_capacity(roots.len());
+    if roots.iter().enumerate().any(|(index, root)| {
+        root.root_id != index as u32
+            || !DestinationRequestV2::valid_root_name(&root.planned_name)
+            || provider_safe_component(&root.planned_name) != root.planned_name
+            || !names.insert(name_equivalence_key(&root.planned_name))
+    }) {
         return Err(DestinationPlanErrorV2::InvalidEntryState);
     }
     Ok(())
@@ -2083,21 +2008,23 @@ pub(crate) fn portable_entry_names(
 fn allocate_in_memory_name(
     base: &str,
     preserve_extension: bool,
-    occupied: &mut HashMap<String, u32>,
+    occupied: &mut HashMap<String, [u32; 2]>,
     key: fn(&str) -> String,
 ) -> Result<String, DestinationPlanErrorV2> {
     // A provider can supply hundreds of identically named roots. Remember
     // the first untried suffix rather than rescanning the previous names.
     let base_key = key(base);
-    let Some(&start) = occupied.get(&base_key) else {
-        occupied.insert(base_key, 1);
+    let Some(next) = occupied.get(&base_key) else {
+        occupied.insert(base_key, [1; 2]);
         return Ok(base.to_owned());
     };
-    for suffix in start..MAX_MANIFEST_V2_ENTRIES as u32 {
+    // File and directory extensions put the suffix in different places.
+    let index = usize::from(preserve_extension);
+    for suffix in next[index]..MAX_MANIFEST_V2_ENTRIES as u32 {
         let candidate = component_with_suffix(base, suffix, preserve_extension);
         if let std::collections::hash_map::Entry::Vacant(slot) = occupied.entry(key(&candidate)) {
-            slot.insert(1);
-            occupied.insert(base_key, suffix + 1);
+            slot.insert([1; 2]);
+            occupied.get_mut(&base_key).expect("base is reserved")[index] = suffix + 1;
             return Ok(candidate);
         }
     }

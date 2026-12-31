@@ -1182,7 +1182,7 @@ fn count(
 }
 
 fn component(output: &mut Vec<u8>, value: &str) -> Result<(), ManifestV2FrameCodecError> {
-    validate_component(value)?;
+    validate_destination_component_v2(value)?;
     u32_value(
         output,
         u32::try_from(value.len()).map_err(|_| ManifestV2FrameCodecError::UnsafeComponent)?,
@@ -1191,7 +1191,9 @@ fn component(output: &mut Vec<u8>, value: &str) -> Result<(), ManifestV2FrameCod
     Ok(())
 }
 
-fn validate_component(value: &str) -> Result<(), ManifestV2FrameCodecError> {
+/// Check a receiver-selected name before reserving it or returning it to the sender.
+/// Provider-chosen names need not use the manifest's Unicode normalization.
+pub fn validate_destination_component_v2(value: &str) -> Result<(), ManifestV2FrameCodecError> {
     if value.is_empty()
         || value == "."
         || value == ".."
@@ -1390,7 +1392,7 @@ impl<'a> Reader<'a> {
         let value = std::str::from_utf8(&bytes)
             .map_err(|_| ManifestV2FrameCodecError::InvalidUtf8)?
             .to_owned();
-        validate_component(&value)?;
+        validate_destination_component_v2(&value)?;
         Ok(value)
     }
 

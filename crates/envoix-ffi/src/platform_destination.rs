@@ -14,13 +14,9 @@ use envoix_client::api::{
     RootPlanV2, SavedEntryV2, SessionError, local_allocatable_bytes,
 };
 use envoix_error::TransferCause;
-use envoix_protocol::manifest_v2::{
-    MAX_MANIFEST_V2_COMPONENT_BYTES, ManifestEntryKindV2, ManifestV2,
-};
+use envoix_protocol::manifest_v2::{ManifestEntryKindV2, ManifestV2};
 
 use crate::FfiManifestEntryKindV2;
-
-const RESERVED_DESTINATION_NAMES: [&str; 2] = [".envoix-staging-v2", ".envoix-reservations-v2"];
 
 #[derive(Clone, Debug, Eq, PartialEq, uniffi::Record)]
 pub struct FfiPlatformReceiveDestinationV2 {
@@ -248,7 +244,9 @@ fn destination_plan_request(manifest: &ManifestV2) -> FfiDestinationPlanRequestV
     FfiDestinationPlanRequestV2 {
         job_id: encode_job_id(manifest),
         generation: manifest.generation,
-        reserved_names: RESERVED_DESTINATION_NAMES.map(str::to_string).to_vec(),
+        reserved_names: DestinationRequestV2::RESERVED_NAMES
+            .map(str::to_string)
+            .to_vec(),
         roots: manifest
             .roots
             .iter()
@@ -272,7 +270,7 @@ fn validate_planned_roots(
     if roots.len() != manifest.roots.len()
         || roots.iter().enumerate().any(|(index, root)| {
             root.root_id != index as u32
-                || !valid_component(&root.planned_name)
+                || !DestinationRequestV2::valid_root_name(&root.planned_name)
                 || !names.insert(root.planned_name.to_lowercase())
         })
     {
@@ -310,7 +308,8 @@ fn validate_committed_roots(
             .get(root.root_id as usize)
             .filter(|planned| planned.root_id == root.root_id)
             .ok_or_else(|| destination_contract("platform destination plan omitted a root"))?;
-        if !valid_component(&saved.final_name) || saved.uri.trim().is_empty() {
+        if !DestinationRequestV2::valid_root_name(&saved.final_name) || saved.uri.trim().is_empty()
+        {
             return Err(destination_contract(
                 "platform destination returned an invalid final name or URI",
             ));
@@ -329,16 +328,6 @@ fn ffi_entry_kind(kind: ManifestEntryKindV2) -> FfiManifestEntryKindV2 {
         ManifestEntryKindV2::RegularFile => FfiManifestEntryKindV2::File,
         ManifestEntryKindV2::Directory => FfiManifestEntryKindV2::Directory,
     }
-}
-
-fn valid_component(value: &str) -> bool {
-    !value.is_empty()
-        && value != "."
-        && value != ".."
-        && value.len() <= MAX_MANIFEST_V2_COMPONENT_BYTES
-        && !value
-            .chars()
-            .any(|character| character.is_control() || matches!(character, '/' | '\\'))
 }
 
 fn destination_contract(message: impl Into<String>) -> ManifestV2DataError {
@@ -441,6 +430,12 @@ mod tests {
         let planned = destination.plan_request.lock().unwrap().clone().unwrap();
         assert_eq!(planned.job_id, "21212121212121212121212121212121");
         assert_eq!(planned.roots[0].requested_name, "report.txt");
+        assert!(
+            planned
+                .reserved_names
+                .iter()
+                .any(|name| name == ".envoix-ledgers-v2")
+        );
         assert_eq!(planned.roots[0].kind, FfiManifestEntryKindV2::File);
 
         let mut saved_entries = vec![SavedEntryV2 {
@@ -466,6 +461,13 @@ mod tests {
             saved_entries[0].final_component_override.as_deref(),
             Some("report (1).txt")
         );
+    }
+
+    #[test]
+    fn private_directory_names_are_rejected_even_when_a_provider_ignores_the_request() {
+        for name in DestinationRequestV2::RESERVED_NAMES {
+            assert!(validate_planned_roots(&manifest(), &plan(name).roots).is_err());
+        }
     }
 
     #[tokio::test]
