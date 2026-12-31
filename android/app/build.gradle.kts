@@ -305,10 +305,9 @@ tasks.configureEach {
     if (name.startsWith("merge") && name.endsWith("JniLibFolders")) {
         dependsOn(buildEnvoixNativeAndroid)
     }
-}
-
-tasks.matching { it.name == "runKtlintCheckOverMainSourceSet" }.configureEach {
-    mustRunAfter(generateEnvoixUniFfiKotlin)
+    if (name == "runKtlintCheckOverMainSourceSet" || name == "runKtlintFormatOverMainSourceSet") {
+        mustRunAfter(generateEnvoixUniFfiKotlin)
+    }
 }
 
 tasks.named<CyclonedxDirectTask>("cyclonedxDirectBom") {
