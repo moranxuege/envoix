@@ -593,6 +593,15 @@ impl CanonicalTransferJob {
             .filter(|_| self.lifecycle == JobLifecycle::Sealed)
     }
 
+    /// One portable, case-insensitively unique component per sealed entry.
+    /// The original parent ids still define the tree, including empty folders.
+    pub fn portable_entry_names(&self) -> Result<Vec<String>, crate::DestinationPlanErrorV2> {
+        let manifest = self
+            .sendable_manifest()
+            .ok_or(crate::DestinationPlanErrorV2::InvalidEntryState)?;
+        crate::destination_v2::portable_entry_names(manifest)
+    }
+
     pub fn structural_digest(&self) -> Option<ContentDigestV2> {
         self.sealed.as_ref().map(|sealed| sealed.structural_digest)
     }

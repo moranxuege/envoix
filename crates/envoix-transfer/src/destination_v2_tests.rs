@@ -265,6 +265,38 @@ async fn capacity_must_be_known_and_leave_post_save_reserve() {
 }
 
 #[test]
+fn portable_components_keep_distinct_siblings_safe_across_platforms() {
+    for (raw, expected) in [
+        ("CON.txt", "_CON.txt"),
+        ("aux .csv", "_aux .csv"),
+        ("LPT²", "_LPT²"),
+        ("report:1?.txt ", "report_1_.txt"),
+        ("...", "_"),
+    ] {
+        assert_eq!(portable_component(raw), expected);
+    }
+    let reserved = format!("nul.{}xx", "界".repeat(83));
+    let safe = portable_component(&reserved);
+    assert!(safe.starts_with("_nul."));
+    assert_eq!(safe.len(), MAX_MANIFEST_V2_COMPONENT_BYTES);
+
+    let mut occupied = HashMap::new();
+    let mut allocate = |s: &str| {
+        allocate_in_memory_name(
+            &portable_component(s),
+            true,
+            &mut occupied,
+            str::to_lowercase,
+        )
+        .unwrap()
+    };
+    assert_eq!(allocate("A:B.txt"), "A_B.txt");
+    assert_eq!(allocate("a_b (1).txt"), "a_b (1).txt");
+    assert_eq!(allocate("a?b.TXT"), "a_b (2).TXT");
+    assert_eq!(allocate("a_b.txt"), "a_b (3).txt");
+}
+
+#[test]
 fn keep_both_suffix_preserves_file_extensions_but_not_directory_dots() {
     assert_eq!(
         component_with_suffix("report.txt", 1, true),

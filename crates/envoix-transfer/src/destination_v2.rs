@@ -15,8 +15,9 @@ use std::ffi::CString;
 
 use async_trait::async_trait;
 use envoix_protocol::manifest_v2::{
-    ContentDigestV2, JobIdV2, ManifestEntryKindV2, ManifestEntryV2, ManifestOfferV2,
-    ManifestRootV2, ManifestV2, build_manifest_offer_v2,
+    ContentDigestV2, JobIdV2, MAX_MANIFEST_V2_COMPONENT_BYTES, MAX_MANIFEST_V2_ENTRIES,
+    ManifestEntryKindV2, ManifestEntryV2, ManifestOfferV2, ManifestRootV2, ManifestV2,
+    build_manifest_offer_v2,
 };
 use envoix_protocol::manifest_v2_frames::{
     EntryBlockV2, EntryCompletionChoiceV2, EntryDispositionV2, EntryPlanV2, EntryResultKindV2,
@@ -1893,7 +1894,7 @@ fn build_entry_paths(
 ) -> Result<(Vec<PathBuf>, Vec<Option<String>>), DestinationPlanErrorV2> {
     let mut paths = Vec::with_capacity(manifest.entries.len());
     let mut overrides = Vec::with_capacity(manifest.entries.len());
-    let mut occupied: BTreeMap<Option<u32>, HashSet<String>> = BTreeMap::new();
+    let mut occupied: BTreeMap<u32, HashMap<String, u32>> = BTreeMap::new();
     for entry in &manifest.entries {
         let root = &manifest.roots[entry.root_id as usize];
         if entry.entry_id == root.root_entry_id {
@@ -1914,11 +1915,12 @@ fn build_entry_paths(
             .get(parent_id as usize)
             .ok_or(DestinationPlanErrorV2::InvalidEntryState)?;
         let safe = provider_safe_component(&entry.component);
-        let siblings = occupied.entry(Some(parent_id)).or_default();
+        let siblings = occupied.entry(parent_id).or_default();
         let final_name = allocate_in_memory_name(
             &safe,
             entry.kind == ManifestEntryKindV2::RegularFile,
             siblings,
+            name_equivalence_key,
         )?;
         paths.push(parent.join(&final_name));
         overrides.push((final_name != entry.component).then_some(final_name));
@@ -2059,18 +2061,43 @@ fn validate_preplanned_roots(
     Ok(())
 }
 
+pub(crate) fn portable_entry_names(
+    manifest: &ManifestV2,
+) -> Result<Vec<String>, DestinationPlanErrorV2> {
+    let mut occupied = HashMap::new();
+    manifest
+        .entries
+        .iter()
+        .map(|entry| {
+            let siblings = occupied.entry(entry.parent_entry_id).or_default();
+            allocate_in_memory_name(
+                &portable_component(&entry.component),
+                entry.kind == ManifestEntryKindV2::RegularFile,
+                siblings,
+                str::to_lowercase,
+            )
+        })
+        .collect()
+}
+
 fn allocate_in_memory_name(
     base: &str,
     preserve_extension: bool,
-    occupied: &mut HashSet<String>,
+    occupied: &mut HashMap<String, u32>,
+    key: fn(&str) -> String,
 ) -> Result<String, DestinationPlanErrorV2> {
-    for suffix in 0_u32..10_000 {
-        let candidate = if suffix == 0 {
-            base.to_owned()
-        } else {
-            component_with_suffix(base, suffix, preserve_extension)
-        };
-        if occupied.insert(name_equivalence_key(&candidate)) {
+    // A provider can supply hundreds of identically named roots. Remember
+    // the first untried suffix rather than rescanning the previous names.
+    let base_key = key(base);
+    let Some(&start) = occupied.get(&base_key) else {
+        occupied.insert(base_key, 1);
+        return Ok(base.to_owned());
+    };
+    for suffix in start..MAX_MANIFEST_V2_ENTRIES as u32 {
+        let candidate = component_with_suffix(base, suffix, preserve_extension);
+        if let std::collections::hash_map::Entry::Vacant(slot) = occupied.entry(key(&candidate)) {
+            slot.insert(1);
+            occupied.insert(base_key, suffix + 1);
             return Ok(candidate);
         }
     }
@@ -2078,45 +2105,57 @@ fn allocate_in_memory_name(
 }
 
 fn provider_safe_component(component: &str) -> String {
-    #[cfg(target_os = "windows")]
-    {
-        let mut value = component
-            .chars()
-            .map(|character| {
-                if matches!(
-                    character,
-                    '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
-                ) {
-                    '_'
-                } else {
-                    character
-                }
-            })
-            .collect::<String>();
-        while value.ends_with(' ') || value.ends_with('.') {
-            value.pop();
-        }
-        let stem = value
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-            || stem
-                .strip_prefix("COM")
-                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
-            || stem
-                .strip_prefix("LPT")
-                .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
-        {
-            value.insert(0, '_');
-        }
-        if value.is_empty() { "_".into() } else { value }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
+    if cfg!(target_os = "windows") {
+        portable_component(component)
+    } else {
         component.to_owned()
     }
+}
+
+// Archive recipients can extract on Windows regardless of the sender OS.
+fn portable_component(component: &str) -> String {
+    let mut value = component
+        .chars()
+        .map(|character| {
+            if matches!(
+                character,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'
+            ) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect::<String>();
+    while value.ends_with([' ', '.']) {
+        value.pop();
+    }
+    let stem = value
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| {
+            matches!(
+                n,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
+    {
+        value.insert(0, '_');
+        value.truncate(value.floor_char_boundary(MAX_MANIFEST_V2_COMPONENT_BYTES));
+        while value.ends_with([' ', '.']) {
+            value.pop();
+        }
+    }
+    if value.is_empty() { "_".into() } else { value }
 }
 
 fn component_with_suffix(base: &str, suffix: u32, preserve_extension: bool) -> String {
@@ -2127,13 +2166,11 @@ fn component_with_suffix(base: &str, suffix: u32, preserve_extension: bool) -> S
         .filter(|offset| *offset > 0);
     let (stem, extension) = extension_offset
         .map(|offset| base.split_at(offset))
-        .filter(|(_, extension)| extension.len() + suffix.len() <= 255)
+        .filter(|(_, extension)| extension.len() + suffix.len() <= MAX_MANIFEST_V2_COMPONENT_BYTES)
         .unwrap_or((base, ""));
-    let maximum_stem_bytes = 255_usize.saturating_sub(suffix.len() + extension.len());
-    let mut end = stem.len().min(maximum_stem_bytes);
-    while !stem.is_char_boundary(end) {
-        end -= 1;
-    }
+    let maximum_stem_bytes =
+        MAX_MANIFEST_V2_COMPONENT_BYTES.saturating_sub(suffix.len() + extension.len());
+    let end = stem.floor_char_boundary(maximum_stem_bytes);
     format!("{}{}{}", &stem[..end], suffix, extension)
 }
 
