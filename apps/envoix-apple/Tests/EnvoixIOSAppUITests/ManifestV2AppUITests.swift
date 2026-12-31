@@ -94,26 +94,31 @@ final class ManifestV2AppUITests: XCTestCase {
         )
 
         element("connection_hub").assertExists()
-        button("open_activity").tap()
+        pressToolbarButton("open_activity")
         element("activity_page").assertExists()
-        button("mobile_page_back").tap()
+        pressToolbarButton("mobile_page_back")
         element("connection_hub").assertExists()
 
-        button("open_settings").tap()
+        pressToolbarButton("open_settings")
         element("settings_page").assertExists()
-        button("mobile_page_back").tap()
+        pressToolbarButton("mobile_page_back")
         element("connection_hub").assertExists()
 
         openNearbyRoom()
-        button("open_activity").tap()
+        pressToolbarButton("open_activity")
         element("activity_page").assertExists()
-        button("mobile_page_back").tap()
+        pressToolbarButton("mobile_page_back")
         element("one_time_room").assertExists()
 
-        button("open_settings").tap()
+        pressToolbarButton("open_settings")
         element("settings_page").assertExists()
-        button("mobile_page_back").tap()
+        pressToolbarButton("mobile_page_back")
         element("one_time_room").assertExists()
+    }
+
+    private func pressToolbarButton(_ identifier: String) {
+        // iOS can expose the toolbar wrapper and its button with the same id.
+        app.navigationBars.buttons[identifier].pressWhenReady()
     }
 
     func testIPadRegularWidthUsesPersistentSidebarNavigation() throws {
