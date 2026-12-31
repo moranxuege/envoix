@@ -1,5 +1,6 @@
 package dev.envoix.app
 
+import android.content.ContentResolver
 import android.content.Context
 import android.database.Cursor
 import android.net.Uri
@@ -98,6 +99,11 @@ internal object ManifestV2SourceStager {
         if (directory) {
             val name = providerComponent(DocumentFile.fromTreeUri(context, uri)?.name) ?: "Folder"
             return ManifestV2Source(uri, true, name)
+        }
+        if (uri.scheme == ContentResolver.SCHEME_FILE) {
+            // Local file URIs have no provider display-name column. Never
+            // expose the opaque path segments of a content URI as a fallback.
+            return ManifestV2Source(uri, false, providerComponent(uri.lastPathSegment) ?: "File")
         }
         val resolver = context.contentResolver
         val cursor =

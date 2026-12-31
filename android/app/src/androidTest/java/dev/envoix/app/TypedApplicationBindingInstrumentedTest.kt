@@ -31,6 +31,7 @@ import org.junit.runner.RunWith
 import java.io.File
 import java.net.Socket
 import java.nio.file.Files
+import java.util.zip.ZipFile
 
 @RunWith(AndroidJUnit4::class)
 class TypedApplicationBindingInstrumentedTest {
@@ -70,7 +71,7 @@ class TypedApplicationBindingInstrumentedTest {
                 assertTrue(session.ready)
 
                 // Add two full picker batches and a tail to an existing selection.
-                val extra = List(65) { index -> File(root, "item-$index").apply { writeText("payload-$index") } }
+                val extra = List(65) { index -> File(root, "资料 $index.txt").apply { writeText("payload-$index") } }
                 val files = listOf(file) + extra
                 val uris = files.map { Uri.fromFile(it) }
                 withTimeout(15_000) {
@@ -86,6 +87,7 @@ class TypedApplicationBindingInstrumentedTest {
                 val updated = checkNotNull(draft.summary.value)
                 assertEquals(files.size, updated.inventory.fileCount)
                 assertEquals(uris, draft.preparedSources.map { it.source.uri })
+                assertEquals(files.map { it.name }, draft.preparedSources.map { it.source.displayName })
                 assertTrue(session.ready)
                 val local = "127.0.0.1"
                 session.start(local)
@@ -107,6 +109,7 @@ class TypedApplicationBindingInstrumentedTest {
                 }
                 assertTrue(Decoder().decode(modules).text == link)
                 val uri = Uri.parse(link)
+                verifyBrowserArchive(uri, files, File(root, "download.zip"))
                 files.forEachIndexed { id, expected ->
                     val response =
                         Socket(local, uri.port).use { socket ->
@@ -135,6 +138,33 @@ class TypedApplicationBindingInstrumentedTest {
                 root.deleteRecursively()
             }
         }
+
+    private fun verifyBrowserArchive(
+        uri: Uri,
+        files: List<File>,
+        destination: File,
+    ) {
+        // Use connection-close framing for this tiny binary fixture. The
+        // Android ZIP reader independently checks the server's directory.
+        Socket(uri.host, uri.port).use { socket ->
+            socket.soTimeout = 5_000
+            val request = "GET ${uri.path}/all.zip HTTP/1.0\r\nHost: ${uri.authority}\r\n\r\n"
+            socket.getOutputStream().write(request.toByteArray())
+            val bytes = socket.getInputStream().readBytes()
+            val header = bytes.toString(Charsets.ISO_8859_1).substringBefore("\r\n\r\n")
+            assertTrue(header.startsWith("HTTP/1.0 200 "))
+            assertTrue(header.contains("content-type: application/zip"))
+            destination.writeBytes(bytes.copyOfRange(header.length + "\r\n\r\n".length, bytes.size))
+        }
+        ZipFile(destination).use { zip ->
+            assertEquals(files.size, zip.size())
+            files.forEach { file ->
+                val entry = checkNotNull(zip.getEntry(file.name))
+                val content = zip.getInputStream(entry).bufferedReader().use { it.readText() }
+                assertEquals(file.readText(), content)
+            }
+        }
+    }
 
     @Test
     fun typedEventsRebuildSnapshotAndReportGaps() {
