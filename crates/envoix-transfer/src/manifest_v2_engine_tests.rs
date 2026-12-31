@@ -754,23 +754,17 @@ async fn deferred_standalone_files_only_wait_for_possible_name_collisions() {
     }
 }
 
-async fn plan_for_job(base: &Path, offer: &ManifestOfferV2) -> DestinationWritePlanV2 {
-    let target = base.join("received");
-    DestinationWritePlanV2::create(
-        offer,
-        DestinationRequestV2 {
-            target_directory: target,
-            copy_staging_directory: None,
-            decision: DestinationDecisionV2::UseDirectSave,
-            target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES * 4),
-            staging_allocatable_bytes: None,
-            stable_object_identity: true,
-            exceptional_transfer_approved: false,
-            preplanned_root_names: None,
-        },
-    )
-    .await
-    .unwrap()
+fn target_request(base: &Path) -> DestinationRequestV2 {
+    DestinationRequestV2 {
+        target_directory: base.join("received"),
+        copy_staging_directory: None,
+        decision: DestinationDecisionV2::UseDirectSave,
+        target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES * 4),
+        staging_allocatable_bytes: None,
+        stable_object_identity: true,
+        exceptional_transfer_approved: false,
+        preplanned_root_names: None,
+    }
 }
 
 #[tokio::test]
@@ -799,7 +793,9 @@ async fn adjacent_files_share_a_sync_only_for_a_ready_valid_start() {
         }
         job.prepare_all().await.unwrap();
         let offer = build_manifest_offer_v2(job.seal_for_send().unwrap().clone()).unwrap();
-        let plan = plan_for_job(temp.path(), &offer).await;
+        let plan = DestinationWritePlanV2::create(&offer, target_request(temp.path()))
+            .await
+            .unwrap();
         let accept = plan.create_initial_accept(&offer).unwrap();
         let identity = accept.identity;
         let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
@@ -873,13 +869,207 @@ async fn adjacent_files_share_a_sync_only_for_a_ready_valid_start() {
 
 async fn transfer_prepared_job(
     base: &Path,
+    job: CanonicalTransferJob,
+    smart: bool,
+) -> (ChannelConnection, Vec<EntryResultV2>) {
+    transfer_to_destination(base, job, smart, target_request(base)).await
+}
+
+#[tokio::test]
+async fn failed_result_snapshot_preserves_staging_and_retries_without_payload() {
+    use crate::test_support::FILE_BYTES;
+
+    struct BlockSnapshot(PathBuf);
+    #[async_trait]
+    impl ManifestV2ResultGate for BlockSnapshot {
+        async fn commit_results(
+            &self,
+            _: &ManifestV2,
+            _: &mut [SavedEntryV2],
+        ) -> Result<(), ManifestV2DataError> {
+            // Only the final snapshot should fail, after the file was published.
+            fs::create_dir(&self.0).await?;
+            Ok(())
+        }
+    }
+
+    let temp = tempdir().unwrap();
+    let base = temp.path();
+    let offer = offer();
+    let mut request = target_request(base);
+    let target = request.target_directory.join("report.txt");
+    let private = base.join("private");
+    request.copy_staging_directory = Some(private.clone());
+    request.decision = DestinationDecisionV2::ContinueWithCopyAfterVerify;
+    request.staging_allocatable_bytes = request.target_allocatable_bytes;
+    let plan = DestinationWritePlanV2::create(&offer, request)
+        .await
+        .unwrap();
+    let accept = plan.create_initial_accept(&offer).unwrap();
+    let identity = accept.identity;
+    let mut ledger = ReceiverDataPlaneLedgerV2::new(&offer, accept).unwrap();
+    let mut sink = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    let store = ReceiverDataPlaneStoreV2::new(base.join("receiver-state"));
+    let blocker = BlockSnapshot(store.ledger_path(identity).with_extension("tmp"));
+    let (sender, mut receiver) = connection_pair();
+    let progress = RecordingProgress::default();
+    sender.queue_blocks(
+        EntryStartV2 {
+            identity,
+            entry_id: 0,
+            encoding: EntryEncodingV2::Identity,
+            plaintext_block_bytes: DEFAULT_MANIFEST_V2_BLOCK_PLAINTEXT_BYTES,
+        },
+        FILE_BYTES,
+        0..1,
+        true,
+    );
+    let mut hasher = blake3::Hasher::new();
+    update_completion_set(
+        &mut hasher,
+        EntryCompleteV2 {
+            identity,
+            entry_id: 0,
+            final_size: FILE_BYTES.len() as u64,
+            final_digest: ContentDigestV2(*blake3::hash(FILE_BYTES).as_bytes()),
+            completion_choice: EntryCompletionChoiceV2::PayloadComplete,
+        },
+    )
+    .unwrap();
+    let finish = ManifestV2Frame::JobComplete(JobCompleteV2 {
+        identity,
+        sender_completion_set_digest: ContentDigestV2(*hasher.finalize().as_bytes()),
+    });
+    sender.queue(finish.clone());
+    let failed = ManifestV2DataPlane::receive(
+        &offer,
+        &mut ledger,
+        &store,
+        &mut sink,
+        &mut receiver,
+        &progress,
+        &blocker,
+    )
+    .await;
+    assert!(
+        matches!(failed, Err(ManifestV2DataError::Io(_))),
+        "{failed:?}"
+    );
+    assert!(blocker.0.is_dir());
+    let mut jobs = fs::read_dir(private.join("envoix-staging-v2"))
+        .await
+        .unwrap();
+    let staged = jobs.next_entry().await.unwrap().unwrap().path();
+    drop(jobs);
+    assert_eq!(fs::read(staged.join("root-0")).await.unwrap(), FILE_BYTES);
+    assert_eq!(fs::read(&target).await.unwrap(), FILE_BYTES);
+    let durable = store.load(identity).await.unwrap().unwrap();
+    assert!(durable.completed_summary().is_none());
+    assert!(ledger.completed_summary().is_none());
+    assert_eq!(ledger.entries, durable.entries);
+
+    fs::remove_dir(blocker.0).await.unwrap();
+    sender.queue(finish);
+    drop(sender.outgoing);
+    let saved = ManifestV2DataPlane::receive(
+        &offer,
+        &mut ledger,
+        &store,
+        &mut sink,
+        &mut receiver,
+        &progress,
+        &NoopManifestV2ResultGate,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        saved.entry_results,
+        crate::test_support::entry_results(&offer)
+    );
+    assert!(
+        store
+            .load(identity)
+            .await
+            .unwrap()
+            .unwrap()
+            .has_committed_results()
+    );
+    assert_eq!(fs::read(&target).await.unwrap(), FILE_BYTES);
+    assert!(!staged.exists());
+}
+
+#[tokio::test]
+async fn persisted_results_retire_private_staging_in_both_save_modes() {
+    for copy in [true, false] {
+        let temp = tempdir().unwrap();
+        let base = temp.path();
+        let folder = base.join("album");
+        fs::create_dir_all(folder.join("sub/empty")).await.unwrap();
+        fs::write(folder.join("sub/photo"), b"inner").await.unwrap();
+        let file = base.join("outside.txt");
+        fs::write(&file, b"outer").await.unwrap();
+        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+        job.add_local_path(folder.clone()).await.unwrap();
+        job.add_local_path(file.clone()).await.unwrap();
+        job.prepare_all().await.unwrap();
+        let mut request = target_request(base);
+        let target = request.target_directory.clone();
+        let private = base.join("private");
+        if copy {
+            request.copy_staging_directory = Some(private.clone());
+            request.decision = DestinationDecisionV2::ContinueWithCopyAfterVerify;
+            request.staging_allocatable_bytes = request.target_allocatable_bytes;
+        }
+        let (_, results) = transfer_to_destination(base, job, false, request).await;
+        let store = ReceiverDataPlaneStoreV2::new(base.join("receiver-state"));
+        let saved = store
+            .load(results[0].identity)
+            .await
+            .unwrap()
+            .unwrap()
+            .completed_summary()
+            .unwrap();
+        assert_eq!(saved.entry_results, results);
+        assert_eq!(
+            fs::read(target.join("album/sub/photo")).await.unwrap(),
+            b"inner"
+        );
+        assert!(target.join("album/sub/empty").is_dir());
+        assert_eq!(
+            fs::read(target.join("outside.txt")).await.unwrap(),
+            b"outer"
+        );
+        assert_eq!(fs::read(folder.join("sub/photo")).await.unwrap(), b"inner");
+        assert_eq!(fs::read(file).await.unwrap(), b"outer");
+        for staging in [
+            private.join("envoix-staging-v2"),
+            target.join(".envoix-staging-v2"),
+        ] {
+            if staging.exists() {
+                let mut entries = fs::read_dir(staging).await.unwrap();
+                assert!(
+                    entries.next_entry().await.unwrap().is_none(),
+                    "saved job left a private staging tree (copy={copy})"
+                );
+            }
+        }
+    }
+}
+
+async fn transfer_to_destination(
+    base: &Path,
     mut job: CanonicalTransferJob,
     smart: bool,
+    request: DestinationRequestV2,
 ) -> (ChannelConnection, Vec<EntryResultV2>) {
     let manifest = job.seal_for_send().unwrap().clone();
     let offer = build_manifest_offer_v2(manifest).unwrap();
 
-    let plan = plan_for_job(base, &offer).await;
+    let plan = DestinationWritePlanV2::create(&offer, request)
+        .await
+        .unwrap();
     let accept = plan.create_initial_accept(&offer).unwrap();
     let mut destination = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
         .await

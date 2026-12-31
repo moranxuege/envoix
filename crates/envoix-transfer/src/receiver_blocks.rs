@@ -16,7 +16,7 @@ pub(super) fn supported(size: u64, block_bytes: u64) -> bool {
     block_bytes == BLOCK && size > BLOCK && size.div_ceil(BLOCK) <= MAX_INDEXED_BLOCKS
 }
 
-#[derive(Eq, PartialEq)]
+#[derive(Clone, Eq, PartialEq)]
 pub(super) struct Revision {
     len: u64,
     modified: Option<std::time::SystemTime>,

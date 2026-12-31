@@ -990,7 +990,7 @@ async fn receive(plan: TransferPlan, json: bool) -> CliResult<()> {
     tokio::fs::create_dir_all(&plan.path).await?;
     let target_directory = tokio::fs::canonicalize(&plan.path).await?;
     let available = api::local_allocatable_bytes(&target_directory)?;
-    let state_directory = target_directory.join(".envoix-state-v2");
+    let state_directory = target_directory.join(DestinationRequestV2::STATE_CONTAINER);
     let client = api_client(plan.config.as_deref(), plan.identity.clone())?;
     let listen_addrs = plan
         .options
@@ -1032,7 +1032,7 @@ async fn receive(plan: TransferPlan, json: bool) -> CliResult<()> {
         Ok(match plan.save_mode {
             SaveModeArg::Direct => (DestinationDecisionV2::UseDirectSave, None, None),
             SaveModeArg::CopyAfterVerify => {
-                let staging = target_directory.join(".envoix-copy-staging-v2");
+                let staging = target_directory.join(DestinationRequestV2::COPY_CONTAINER);
                 tokio::fs::create_dir_all(&staging).await?;
                 (
                     DestinationDecisionV2::ContinueWithCopyAfterVerify,
@@ -1230,7 +1230,7 @@ fn print_offer(pending: &PendingManifestV2Receive) {
 }
 
 fn sender_state_directory() -> io::Result<PathBuf> {
-    Ok(std::env::current_dir()?.join(".envoix-state-v2"))
+    Ok(std::env::current_dir()?.join(DestinationRequestV2::STATE_CONTAINER))
 }
 
 fn api_client(config_path: Option<&Path>, identity: IdentityConfig) -> CliResult<api::Client> {

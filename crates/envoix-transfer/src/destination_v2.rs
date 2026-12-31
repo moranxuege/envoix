@@ -4,6 +4,8 @@
 mod receiver_blocks;
 #[path = "reservations_v2.rs"]
 mod reservations;
+#[path = "retire_staging.rs"]
+mod retire_staging;
 
 use crate::local_file::{open_private, open_read_only};
 use receiver_blocks::{Revision, VerifiedBlocks};
@@ -23,7 +25,7 @@ use envoix_protocol::manifest_v2::{
 };
 use envoix_protocol::manifest_v2_frames::{
     EntryBlockV2, EntryCompletionChoiceV2, EntryDispositionV2, EntryPlanV2, EntryResultKindV2,
-    EntryStartV2, JobGenerationV2, ManifestAcceptV2, ProofCapabilityV2, RootPlanV2,
+    EntryResultV2, EntryStartV2, JobGenerationV2, ManifestAcceptV2, ProofCapabilityV2, RootPlanV2,
     validate_destination_component_v2,
 };
 use serde::{Deserialize, Serialize};
@@ -126,9 +128,17 @@ pub struct DestinationRequestV2 {
 }
 
 impl DestinationRequestV2 {
+    pub const COPY_CONTAINER: &'static str = ".envoix-copy-staging-v2";
+    pub const STATE_CONTAINER: &'static str = ".envoix-state-v2";
+
     /// Internal folders that can first appear after a public name is chosen.
-    pub const RESERVED_NAMES: [&'static str; 3] =
-        [DIRECT_STAGING_DIR, RESERVATIONS_DIR, LEDGERS_DIR];
+    pub const RESERVED_NAMES: [&'static str; 5] = [
+        DIRECT_STAGING_DIR,
+        RESERVATIONS_DIR,
+        LEDGERS_DIR,
+        Self::COPY_CONTAINER,
+        Self::STATE_CONTAINER,
+    ];
 
     pub fn valid_root_name(name: &str) -> bool {
         validate_destination_component_v2(name).is_ok() && !Self::reserved_name(name)
@@ -655,14 +665,34 @@ struct OpenPayload {
     fully_synced: bool,
 }
 
-// A job can reuse 1,024 roots. Retain the verified open object's revision
-// instead of keeping one descriptor per root until the whole job commits.
+// A job can reuse 1,024 roots or stage 10,000 files. Retain a verified
+// revision per file instead of keeping all those descriptors open.
 #[derive(Eq, PartialEq)]
-struct ReuseObject {
+struct VerifiedFile {
     revision: Revision,
     #[cfg(windows)]
     file_key: (u32, u32, u32),
     digest: ContentDigestV2,
+}
+
+impl VerifiedFile {
+    fn capture(
+        _file: &fs::File,
+        revision: Revision,
+        digest: ContentDigestV2,
+    ) -> std::io::Result<Self> {
+        Ok(Self {
+            revision,
+            #[cfg(windows)]
+            file_key: crate::local_file::checked_windows_file_key(_file, false)?,
+            digest,
+        })
+    }
+}
+
+#[derive(Eq, PartialEq)]
+struct ReuseObject {
+    verified: VerifiedFile,
     final_name: String,
 }
 
@@ -696,10 +726,7 @@ impl ReuseObject {
             return Ok(None);
         }
         Ok(Some(Self {
-            revision,
-            #[cfg(windows)]
-            file_key: crate::local_file::checked_windows_file_key(&file, false)?,
-            digest,
+            verified: VerifiedFile::capture(&file, revision, digest)?,
             final_name,
         }))
     }
@@ -751,6 +778,7 @@ pub struct LocalDestinationProviderV2 {
     payloads: HashMap<u32, OpenPayload>,
     resumed_blocks: HashMap<u32, VerifiedBlocks>,
     verified_stamps: HashMap<u32, ContentDigestV2>,
+    private_copies: HashMap<u32, VerifiedFile>,
     #[cfg(test)]
     finalization_rehash_bytes: AtomicU64,
     #[cfg(test)]
@@ -884,6 +912,7 @@ impl LocalDestinationProviderV2 {
             payloads: HashMap::new(),
             resumed_blocks: HashMap::new(),
             verified_stamps: HashMap::new(),
+            private_copies: HashMap::new(),
             #[cfg(test)]
             finalization_rehash_bytes: AtomicU64::new(0),
             #[cfg(test)]
@@ -941,6 +970,7 @@ impl LocalDestinationProviderV2 {
         ledger.validate(&self.manifest)?;
         self.resumed_blocks.clear();
         self.verified_stamps.clear();
+        self.private_copies.clear();
         self.reuse_objects.clear();
         ledger.repairs.clear();
         let mut repair_budget = if supports_repair {
@@ -1053,7 +1083,7 @@ impl LocalDestinationProviderV2 {
                 if let Some(digest) = pending.complete_digest
                     && keep == pending.bytes
                 {
-                    self.record_verified(entry_id, digest, &verified.revision);
+                    self.record_verified(entry_id, digest, &file, &verified.revision)?;
                 } else if retained > 0 {
                     self.resumed_blocks.insert(entry_id, verified);
                 }
@@ -1067,7 +1097,7 @@ impl LocalDestinationProviderV2 {
                     file.sync_all().await?;
                 } else {
                     revision.check(&file.metadata().await?)?;
-                    self.record_verified(entry_id, expected, &revision);
+                    self.record_verified(entry_id, expected, &file, &revision)?;
                 }
             }
             if keep != pending.bytes || has_suffix {
@@ -1081,14 +1111,23 @@ impl LocalDestinationProviderV2 {
         Ok(())
     }
 
-    fn record_verified(&mut self, id: u32, digest: ContentDigestV2, revision: &Revision) {
+    fn record_verified(
+        &mut self,
+        id: u32,
+        digest: ContentDigestV2,
+        file: &fs::File,
+        revision: &Revision,
+    ) -> Result<(), ManifestV2DataError> {
         self.verified_stamps.remove(&id);
-        if self.plan.mode == DestinationModeV2::DirectSave
-            && self.plan.storage_domain.stable_object_identity
+        if self.plan.mode == DestinationModeV2::CopyAfterVerify {
+            self.private_copies
+                .insert(id, VerifiedFile::capture(file, revision.clone(), digest)?);
+        } else if self.plan.storage_domain.stable_object_identity
             && let Some(stamp) = revision.stamp(self.save_ledger.manifest_digest, id, digest.0)
         {
             self.verified_stamps.insert(id, stamp);
         }
+        Ok(())
     }
 
     async fn open_staged(
@@ -1122,6 +1161,7 @@ impl LocalDestinationProviderV2 {
 
     async fn retire_staged_file(&mut self, entry_id: u32) -> Result<(), ManifestV2DataError> {
         self.verified_stamps.remove(&entry_id);
+        self.private_copies.remove(&entry_id);
         self.payloads.remove(&entry_id);
         let path = &self.entry_paths[entry_id as usize];
         match fs::remove_file(path).await {
@@ -1266,12 +1306,16 @@ impl LocalDestinationProviderV2 {
         Ok(destination_local)
     }
 
+    fn copy_publish_directory(&self) -> PathBuf {
+        self.plan
+            .target_directory
+            .join(DIRECT_STAGING_DIR)
+            .join(encode_job_id(self.plan.job_id))
+    }
+
     fn finalization_source_path(&self, root_id: u32) -> PathBuf {
         if self.plan.mode == DestinationModeV2::CopyAfterVerify {
-            self.plan
-                .target_directory
-                .join(DIRECT_STAGING_DIR)
-                .join(encode_job_id(self.plan.job_id))
+            self.copy_publish_directory()
                 .join(format!("copy-root-{root_id}"))
         } else {
             self.root_staging_path(root_id)
@@ -1338,10 +1382,11 @@ impl LocalDestinationProviderV2 {
                 let live = self
                     .try_open_reuse(
                         &self.manifest.entries[root.root_entry_id as usize],
-                        reuse.digest,
+                        reuse.verified.digest,
                     )
                     .await?;
-                if entry.final_digest != Some(reuse.digest) || live.as_ref() != Some(reuse) {
+                if entry.final_digest != Some(reuse.verified.digest) || live.as_ref() != Some(reuse)
+                {
                     return Err(DestinationPlanErrorV2::ReusedObjectLost.into());
                 }
                 completed.roots[index] = RootSaveStateV2::Saved {
@@ -1753,9 +1798,16 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         {
             return Err(ManifestV2DataError::FinalMismatch);
         }
-        self.record_verified(entry.entry_id, final_digest, &Revision::of(&metadata));
-        self.payloads.remove(&entry.entry_id);
-        Ok(())
+        let payload = self
+            .payloads
+            .remove(&entry.entry_id)
+            .expect("verified open payload");
+        self.record_verified(
+            entry.entry_id,
+            final_digest,
+            &payload.file,
+            &Revision::of(&metadata),
+        )
     }
 
     async fn stage_directory(
@@ -1822,6 +1874,10 @@ impl ManifestV2PayloadSink for LocalDestinationProviderV2 {
         }
         reservations::release(self.plan.reservations.clone(), self.plan.job_id).await?;
         Ok(results)
+    }
+
+    async fn results_persisted(&mut self, results: &[EntryResultV2]) {
+        self.retire_staging(results).await;
     }
 
     async fn retire_payload(&mut self, entry: &ManifestEntryV2) -> Result<(), ManifestV2DataError> {

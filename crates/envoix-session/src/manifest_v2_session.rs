@@ -1281,10 +1281,14 @@ where
     )
     .await
     .map_err(session_receiver_data_error)?;
-    plan_store
-        .save(destination_provider.plan())
-        .await
-        .map_err(session_destination_error)?;
+    // The initial plan is already durable. A newer plan recovered from
+    // the target still needs to be reflected in the session state.
+    if destination_provider.plan() != &plan {
+        plan_store
+            .save(destination_provider.plan())
+            .await
+            .map_err(session_destination_error)?;
+    }
     let mut delivery_record = match existing_delivery_record {
         Some(record) => record,
         None => ReceiverDeliveryRecordV2::new(offer, &accept, &data_plane)

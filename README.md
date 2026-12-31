@@ -29,6 +29,10 @@ remains the current public release until those gates are complete.
   delivery proof can be replayed without retransmitting payload.
 - Existing destination names use keep-both allocation. The receiver's final
   saved names are part of the result set and delivery proof.
+- In Copy After Verify mode, the receiver keeps the private payload through
+  the save and the durable result write. It then removes verified staging
+  files and empty job folders. Changed files and unlisted items stay in place.
+  Recovery may recheck a private copy if its original file handle is gone.
 
 Manifest v1 and the former single-file protocol are not supported.
 

@@ -152,6 +152,10 @@ pub trait ManifestV2PayloadSink: Send {
         verified_entries: &[VerifiedEntryV2],
     ) -> Result<Vec<SavedEntryV2>, ManifestV2DataError>;
 
+    /// The destination gate succeeded and the whole result set is durable.
+    /// Cleanup is idempotent and may not turn a saved transfer into a failure.
+    async fn results_persisted(&mut self, _results: &[EntryResultV2]) {}
+
     async fn retire_payload(&mut self, entry: &ManifestEntryV2) -> Result<(), ManifestV2DataError>;
 }
 
@@ -432,6 +436,35 @@ impl ReceiverDataPlaneLedgerV2 {
     pub(crate) fn has_committed_results(&self) -> bool {
         self.sender_completion_set_digest.is_some()
             && self.entries.iter().all(|entry| entry.result.is_some())
+    }
+
+    /// Keep the resumable ledger intact until replacement succeeds, even
+    /// when the future is cancelled. Omit the potentially large block index.
+    async fn persist_results(
+        &mut self,
+        store: &ReceiverDataPlaneStoreV2,
+        results: &[EntryResultV2],
+    ) -> Result<(), ManifestV2DataError> {
+        debug_assert_eq!(results.len(), self.entries.len());
+        let completed = Self {
+            accept: self.accept.clone(),
+            repairs: Vec::new(),
+            entries: self
+                .entries
+                .iter()
+                .zip(results)
+                .map(|(entry, result)| ReceiverEntryCheckpointV2 {
+                    result: Some(result.clone()),
+                    block_hashes: Vec::new(),
+                    last_block: None,
+                    ..*entry
+                })
+                .collect(),
+            ..*self
+        };
+        store.save(&completed).await?;
+        *self = completed;
+        Ok(())
     }
 
     pub fn completed_summary(&self) -> Option<ReceiverDataPlaneSummaryV2> {
@@ -1245,84 +1278,65 @@ impl ManifestV2DataPlane {
         }
         store.save(ledger).await?;
         progress.on_stage(TransferStage::PayloadComplete);
-        if ledger.has_committed_results() {
-            let entry_results = ledger
+        let entry_results = if let Some(completed) = ledger.completed_summary() {
+            completed.entry_results
+        } else {
+            let verified_entries = ledger
                 .entries
                 .iter()
-                .map(|entry| {
-                    entry.result.clone().ok_or_else(|| {
-                        ManifestV2DataError::InvalidLedger("completed result set is sparse".into())
+                .map(|checkpoint| {
+                    let completion = checkpoint.completion.ok_or_else(|| {
+                        ManifestV2DataError::InvalidLedger("entry completion missing".into())
+                    })?;
+                    Ok(VerifiedEntryV2 {
+                        entry_id: checkpoint.entry_id,
+                        final_digest: (offer.manifest.entries[checkpoint.entry_id as usize].kind
+                            == ManifestEntryKindV2::RegularFile)
+                            .then_some(completion.final_digest),
+                        completion_choice: completion.completion_choice,
                     })
                 })
-                .collect::<Result<Vec<_>, _>>()?;
-            for result in &entry_results {
-                connection
-                    .send_manifest_v2_frame(ManifestV2Frame::EntryResult(result.clone()))
-                    .await?;
-            }
-            progress.on_phase(ManifestV2ProgressPhase::FinalizingDelivery);
-            return Ok(ReceiverDataPlaneSummaryV2 {
-                identity,
-                sender_completion_set_digest: sender_digest,
-                entry_results,
-            });
-        }
-        let verified_entries = ledger
-            .entries
-            .iter()
-            .map(|checkpoint| {
-                let completion = checkpoint.completion.ok_or_else(|| {
-                    ManifestV2DataError::InvalidLedger("entry completion missing".into())
-                })?;
-                Ok(VerifiedEntryV2 {
-                    entry_id: checkpoint.entry_id,
-                    final_digest: (offer.manifest.entries[checkpoint.entry_id as usize].kind
-                        == ManifestEntryKindV2::RegularFile)
-                        .then_some(completion.final_digest),
-                    completion_choice: completion.completion_choice,
-                })
-            })
-            .collect::<Result<Vec<_>, ManifestV2DataError>>()?;
-        progress.on_phase(ManifestV2ProgressPhase::Saving);
-        let mut saved_entries = sink.commit_job(&offer.manifest, &verified_entries).await?;
-        result_gate
-            .commit_results(&offer.manifest, &mut saved_entries)
-            .await?;
-        if saved_entries.len() != offer.manifest.entries.len() {
-            return Err(ManifestV2DataError::DestinationContract(
-                "destination returned an incomplete result set".into(),
-            ));
-        }
-        let mut entry_results = Vec::with_capacity(saved_entries.len());
-        for (entry, (verified, saved)) in offer
-            .manifest
-            .entries
-            .iter()
-            .zip(verified_entries.iter().zip(saved_entries))
-        {
-            let expected_result = match verified.completion_choice {
-                EntryCompletionChoiceV2::PayloadComplete => EntryResultKindV2::Saved,
-                EntryCompletionChoiceV2::ReuseChosen => EntryResultKindV2::ReusedExisting,
-            };
-            if saved.entry_id != entry.entry_id || saved.result != expected_result {
+                .collect::<Result<Vec<_>, ManifestV2DataError>>()?;
+            progress.on_phase(ManifestV2ProgressPhase::Saving);
+            let mut saved_entries = sink.commit_job(&offer.manifest, &verified_entries).await?;
+            result_gate
+                .commit_results(&offer.manifest, &mut saved_entries)
+                .await?;
+            if saved_entries.len() != offer.manifest.entries.len() {
                 return Err(ManifestV2DataError::DestinationContract(
-                    "destination result set is noncanonical".into(),
+                    "destination returned an incomplete result set".into(),
                 ));
             }
-            let result = EntryResultV2 {
-                identity,
-                entry_id: entry.entry_id,
-                result: saved.result,
-                final_size: entry.plaintext_size,
-                final_digest: verified.final_digest,
-                final_component_override: saved.final_component_override,
-            };
-            let checkpoint = &mut ledger.entries[entry.entry_id as usize];
-            checkpoint.result = Some(result.clone());
-            checkpoint.record_block(None);
-            entry_results.push(result);
-        }
-        store.save(ledger).await?;
+            let mut entry_results = Vec::with_capacity(saved_entries.len());
+            for (entry, (verified, saved)) in offer
+                .manifest
+                .entries
+                .iter()
+                .zip(verified_entries.iter().zip(saved_entries))
+            {
+                let expected_result = match verified.completion_choice {
+                    EntryCompletionChoiceV2::PayloadComplete => EntryResultKindV2::Saved,
+                    EntryCompletionChoiceV2::ReuseChosen => EntryResultKindV2::ReusedExisting,
+                };
+                if saved.entry_id != entry.entry_id || saved.result != expected_result {
+                    return Err(ManifestV2DataError::DestinationContract(
+                        "destination result set is noncanonical".into(),
+                    ));
+                }
+                let result = EntryResultV2 {
+                    identity,
+                    entry_id: entry.entry_id,
+                    result: saved.result,
+                    final_size: entry.plaintext_size,
+                    final_digest: verified.final_digest,
+                    final_component_override: saved.final_component_override,
+                };
+                entry_results.push(result);
+            }
+            ledger.persist_results(store, &entry_results).await?;
+            entry_results
+        };
+        sink.results_persisted(&entry_results).await;
         for result in &entry_results {
             connection
                 .send_manifest_v2_frame(ManifestV2Frame::EntryResult(result.clone()))

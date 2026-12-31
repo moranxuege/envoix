@@ -82,15 +82,20 @@ async fn planning_ignores_internal_names_and_rejects_invalid_platform_components
             "{name}"
         );
     }
-    let mut manifest = offer.manifest;
-    let name = ".envoix-ledgers-v2";
-    manifest.entries[0].component = name.to_owned();
-    manifest.roots[0].requested_name = name.to_owned();
-    let internal = build_manifest_offer_v2(manifest).unwrap();
-    let plan = DestinationWritePlanV2::create(&internal, request(target))
-        .await
-        .unwrap();
-    assert_eq!(plan.root_plans[0].planned_name, ".envoix-ledgers-v2 (1)");
+    for name in [
+        ".envoix-ledgers-v2",
+        ".Envoix-State-v2",
+        ".envoix-copy-staging-v2",
+    ] {
+        let mut manifest = offer.manifest.clone();
+        manifest.entries[0].component = name.to_owned();
+        manifest.roots[0].requested_name = name.to_owned();
+        let internal = build_manifest_offer_v2(manifest).unwrap();
+        let plan = DestinationWritePlanV2::create(&internal, request(temporary.path().join(name)))
+            .await
+            .unwrap();
+        assert_eq!(plan.root_plans[0].planned_name, format!("{name} (1)"));
+    }
 }
 
 #[tokio::test]
@@ -873,6 +878,92 @@ async fn finalization_recovers_a_repaired_staging_object_or_a_damaged_local_copy
         let final_path = plan.target_path_for_root(0).unwrap();
         assert_eq!(fs::read(final_path).await.unwrap(), FILE_BYTES);
     }
+}
+
+#[tokio::test]
+async fn saved_copy_cleanup_waits_for_receipts_and_ignores_new_versions() {
+    let directory = tempdir().unwrap();
+    let offer = offer();
+    let plan = finalization_plan(&offer, directory.path(), false).await;
+    let public = plan.target_path_for_root(0).unwrap();
+    let mut sink = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+        .await
+        .unwrap();
+    let verified = [stage_test_file(&mut sink, &offer.manifest, 0).await];
+    let staging = sink.root_staging_path(0);
+    let receipt = crate::test_support::entry_results(&offer);
+    sink.results_persisted(&receipt).await;
+    assert_eq!(fs::read(&staging).await.unwrap(), FILE_BYTES);
+    sink.commit_job(&offer.manifest, &verified).await.unwrap();
+    assert_eq!(fs::read(&staging).await.unwrap(), FILE_BYTES);
+    assert!(sink.private_copies.contains_key(&0));
+    let mut different_receipt = receipt.clone();
+    different_receipt[0].identity.generation += 1;
+    sink.results_persisted(&different_receipt).await;
+    assert!(staging.exists());
+
+    // Even byte-identical replacement files do not belong to this handle.
+    fs::rename(&staging, directory.path().join("previous"))
+        .await
+        .unwrap();
+    fs::write(&staging, FILE_BYTES).await.unwrap();
+    for _ in 0..2 {
+        sink.results_persisted(&receipt).await;
+        assert_eq!(fs::read(&staging).await.unwrap(), FILE_BYTES);
+    }
+    assert_eq!(fs::read(public).await.unwrap(), FILE_BYTES);
+}
+
+#[tokio::test]
+async fn saved_copy_recovery_checks_contents_and_keeps_unlisted_neighbors() {
+    for changed in [false, true] {
+        let directory = tempdir().unwrap();
+        let offer = offer();
+        let plan = finalization_plan(&offer, directory.path(), false).await;
+        let public = plan.target_path_for_root(0).unwrap();
+        let mut sink = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
+            .await
+            .unwrap();
+        let verified = [stage_test_file(&mut sink, &offer.manifest, 0).await];
+        let staging = sink.root_staging_path(0);
+        sink.commit_job(&offer.manifest, &verified).await.unwrap();
+        drop(sink);
+        let unrelated = plan.staging_directory.join("unlisted.txt");
+        fs::write(&unrelated, b"outside manifest").await.unwrap();
+        if changed {
+            fs::write(&staging, vec![0; FILE_BYTES.len()])
+                .await
+                .unwrap();
+        }
+        let mut recovered = LocalDestinationProviderV2::new(plan, offer.manifest.clone())
+            .await
+            .unwrap();
+        let results = crate::test_support::entry_results(&offer);
+        recovered.results_persisted(&results).await;
+        assert_eq!(staging.exists(), changed);
+        assert_eq!(fs::read(&unrelated).await.unwrap(), b"outside manifest");
+        assert_eq!(fs::read(&public).await.unwrap(), FILE_BYTES);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn saved_copy_cleanup_leaves_a_redirected_staging_directory_untouched() {
+    let directory = tempdir().unwrap();
+    let offer = offer();
+    let plan = finalization_plan(&offer, directory.path(), false).await;
+    let mut sink = LocalDestinationProviderV2::new(plan.clone(), offer.manifest.clone())
+        .await
+        .unwrap();
+    let verified = [stage_test_file(&mut sink, &offer.manifest, 0).await];
+    sink.commit_job(&offer.manifest, &verified).await.unwrap();
+    let moved = directory.path().join("other");
+    fs::rename(&plan.staging_directory, &moved).await.unwrap();
+    std::os::unix::fs::symlink(&moved, &plan.staging_directory).unwrap();
+    sink.results_persisted(&crate::test_support::entry_results(&offer))
+        .await;
+    assert!(plan.staging_directory.is_symlink());
+    assert_eq!(fs::read(moved.join("root-0")).await.unwrap(), FILE_BYTES);
 }
 
 #[tokio::test]
