@@ -32,6 +32,7 @@ import java.util.Locale
  */
 class ManifestV2DestinationWriter(
     private val context: Context,
+    private val currentSettings: () -> Settings = { SettingsStore.settings.value },
 ) {
     internal fun plan(request: FfiDestinationPlanRequestV2): FfiDestinationPlanReplyV2 {
         val jobId = request.jobId
@@ -40,7 +41,7 @@ class ManifestV2DestinationWriter(
         require(requestedRoots.isNotEmpty()) { "A public destination requires at least one root" }
         val journal = journalFile(jobId, generation)
         journal.parentFile?.mkdirs()
-        val settings = SettingsStore.settings.value
+        val settings = currentSettings()
         val tree = destinationTree(settings.saveTreeUri)
         val destinationId = destinationId(settings.saveTreeUri, settings.saveFolder)
 
@@ -93,7 +94,7 @@ class ManifestV2DestinationWriter(
     internal fun restoreReceipt(request: FfiDestinationPlanRequestV2): ManifestV2SaveResult {
         val generation = request.generation.toLong()
         val receipt = loadJournal(journalFile(request.jobId, generation)) ?: error("Public destination receipt is missing")
-        val settings = SettingsStore.settings.value
+        val settings = currentSettings()
         validateJournalIdentity(
             receipt,
             request.jobId,
@@ -121,7 +122,7 @@ class ManifestV2DestinationWriter(
         require(requestedRoots.isNotEmpty()) { "A public destination requires at least one root" }
         val journal = journalFile(jobId, generation)
         val value = loadJournal(journal) ?: error("Public destination plan is missing")
-        val settings = SettingsStore.settings.value
+        val settings = currentSettings()
         validateJournalIdentity(
             value,
             jobId,
@@ -132,7 +133,7 @@ class ManifestV2DestinationWriter(
         val roots = value.getJSONArray("roots")
         val tree = destinationTree(settings.saveTreeUri)
 
-        recoverInterruptedSave(value, roots, requestedRoots, tree, journal)
+        recoverInterruptedSave(value, roots, requestedRoots, tree, settings.saveFolder, journal)
         for (index in 0 until roots.length()) {
             val planned = roots.getJSONObject(index)
             if (planned.getString("state") == STATE_COMMITTED) continue
@@ -152,44 +153,41 @@ class ManifestV2DestinationWriter(
                     planned,
                     journal,
                 )
-            try {
-                if (source.isDirectory) {
-                    copyDirectory(source, target.document!!)
-                } else {
-                    MediaStoreSaver.copyInto(context, source, target.reserved).getOrThrow()
-                }
-                val outcome =
+            val outcome =
+                try {
+                    if (source.isDirectory) {
+                        copyDirectory(source, target.document!!)
+                    } else {
+                        MediaStoreSaver.copyInto(context, source, target.reserved).getOrThrow()
+                    }
                     if (target.document != null) {
-                        Outcome(target.document.name ?: target.plannedName, target.document.uri)
+                        check(target.document.name == target.plannedName) { "Android destination name changed" }
+                        Outcome(target.plannedName, target.document.uri)
                     } else {
                         val published = MediaStoreSaver.commit(context, target.reserved).getOrThrow()
-                        check(published.displayName == target.plannedName) {
-                            "MediaStore changed the frozen public name"
-                        }
                         Outcome(published.displayName, published.uri)
                     }
-                planned
-                    .put("state", STATE_COMMITTED)
-                    .put("final_name", outcome.name)
-                    .put("uri", outcome.uri.toString())
-                    .remove("media_store_pending")
-                value.put("state", if (allCommitted(roots)) STATE_COMMITTED else STATE_SAVING)
-                writeJournal(journal, value)
-            } catch (error: Throwable) {
-                target.delete(context)
-                planned.put("state", STATE_PLANNED)
-                planned.remove("uri")
-                planned.remove("media_store_pending")
-                value.put("state", STATE_SAVING)
-                writeJournal(journal, value)
-                throw IllegalStateException(
-                    "Could not save root ${planned.getInt("root_id")} using its accepted name",
-                    error,
-                )
-            }
+                } catch (error: Exception) {
+                    if (target.document == null &&
+                        MediaStoreSaver.discardPendingDownload(context, target.reserved.uri, target.plannedName, settings.saveFolder)
+                    ) {
+                        resetPlanned(planned)
+                        writeJournal(journal, value)
+                    }
+                    throw IllegalStateException(
+                        "Could not save root ${planned.getInt("root_id")} using its accepted name",
+                        error,
+                    )
+                }
+            // A failed receipt write must leave a successful publication available for recovery.
+            planned
+                .put("state", STATE_COMMITTED)
+                .put("final_name", outcome.name)
+                .put("uri", outcome.uri.toString())
+                .remove("media_store_pending")
+            value.put("state", if (allCommitted(roots)) STATE_COMMITTED else STATE_SAVING)
+            writeJournal(journal, value)
         }
-        value.put("state", STATE_COMMITTED)
-        writeJournal(journal, value)
         return ManifestV2SaveResult(
             reply = committedReply(roots),
             destinationLabel = destinationLabel(settings, tree),
@@ -205,11 +203,7 @@ class ManifestV2DestinationWriter(
         val plannedName: String,
         val reserved: MediaStoreSaver.Reserved,
         val document: DocumentFile?,
-    ) {
-        fun delete(context: Context) {
-            if (document != null) document.delete() else MediaStoreSaver.delete(context, reserved.uri)
-        }
-    }
+    )
 
     private fun createExactTarget(
         source: File,
@@ -268,8 +262,10 @@ class ManifestV2DestinationWriter(
         plannedRoots: JSONArray,
         requestedRoots: List<FfiDestinationCommitRootV2>,
         tree: DocumentFile?,
+        folder: String,
         journal: File,
     ) {
+        var changed = false
         for (index in 0 until plannedRoots.length()) {
             val planned = plannedRoots.getJSONObject(index)
             val requested = requestedRoot(requestedRoots, planned.getLong("root_id").checkedUInt("root ID"))
@@ -281,6 +277,7 @@ class ManifestV2DestinationWriter(
                     }
                 }
                 STATE_COPYING -> {
+                    changed = true
                     val uri = Uri.parse(planned.getString("uri"))
                     if (savedRootMatches(source, uri)) {
                         val pending = planned.optBoolean("media_store_pending")
@@ -302,25 +299,41 @@ class ManifestV2DestinationWriter(
                             .put("final_name", planned.getString("planned_name"))
                             .remove("media_store_pending")
                     } else {
-                        check(!destinationExists(uri) || MediaStoreSaver.delete(context, uri)) {
-                            "Could not remove an incomplete Android destination"
+                        val name = planned.getString("planned_name")
+                        val canRetry =
+                            if (planned.optBoolean("media_store_pending") && tree == null) {
+                                MediaStoreSaver.discardPendingDownload(context, uri, name, folder)
+                            } else {
+                                tree != null && tree.findFile(name) == null && !destinationExists(uri)
+                            }
+                        check(canRetry) {
+                            "The existing public destination changed or could not be verified"
                         }
-                        planned.put("state", STATE_PLANNED)
-                        planned.remove("uri")
-                        planned.remove("media_store_pending")
+                        resetPlanned(planned)
                     }
                 }
                 STATE_CREATING -> {
+                    changed = true
                     val exact = tree?.findFile(planned.getString("planned_name"))
                     check(exact == null) {
                         "The final save outcome is unknown; remove the incomplete item and resume"
                     }
                     planned.put("state", STATE_PLANNED)
                 }
+                STATE_PLANNED -> Unit
+                else -> error("Unknown Android save state")
             }
         }
-        journalValue.put("state", if (allCommitted(plannedRoots)) STATE_COMMITTED else STATE_SAVING)
-        writeJournal(journal, journalValue)
+        if (changed) {
+            journalValue.put("state", if (allCommitted(plannedRoots)) STATE_COMMITTED else STATE_SAVING)
+            writeJournal(journal, journalValue)
+        }
+    }
+
+    private fun resetPlanned(root: JSONObject) {
+        root.put("state", STATE_PLANNED)
+        root.remove("uri")
+        root.remove("media_store_pending")
     }
 
     private fun copyDirectory(

@@ -21,16 +21,97 @@ import java.io.File
 import java.nio.file.Files
 import java.util.UUID
 
+private const val TEST_FOLDER = "EnvoixTest"
+
 @RunWith(AndroidJUnit4::class)
 class DestinationReceiptInstrumentedTest {
+    private class ReceiptContext(
+        private val root: File,
+    ) : ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
+        override fun getFilesDir(): File = root
+
+        fun writer() = ManifestV2DestinationWriter(this) { Settings(saveFolder = TEST_FOLDER) }
+    }
+
+    @Test
+    fun interruptedPublicationNeverDeletesAnEditedPublicDownload() = interruptedDownload(pending = false)
+
+    @Test
+    fun incompletePendingDownloadCanStillBeReplacedAndPublished() = interruptedDownload(pending = true)
+
+    private fun interruptedDownload(pending: Boolean) {
+        val base = Files.createTempDirectory("envoix-interrupted").toFile().canonicalFile
+        val context = ReceiptContext(base)
+        val job = UUID.randomUUID().toString().replace("-", "")
+        val name = "envoix-$job.txt"
+        val kind = FfiManifestEntryKindV2.FILE
+        val writer = context.writer()
+        val published = mutableSetOf<Uri>()
+        try {
+            val request =
+                FfiDestinationPlanRequestV2(
+                    jobId = job,
+                    generation = 1u,
+                    reservedNames = emptyList(),
+                    roots = listOf(FfiDestinationRootRequestV2(rootId = 0u, requestedName = name, kind = kind)),
+                )
+            val planned = writer.plan(request).roots.single()
+            val source = File(base, planned.plannedName).apply { writeText("original") }
+            val item = FfiDestinationCommitRootV2(rootId = 0u, localPath = source.path, plannedName = source.name, kind = kind)
+            val commit = FfiDestinationCommitRequestV2(jobId = job, generation = 1u, roots = listOf(item))
+            val uri =
+                if (pending) {
+                    requireNotNull(MediaStoreSaver.reserveDownloadExact(context, source.name, TEST_FOLDER)).uri
+                } else {
+                    val saved = writer.saveWithDestination(commit)
+                    val root = saved.reply.roots.single()
+                    Uri.parse(root.uri)
+                }
+            published.add(uri)
+
+            // The app stopped before persisting the final receipt. The same journal can
+            // describe either an incomplete private row or a file the user already edited.
+            val journal = File(base, "manifest-v2/destination-save/$job-1.json")
+            val state = JSONObject(journal.readText()).put("state", "saving")
+            val root = state.getJSONArray("roots").getJSONObject(0)
+            root.put("state", "copying")
+            root.put("media_store_pending", true)
+            root.put("uri", uri.toString())
+            root.remove("final_name")
+            journal.writeText(state.toString())
+            requireNotNull(context.contentResolver.openOutputStream(uri, "wt")).use { it.write("edited".toByteArray()) }
+            assertTrue(!MediaStoreSaver.discardPendingDownload(context, uri, "different.txt", TEST_FOLDER))
+            assertTrue(!MediaStoreSaver.discardPendingDownload(context, uri, source.name, "different"))
+
+            val retry = runCatching { writer.saveWithDestination(commit) }
+            retry.getOrNull()?.let { receipt ->
+                receipt.reply.roots.forEach { published.add(Uri.parse(it.uri)) }
+            }
+            if (pending) {
+                val recovered = retry.getOrThrow()
+                val saved = recovered.reply.roots.single()
+                assertEquals(source.name, saved.finalName)
+                val input = requireNotNull(context.contentResolver.openInputStream(Uri.parse(saved.uri)))
+                assertEquals("original", input.bufferedReader().use { it.readText() })
+                assertEquals("committed", JSONObject(journal.readText()).getString("state"))
+            } else {
+                assertTrue("A modified public row must survive a retry", retry.isFailure)
+                val input = requireNotNull(context.contentResolver.openInputStream(uri))
+                assertEquals("edited", input.bufferedReader().use { it.readText() })
+                assertEquals(state.toString(), journal.readText())
+            }
+            assertEquals("original", source.readText())
+        } finally {
+            published.forEach { MediaStoreSaver.delete(context, it) }
+            base.deleteRecursively()
+        }
+    }
+
     @Test
     fun reconnectReadsCommittedUrisWithoutStagingOrAnotherPublish() =
         runBlocking {
             val base = Files.createTempDirectory("envoix-receipt").toFile()
-            val context =
-                object : ContextWrapper(InstrumentationRegistry.getInstrumentation().targetContext) {
-                    override fun getFilesDir(): File = base
-                }
+            val context = ReceiptContext(base)
             val job = UUID.randomUUID().toString().replace("-", "")
             val name = "envoix-$job.txt"
             val kind = FfiManifestEntryKindV2.FILE
@@ -47,7 +128,7 @@ class DestinationReceiptInstrumentedTest {
 
             fun adapter() =
                 AndroidManifestV2PlatformDestination(
-                    writer = ManifestV2DestinationWriter(context),
+                    writer = context.writer(),
                     isActive = { true },
                     onCommitted = { labels.add(it) },
                 )

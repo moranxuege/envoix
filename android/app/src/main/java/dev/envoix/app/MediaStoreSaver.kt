@@ -234,6 +234,36 @@ object MediaStoreSaver {
         return Result.success(PublishOutcome(target.uri, actual))
     }
 
+    /** A crash can leave "copying" on disk after this download has already gone public. */
+    internal fun discardPendingDownload(
+        context: Context,
+        uri: Uri,
+        displayName: String,
+        folder: String,
+    ): Boolean {
+        val id = uri.lastPathSegment?.toLongOrNull() ?: return false
+        if (uri != ContentUris.withAppendedId(MediaStore.Downloads.EXTERNAL_CONTENT_URI, id)) return false
+        val columns =
+            arrayOf(
+                MediaStore.Downloads.IS_PENDING,
+                MediaStore.Downloads.OWNER_PACKAGE_NAME,
+                MediaStore.Downloads.DISPLAY_NAME,
+                MediaStore.Downloads.RELATIVE_PATH,
+            )
+        val expected = arrayOf("1", context.packageName, displayName, downloadRelativePath(folder))
+        val resolver = context.contentResolver
+        val rows = resolver.query(uri, columns, null, null, null) ?: return false
+        rows.use {
+            if (it.count == 0) return true
+            if (it.count != 1 || !it.moveToFirst()) return false
+            for ((index, column) in columns.withIndex()) {
+                if (it.getString(it.getColumnIndexOrThrow(column)) != expected[index]) return false
+            }
+        }
+        val conditions = columns.joinToString(" AND ") { "$it = ?" }
+        return resolver.delete(uri, conditions, expected) == 1
+    }
+
     /** Delete a target by URI (recovery: drop a half-written candidate). A
      *  MediaStore `content://media/...` row is NOT a document URI, so
      *  `DocumentFile.delete()` (DocumentsContract) fails on it — and because
