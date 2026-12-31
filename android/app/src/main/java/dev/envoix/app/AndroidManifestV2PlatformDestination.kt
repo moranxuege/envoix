@@ -15,6 +15,7 @@ internal class AndroidManifestV2PlatformDestination(
     private val writer: ManifestV2DestinationWriter,
     private val isActive: () -> Boolean,
     private val onCommitted: (destinationLabel: String) -> Unit,
+    private val copies: VerifiedReceiveCopies? = null,
 ) : ManifestV2PlatformDestination {
     @Volatile
     private var planned: FfiDestinationPlanRequestV2? = null
@@ -31,7 +32,12 @@ internal class AndroidManifestV2PlatformDestination(
             val plan = checkNotNull(planned) { "Public destination plan is missing" }
             check(plan.jobId == request.jobId && plan.generation == request.generation) { "Destination plan changed" }
             // No new roots means read back the original URIs. Never republish on a proof retry.
-            val result = if (request.roots.isEmpty()) writer.restoreReceipt(plan) else writer.saveWithDestination(request)
+            val result =
+                if (request.roots.isEmpty()) {
+                    writer.restoreReceipt(plan)
+                } else {
+                    writer.saveWithDestination(request, copies)
+                }
             onCommitted(result.destinationLabel)
             result.reply
         }

@@ -275,6 +275,15 @@ returned root IDs and names against the frozen plan and saved results before
 sending the proof. Public URIs stay on the receiving device. The ordinary
 commit path still requires every root.
 
+Android tracks the private files it visits while saving. It marks only
+single-link files inside the job's private receive directory with an epoch
+modification time so a same-size rewrite within one filesystem tick can be
+detected. Once native receive succeeds and the app records completion, it
+removes only those observed versions and then their empty directories.
+Unmarkable or changed files, unobserved children, receipts, sender originals
+and public destinations are left alone. A receipt-only replay never sweeps
+the private directory, even after a process interruption.
+
 The destination adapter keeps the generated request and reply records typed
 throughout the live call. JSON is used only for its versioned crash-recovery
 journal; there is no string request API or typed-to-JSON-to-typed orchestration

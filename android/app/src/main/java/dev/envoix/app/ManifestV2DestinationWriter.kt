@@ -115,7 +115,10 @@ class ManifestV2DestinationWriter(
      * Commits the public roots and returns presentation metadata derived from
      * the same immutable settings snapshot that selected the destination.
      */
-    internal fun saveWithDestination(request: FfiDestinationCommitRequestV2): ManifestV2SaveResult {
+    internal fun saveWithDestination(
+        request: FfiDestinationCommitRequestV2,
+        copies: VerifiedReceiveCopies? = null,
+    ): ManifestV2SaveResult {
         val jobId = request.jobId
         val generation = request.generation.toLong()
         val requestedRoots = request.roots
@@ -133,11 +136,12 @@ class ManifestV2DestinationWriter(
         val roots = value.getJSONArray("roots")
         val tree = destinationTree(settings.saveTreeUri)
 
-        recoverInterruptedSave(value, roots, requestedRoots, tree, settings.saveFolder, journal)
+        val requestedById = requestedRoots.associateBy { it.rootId }
+        recoverInterruptedSave(value, roots, requestedById, tree, settings.saveFolder, journal, copies)
         for (index in 0 until roots.length()) {
             val planned = roots.getJSONObject(index)
             if (planned.getString("state") == STATE_COMMITTED) continue
-            val requested = requestedRoot(requestedRoots, planned.getLong("root_id").checkedUInt("root ID"))
+            val requested = requestedById.getValue(planned.getLong("root_id").checkedUInt("root ID"))
             val source = File(requested.localPath)
             check(source.exists()) { "Verified staging root disappeared before save" }
             check(requested.plannedName == planned.getString("planned_name")) {
@@ -156,7 +160,7 @@ class ManifestV2DestinationWriter(
             val outcome =
                 try {
                     if (source.isDirectory) {
-                        copyDirectory(source, target.document!!)
+                        copyDirectory(source, target.document!!, copies)
                     } else {
                         MediaStoreSaver.copyInto(context, source, target.reserved).getOrThrow()
                     }
@@ -260,26 +264,28 @@ class ManifestV2DestinationWriter(
     private fun recoverInterruptedSave(
         journalValue: JSONObject,
         plannedRoots: JSONArray,
-        requestedRoots: List<FfiDestinationCommitRootV2>,
+        requestedById: Map<UInt, FfiDestinationCommitRootV2>,
         tree: DocumentFile?,
         folder: String,
         journal: File,
+        copies: VerifiedReceiveCopies?,
     ) {
         var changed = false
         for (index in 0 until plannedRoots.length()) {
             val planned = plannedRoots.getJSONObject(index)
-            val requested = requestedRoot(requestedRoots, planned.getLong("root_id").checkedUInt("root ID"))
+            val requested = requestedById.getValue(planned.getLong("root_id").checkedUInt("root ID"))
             val source = File(requested.localPath)
+            copies?.record(source)
             when (planned.getString("state")) {
                 STATE_COMMITTED -> {
-                    check(savedRootMatches(source, Uri.parse(planned.getString("uri")))) {
+                    check(savedRootMatches(source, Uri.parse(planned.getString("uri")), tree, copies)) {
                         "A previously committed Android destination changed"
                     }
                 }
                 STATE_COPYING -> {
                     changed = true
                     val uri = Uri.parse(planned.getString("uri"))
-                    if (savedRootMatches(source, uri)) {
+                    if (savedRootMatches(source, uri, tree, copies)) {
                         val pending = planned.optBoolean("media_store_pending")
                         if (pending) {
                             val outcome =
@@ -339,9 +345,11 @@ class ManifestV2DestinationWriter(
     private fun copyDirectory(
         source: File,
         destination: DocumentFile,
+        copies: VerifiedReceiveCopies?,
     ) {
         val children = source.listFiles() ?: error("Could not enumerate verified directory")
         for (child in children) {
+            copies?.record(child)
             val target =
                 if (child.isDirectory) {
                     destination.createDirectory(child.name)
@@ -352,7 +360,7 @@ class ManifestV2DestinationWriter(
                 target.delete()
                 "The destination provider changed the internal name ${child.name}"
             }
-            if (child.isDirectory) copyDirectory(child, target) else copyFile(child, target)
+            if (child.isDirectory) copyDirectory(child, target, copies) else copyFile(child, target)
         }
     }
 
@@ -387,11 +395,13 @@ class ManifestV2DestinationWriter(
     private fun savedRootMatches(
         source: File,
         uri: Uri,
+        tree: DocumentFile?,
+        copies: VerifiedReceiveCopies?,
     ): Boolean =
         runCatching {
             if (source.isDirectory) {
-                val destination = DocumentFile.fromSingleUri(context, uri) ?: return@runCatching false
-                directoryMatches(source, destination)
+                val destination = tree?.findFile(source.name)?.takeIf { it.uri == uri } ?: return@runCatching false
+                directoryMatches(source, destination, copies)
             } else {
                 source.isFile &&
                     source.inputStream().use(MediaStoreSaver::hash).matches(
@@ -403,6 +413,7 @@ class ManifestV2DestinationWriter(
     private fun directoryMatches(
         source: File,
         destination: DocumentFile,
+        copies: VerifiedReceiveCopies?,
     ): Boolean {
         if (!destination.isDirectory) return false
         val sourceChildren = source.listFiles() ?: return false
@@ -410,9 +421,10 @@ class ManifestV2DestinationWriter(
         if (sourceChildren.size != destinationChildren.size) return false
         val destinationByName = destinationChildren.groupBy { it.name }
         return sourceChildren.all { child ->
+            copies?.record(child)
             val target = destinationByName[child.name]?.singleOrNull() ?: return@all false
             if (child.isDirectory) {
-                directoryMatches(child, target)
+                directoryMatches(child, target, copies)
             } else {
                 child.isFile &&
                     target.isFile &&
@@ -452,13 +464,6 @@ class ManifestV2DestinationWriter(
             }
         }
     }
-
-    private fun requestedRoot(
-        roots: List<FfiDestinationCommitRootV2>,
-        rootId: UInt,
-    ): FfiDestinationCommitRootV2 =
-        roots.singleOrNull { it.rootId == rootId }
-            ?: error("Android destination request omitted root $rootId")
 
     private fun destinationTree(encoded: String): DocumentFile? =
         encoded.takeIf(String::isNotBlank)?.let {

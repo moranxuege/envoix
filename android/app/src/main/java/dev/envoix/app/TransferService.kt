@@ -527,12 +527,14 @@ class TransferService : Service() {
                 pending.cancel()
                 return
             }
+            val copies = VerifiedReceiveCopies(receiveTarget(spec.id))
             val completion =
                 pending.receive(
                     destination = destination,
                     platformDestination =
                         AndroidManifestV2PlatformDestination(
                             writer = destinationWriter,
+                            copies = copies,
                             isActive = { callbacks[spec.id] === callback },
                             onCommitted = { label ->
                                 if (callbacks[spec.id] === callback) {
@@ -552,6 +554,7 @@ class TransferService : Service() {
                     names = completion.savedRoots.map(ManifestV2SavedRoot::finalName),
                     totalBytes = completion.totalBytes,
                 )
+                copies.release()
             }
         } catch (error: Throwable) {
             if (callbacks[spec.id] === callback) {
@@ -1119,7 +1122,9 @@ class TransferService : Service() {
         @StringRes id: Int,
     ): String = localizedString(id, SettingsStore.settings.value.language)
 
-    private fun receiveBase(id: Long) = File(filesDir, "manifest-v2/receiver/$id")
+    private val privateFiles by lazy { filesDir.canonicalFile }
+
+    private fun receiveBase(id: Long) = File(privateFiles, "manifest-v2/receiver/$id")
 
     private fun receiveTarget(id: Long) = File(receiveBase(id), "final")
 
