@@ -37,6 +37,7 @@ class ManifestV2DestinationWriter(
         val jobId = request.jobId
         val generation = request.generation.toLong()
         val requestedRoots = request.roots
+        require(requestedRoots.isNotEmpty()) { "A public destination requires at least one root" }
         val journal = journalFile(jobId, generation)
         journal.parentFile?.mkdirs()
         val settings = SettingsStore.settings.value
@@ -88,6 +89,27 @@ class ManifestV2DestinationWriter(
         return planReply(roots)
     }
 
+    /** A reconnect can have durable Rust results but no live Android callback state. */
+    internal fun restoreReceipt(request: FfiDestinationPlanRequestV2): ManifestV2SaveResult {
+        val generation = request.generation.toLong()
+        val receipt = loadJournal(journalFile(request.jobId, generation)) ?: error("Public destination receipt is missing")
+        val settings = SettingsStore.settings.value
+        validateJournalIdentity(
+            receipt,
+            request.jobId,
+            generation,
+            destinationId(settings.saveTreeUri, settings.saveFolder),
+            request.roots.map(FfiDestinationRootRequestV2::identity),
+        )
+        check(receipt.getString("state") == STATE_COMMITTED) { "Public destination is not committed" }
+        val reply = committedReply(receipt.getJSONArray("roots"))
+        for (root in reply.roots) {
+            val uri = Uri.parse(root.uri)
+            check(uri.scheme == "content" && !uri.authority.isNullOrBlank()) { "Invalid public destination receipt" }
+        }
+        return ManifestV2SaveResult(reply, destinationLabel(settings, destinationTree(settings.saveTreeUri)))
+    }
+
     /**
      * Commits the public roots and returns presentation metadata derived from
      * the same immutable settings snapshot that selected the destination.
@@ -96,6 +118,7 @@ class ManifestV2DestinationWriter(
         val jobId = request.jobId
         val generation = request.generation.toLong()
         val requestedRoots = request.roots
+        require(requestedRoots.isNotEmpty()) { "A public destination requires at least one root" }
         val journal = journalFile(jobId, generation)
         val value = loadJournal(journal) ?: error("Public destination plan is missing")
         val settings = SettingsStore.settings.value
@@ -400,13 +423,14 @@ class ManifestV2DestinationWriter(
             "The selected Android destination changed after this transfer was accepted"
         }
         val roots = journal.getJSONArray("roots")
-        check(roots.length() == requestedRoots.size)
+        check(requestedRoots.isNotEmpty() && roots.length() == requestedRoots.size)
+        val requestedById = requestedRoots.associateBy { it.rootId }
         for (index in 0 until roots.length()) {
             val planned = roots.getJSONObject(index)
-            val requested =
-                requestedRoots.singleOrNull {
-                    it.rootId == planned.getLong("root_id").checkedUInt("root ID")
-                } ?: error("Android destination request omitted root ${planned.getLong("root_id")}")
+            val rootId = planned.getLong("root_id").checkedUInt("root ID")
+            check(rootId == index.toUInt()) { "Android destination journal has invalid root IDs" }
+            val requested = requestedById[rootId] ?: error("Android destination request omitted root $rootId")
+            check(requested.kind.wireName() == planned.getString("kind")) { "Android destination root kind changed" }
             requested.requestedName?.let {
                 check(it == planned.getString("requested_name"))
             }
@@ -434,7 +458,10 @@ class ManifestV2DestinationWriter(
     private fun journalFile(
         jobId: String,
         generation: Long,
-    ): File = File(context.filesDir, "manifest-v2/destination-save/$jobId-$generation.json")
+    ): File {
+        require(ManifestSourceCache.validJobId(jobId) && generation in 0..UInt.MAX_VALUE.toLong())
+        return File(context.filesDir, "manifest-v2/destination-save/$jobId-$generation.json")
+    }
 
     private fun loadJournal(file: File): JSONObject? {
         if (!file.isFile) return null
@@ -569,13 +596,14 @@ internal data class ManifestV2SaveResult(
 
 private data class DestinationRootIdentity(
     val rootId: UInt,
+    val kind: FfiManifestEntryKindV2,
     val requestedName: String?,
     val plannedName: String?,
 )
 
-private fun FfiDestinationRootRequestV2.identity(): DestinationRootIdentity = DestinationRootIdentity(rootId, requestedName, null)
+private fun FfiDestinationRootRequestV2.identity(): DestinationRootIdentity = DestinationRootIdentity(rootId, kind, requestedName, null)
 
-private fun FfiDestinationCommitRootV2.identity(): DestinationRootIdentity = DestinationRootIdentity(rootId, null, plannedName)
+private fun FfiDestinationCommitRootV2.identity(): DestinationRootIdentity = DestinationRootIdentity(rootId, kind, null, plannedName)
 
 private fun Long.checkedUInt(name: String): UInt {
     require(this in 0..UInt.MAX_VALUE.toLong()) { "$name exceeded the Android range" }

@@ -25,6 +25,7 @@ test_apk="$android_dir/app/build/outputs/apk/androidTest/debug/app-debug-android
 default_tests="dev.envoix.app.TypedApplicationBindingInstrumentedTest"
 default_tests+=",dev.envoix.app.RoomOutboxStoreInstrumentedTest"
 default_tests+=",dev.envoix.app.ManifestSessionRecoveryInstrumentedTest"
+default_tests+=",dev.envoix.app.DestinationReceiptInstrumentedTest"
 default_tests+=",dev.envoix.app.RememberedPeerStoreInstrumentedTest"
 default_tests+=",dev.envoix.app.NfcInvitationNdefInstrumentedTest"
 test_class="${ENVOIX_ANDROID_TEST_CLASS:-$default_tests}"

@@ -1240,6 +1240,10 @@ where
         let data_plane = ledger.completed_summary().ok_or_else(|| {
             CoreError::Protocol("delivery record exists without a complete data ledger".into())
         })?;
+        result_gate
+            .restore_results(&offer.manifest, &data_plane.entry_results)
+            .await
+            .map_err(session_receiver_data_error)?;
         let mut delivery_record = match existing_delivery_record.clone() {
             Some(record) => record,
             None => ReceiverDeliveryRecordV2::new(offer, &accept, &data_plane)

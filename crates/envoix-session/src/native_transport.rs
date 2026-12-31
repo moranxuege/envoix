@@ -975,6 +975,142 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn finished_native_job_restores_receipts_after_lost_results_and_proof() {
+        use envoix_protocol::manifest_v2::ManifestV2;
+        use envoix_protocol::manifest_v2_frames::{EntryResultV2, JobGenerationV2};
+        use envoix_transfer::{
+            ManifestV2DataError, ManifestV2ResultGate, SavedEntryV2, SenderDeliveryRecordV2,
+            SenderDeliveryStoreV2, SenderTransferPhaseV2,
+        };
+
+        struct Platform {
+            store: SenderDeliveryStoreV2,
+            before_result: AsyncMutex<Option<SenderDeliveryRecordV2>>,
+            recovered: AtomicUsize,
+        }
+
+        #[async_trait]
+        impl ManifestV2ResultGate for Platform {
+            async fn commit_results(
+                &self,
+                manifest: &ManifestV2,
+                entries: &mut [SavedEntryV2],
+            ) -> Result<(), ManifestV2DataError> {
+                let identity = JobGenerationV2 {
+                    job_id: manifest.job_id,
+                    generation: manifest.generation,
+                };
+                let original = self.store.load(identity).await?.unwrap();
+                assert_eq!(original.phase(), SenderTransferPhaseV2::Transferring);
+                assert!(self.before_result.lock().await.replace(original).is_none());
+                entries[0].final_component_override = Some("public.bin".into());
+                Ok(())
+            }
+
+            async fn restore_results(
+                &self,
+                _: &ManifestV2,
+                results: &[EntryResultV2],
+            ) -> Result<(), ManifestV2DataError> {
+                assert_eq!(results.len(), 1);
+                assert_eq!(
+                    results[0].final_component_override.as_deref(),
+                    Some("public.bin")
+                );
+                self.recovered.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+        }
+
+        let temporary = tempdir().unwrap();
+        let base = temporary.path();
+        let source = base.join("source.bin");
+        let payload = vec![0x5a; 128 * 1024];
+        fs::write(&source, &payload).await.unwrap();
+        let mut job = CanonicalTransferJob::new(CompressionPolicyV2::Never).unwrap();
+        job.add_local_path(source).await.unwrap();
+        job.prepare_all().await.unwrap();
+        job.seal_for_send().unwrap();
+        let pairing = PairingConfig::spake2_shared_token("receipt-replay-test").unwrap();
+        let platform = Platform {
+            store: SenderDeliveryStoreV2::new(base.join("sender/sender-delivery")),
+            before_result: AsyncMutex::new(None),
+            recovered: AtomicUsize::new(0),
+        };
+        let target = base.join("private");
+        fs::create_dir_all(&target).await.unwrap();
+        let mut first_proof = None;
+        for attempt in 0..3 {
+            if attempt == 1 {
+                // Model the sender losing the connection before receiving EntryResult.
+                let snapshot = platform.before_result.lock().await;
+                platform
+                    .store
+                    .save(snapshot.as_ref().unwrap())
+                    .await
+                    .unwrap();
+            }
+            // Attempt 2 uses the sender's delivered record to request only the proof.
+            let (dial, accept) =
+                MemoryPlatformTransport::pair(NATIVE_TRANSPORT_IO_CHUNK_BYTES as usize);
+            let cancel = TransferCancelToken::new();
+            let send = send_manifest_v2_over_native_transport(
+                dial.clone(),
+                &job,
+                base.join("sender"),
+                &pairing,
+                Arc::new(RecordingEvents::default()),
+                &cancel,
+            );
+            let receive = async {
+                receive_manifest_v2_offer_over_native_transport(
+                    accept,
+                    &pairing,
+                    Arc::new(RecordingEvents::default()),
+                    &cancel,
+                )
+                .await
+                .unwrap()
+                .receive_with_result_gate(
+                    DestinationRequestV2 {
+                        target_directory: target.clone(),
+                        copy_staging_directory: None,
+                        decision: DestinationDecisionV2::UseDirectSave,
+                        target_allocatable_bytes: Some(POST_SAVE_RESERVE_BYTES * 4),
+                        staging_allocatable_bytes: None,
+                        stable_object_identity: false,
+                        exceptional_transfer_approved: false,
+                        preplanned_root_names: None,
+                    },
+                    base.join("receiver"),
+                    &platform,
+                    &cancel,
+                )
+                .await
+            };
+            let (sent, received) =
+                tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    tokio::join!(send, receive)
+                })
+                .await
+                .unwrap();
+            let received = received.unwrap();
+            let digest = sent.unwrap().delivery_proof_digest;
+            assert_eq!(received.delivery_proof_digest, digest);
+            assert_eq!(*first_proof.get_or_insert(digest), digest);
+            let path = target.join("source.bin");
+            if attempt == 0 {
+                assert_eq!(fs::read(&path).await.unwrap(), payload);
+                fs::remove_file(path).await.unwrap();
+            } else {
+                assert!(dial.sent.load(Ordering::Relaxed) < payload.len() / 2);
+                assert!(!path.exists());
+            }
+            assert_eq!(platform.recovered.load(Ordering::Relaxed), attempt);
+        }
+    }
+
+    #[tokio::test]
     async fn native_transport_completes_manifest_v2_delivery() {
         let temporary = tempdir().unwrap();
         let source = temporary.path().join("wifi-aware.bin");

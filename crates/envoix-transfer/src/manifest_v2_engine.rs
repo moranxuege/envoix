@@ -812,6 +812,16 @@ pub trait ManifestV2ResultGate: Send + Sync {
         manifest: &ManifestV2,
         saved_entries: &mut [SavedEntryV2],
     ) -> Result<(), ManifestV2DataError>;
+
+    /// Reopen the local receipt for a completed job on a new connection.
+    /// A replay must never publish another copy of the transferred roots.
+    async fn restore_results(
+        &self,
+        _manifest: &ManifestV2,
+        _results: &[EntryResultV2],
+    ) -> Result<(), ManifestV2DataError> {
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -1279,6 +1289,9 @@ impl ManifestV2DataPlane {
         store.save(ledger).await?;
         progress.on_stage(TransferStage::PayloadComplete);
         let entry_results = if let Some(completed) = ledger.completed_summary() {
+            result_gate
+                .restore_results(&offer.manifest, &completed.entry_results)
+                .await?;
             completed.entry_results
         } else {
             let verified_entries = ledger

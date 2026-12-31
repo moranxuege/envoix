@@ -16,16 +16,22 @@ internal class AndroidManifestV2PlatformDestination(
     private val isActive: () -> Boolean,
     private val onCommitted: (destinationLabel: String) -> Unit,
 ) : ManifestV2PlatformDestination {
+    @Volatile
+    private var planned: FfiDestinationPlanRequestV2? = null
+
     override suspend fun plan(request: FfiDestinationPlanRequestV2): FfiDestinationPlanReplyV2 =
         onIo {
             check(isActive()) { "Manifest v2 receive attempt is no longer active" }
-            writer.plan(request)
+            writer.plan(request).also { planned = request }
         }
 
     override suspend fun commit(request: FfiDestinationCommitRequestV2): FfiDestinationCommitReplyV2 =
         onIo {
             check(isActive()) { "Manifest v2 receive attempt is no longer active" }
-            val result = writer.saveWithDestination(request)
+            val plan = checkNotNull(planned) { "Public destination plan is missing" }
+            check(plan.jobId == request.jobId && plan.generation == request.generation) { "Destination plan changed" }
+            // No new roots means read back the original URIs. Never republish on a proof retry.
+            val result = if (request.roots.isEmpty()) writer.restoreReceipt(plan) else writer.saveWithDestination(request)
             onCommitted(result.destinationLabel)
             result.reply
         }

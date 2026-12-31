@@ -4,7 +4,7 @@
 //! platform implementation freezes public root names before Accept, then
 //! commits those roots before receiver results or delivery proof are emitted.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -15,6 +15,7 @@ use envoix_client::api::{
 };
 use envoix_error::TransferCause;
 use envoix_protocol::manifest_v2::{ManifestEntryKindV2, ManifestV2};
+use envoix_protocol::manifest_v2_frames::{EntryResultKindV2, EntryResultV2};
 
 use crate::FfiManifestEntryKindV2;
 
@@ -92,6 +93,8 @@ pub trait ManifestV2PlatformDestination: Send + Sync {
         request: FfiDestinationPlanRequestV2,
     ) -> Result<FfiDestinationPlanReplyV2, FfiManifestV2DestinationError>;
 
+    /// Commit the full frozen selection. An empty list of new roots is a
+    /// read-only lookup of the existing receipt for this job and generation.
     async fn commit(
         &self,
         request: FfiDestinationCommitRequestV2,
@@ -117,6 +120,30 @@ impl PlatformDestinationGate {
                 SessionError::Storage("platform destination did not commit final roots".into())
             })
     }
+
+    async fn resolve_receipt(
+        &self,
+        manifest: &ManifestV2,
+        roots: Vec<FfiDestinationCommitRootV2>,
+    ) -> Result<(), ManifestV2DataError> {
+        let mut reply = self
+            .destination
+            .commit(FfiDestinationCommitRequestV2 {
+                job_id: encode_job_id(manifest),
+                generation: manifest.generation,
+                roots,
+            })
+            .await
+            .map_err(|error| {
+                destination_contract(format!("platform destination save failed: {error}"))
+            })?;
+        reply.roots.sort_unstable_by_key(|root| root.root_id);
+        validate_committed_roots(manifest, &self.planned_roots, &reply.roots)?;
+        *self.committed_roots.lock().map_err(|_| {
+            ManifestV2DataError::Internal("platform destination result lock is poisoned".into())
+        })? = Some(reply.roots);
+        Ok(())
+    }
 }
 
 #[async_trait]
@@ -126,25 +153,28 @@ impl ManifestV2ResultGate for PlatformDestinationGate {
         manifest: &ManifestV2,
         saved_entries: &mut [SavedEntryV2],
     ) -> Result<(), ManifestV2DataError> {
-        let planned_by_root = self
-            .planned_roots
-            .iter()
-            .map(|root| (root.root_id, root))
-            .collect::<BTreeMap<_, _>>();
         let roots = manifest
             .roots
             .iter()
             .map(|root| {
-                let planned = planned_by_root.get(&root.root_id).ok_or_else(|| {
-                    destination_contract("platform destination plan omitted a root")
-                })?;
+                let planned = self
+                    .planned_roots
+                    .get(root.root_id as usize)
+                    .filter(|planned| planned.root_id == root.root_id)
+                    .ok_or_else(|| {
+                        destination_contract("platform destination plan omitted a root")
+                    })?;
                 let saved = saved_entries
                     .get(root.root_entry_id as usize)
+                    .filter(|saved| saved.entry_id == root.root_entry_id)
                     .ok_or_else(|| destination_contract("root result is missing before save"))?;
                 let private_name = saved
                     .final_component_override
                     .as_deref()
                     .unwrap_or(root.requested_name.as_str());
+                if private_name != planned.planned_name {
+                    return Err(destination_contract("private root changed its frozen name"));
+                }
                 let entry = manifest
                     .entries
                     .get(root.root_entry_id as usize)
@@ -161,31 +191,42 @@ impl ManifestV2ResultGate for PlatformDestinationGate {
                 })
             })
             .collect::<Result<Vec<_>, ManifestV2DataError>>()?;
-        let reply = self
-            .destination
-            .commit(FfiDestinationCommitRequestV2 {
-                job_id: encode_job_id(manifest),
-                generation: manifest.generation,
-                roots,
-            })
-            .await
-            .map_err(|error| {
-                destination_contract(format!("platform destination save failed: {error}"))
-            })?;
-        validate_committed_roots(manifest, &self.planned_roots, &reply.roots)?;
-        for root in &manifest.roots {
-            let saved = reply
-                .roots
-                .iter()
-                .find(|saved| saved.root_id == root.root_id)
-                .expect("validated platform destination result contains every root");
+        self.resolve_receipt(manifest, roots).await?;
+        for (root, planned) in manifest.roots.iter().zip(&self.planned_roots) {
             saved_entries[root.root_entry_id as usize].final_component_override =
-                Some(saved.final_name.clone());
+                Some(planned.planned_name.clone());
         }
-        *self.committed_roots.lock().map_err(|_| {
-            ManifestV2DataError::Internal("platform destination result lock is poisoned".into())
-        })? = Some(reply.roots);
         Ok(())
+    }
+
+    async fn restore_results(
+        &self,
+        manifest: &ManifestV2,
+        results: &[EntryResultV2],
+    ) -> Result<(), ManifestV2DataError> {
+        if results.len() != manifest.entries.len()
+            || self.planned_roots.len() != manifest.roots.len()
+        {
+            return Err(destination_contract("platform receipt is incomplete"));
+        }
+        for (root, planned) in manifest.roots.iter().zip(&self.planned_roots) {
+            let result = results
+                .get(root.root_entry_id as usize)
+                .ok_or_else(|| destination_contract("platform receipt omitted a root"))?;
+            if result.identity.job_id != manifest.job_id
+                || result.identity.generation != manifest.generation
+                || result.entry_id != root.root_entry_id
+                || result.result != EntryResultKindV2::Saved
+                || planned.root_id != root.root_id
+                || result.final_component_override.as_deref() != Some(planned.planned_name.as_str())
+            {
+                return Err(destination_contract(
+                    "platform receipt differs from the saved result",
+                ));
+            }
+        }
+        // Commit no new roots. Only the platform journal owns public URIs.
+        self.resolve_receipt(manifest, Vec::new()).await
     }
 }
 
@@ -291,19 +332,12 @@ fn validate_committed_roots(
             "platform destination did not save every root",
         ));
     }
-    let saved_by_root = saved_roots
-        .iter()
-        .map(|root| (root.root_id, root))
-        .collect::<BTreeMap<_, _>>();
-    if saved_by_root.len() != manifest.roots.len() {
-        return Err(destination_contract(
-            "platform destination returned duplicate roots",
-        ));
-    }
-    for root in &manifest.roots {
-        let saved = saved_by_root
-            .get(&root.root_id)
-            .ok_or_else(|| destination_contract("platform destination omitted a manifest root"))?;
+    for (root, saved) in manifest.roots.iter().zip(saved_roots) {
+        if saved.root_id != root.root_id {
+            return Err(destination_contract(
+                "platform destination returned invalid root IDs",
+            ));
+        }
         let planned = planned_roots
             .get(root.root_id as usize)
             .filter(|planned| planned.root_id == root.root_id)
@@ -359,7 +393,6 @@ mod tests {
         CompressionPolicyV2, ContentDigestV2, EntryContentDigestV2, JobIdV2, ManifestEntryV2,
         ManifestRootV2, ManifestTotalsV2, SourceCompletenessV2,
     };
-    use envoix_protocol::manifest_v2_frames::EntryResultKindV2;
     use tempfile::tempdir;
 
     use super::*;
@@ -461,6 +494,70 @@ mod tests {
             saved_entries[0].final_component_override.as_deref(),
             Some("report (1).txt")
         );
+    }
+
+    #[tokio::test]
+    async fn replay_restores_platform_receipts_without_publishing_again() {
+        use envoix_protocol::manifest_v2_frames::JobGenerationV2;
+
+        let staging = tempdir().unwrap();
+        let manifest = manifest();
+        let durable = EntryResultV2 {
+            identity: JobGenerationV2 {
+                job_id: manifest.job_id,
+                generation: manifest.generation,
+            },
+            entry_id: 0,
+            result: EntryResultKindV2::Saved,
+            final_size: 1,
+            final_digest: Some(ContentDigestV2([1; 32])),
+            final_component_override: Some("report (1).txt".into()),
+        };
+        for (name, uri, accepted) in [
+            ("report (1).txt", "content://downloads/report", true),
+            ("report.txt", "content://downloads/other", false),
+            ("report (1).txt", "", false),
+        ] {
+            let mut receipt = commit(name);
+            receipt.roots[0].uri = uri.into();
+            let destination = Arc::new(RecordingDestination {
+                plan: plan("report (1).txt"),
+                commit: receipt.clone(),
+                plan_request: StdMutex::new(None),
+                commit_request: StdMutex::new(None),
+            });
+            let (_, gate) = prepare_platform_destination(
+                &manifest,
+                platform_request(staging.path().to_string_lossy().into_owned()),
+                destination.clone(),
+            )
+            .await
+            .unwrap();
+            assert!(gate.committed_roots().is_err());
+            let mut mismatched = durable.clone();
+            mismatched.final_component_override = None;
+            assert!(
+                gate.restore_results(&manifest, &[mismatched])
+                    .await
+                    .is_err()
+            );
+            assert!(destination.commit_request.lock().unwrap().is_none());
+
+            let restored = gate
+                .restore_results(&manifest, std::slice::from_ref(&durable))
+                .await;
+            assert_eq!(restored.is_ok(), accepted);
+            let lookup = destination.commit_request.lock().unwrap().take().unwrap();
+            assert!(lookup.roots.is_empty());
+            assert_eq!(lookup.job_id, encode_job_id(&manifest));
+            assert_eq!(lookup.generation, manifest.generation);
+            if accepted {
+                assert_eq!(gate.committed_roots().unwrap(), receipt.roots);
+            } else {
+                assert!(gate.committed_roots().is_err());
+            }
+            assert_eq!(staging.path().read_dir().unwrap().count(), 0);
+        }
     }
 
     #[test]

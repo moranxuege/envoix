@@ -266,6 +266,15 @@ an offer arrives after its Activity attempt was removed. Kotlin contract tests
 cover request roles and remembered generations, bounded offer projection,
 integer overflow, deferred completion, and handle ownership.
 
+On reconnect, Rust can already have durable entry results even though the
+new Android adapter has no in-memory URIs. In both data and proof replay,
+`commit` with an empty `roots` list requests the existing receipt for the
+planned job and generation. It must never create, copy, or rename a file.
+Android checks the journal and selected destination first. Rust checks the
+returned root IDs and names against the frozen plan and saved results before
+sending the proof. Public URIs stay on the receiving device. The ordinary
+commit path still requires every root.
+
 The destination adapter keeps the generated request and reply records typed
 throughout the live call. JSON is used only for its versioned crash-recovery
 journal; there is no string request API or typed-to-JSON-to-typed orchestration
