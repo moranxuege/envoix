@@ -742,11 +742,6 @@ struct MobileConnectionFlowView: View {
             synchronizeRememberedOutbox()
         }
         .onChange(of: model.send.presentationState) { state in
-            rememberedOutbox.handleSendState(
-                state,
-                workflow: workflow,
-                model: model
-            )
             if state == .delivered || state == .failed || state == .canceled {
                 workflow.refreshRememberedRooms()
                 updateRuntimeRequest()

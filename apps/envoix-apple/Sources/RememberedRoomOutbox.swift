@@ -535,10 +535,15 @@ enum RememberedRoomOutboxDeliveryCleanupPolicy {
  */
 @MainActor
 final class RememberedRoomOutboxController: ObservableObject {
+    private enum Resolution {
+        case delivered(activityID: String)
+        case needsAttention(activityID: String?, message: String)
+    }
+
     private struct ActiveDispatch {
         let entryID: String
         let offerID: String
-        var activityID: String?
+        var resolution: Resolution?
     }
 
     @Published private(set) var entries: [RememberedRoomOutboxEntry] = []
@@ -546,7 +551,6 @@ final class RememberedRoomOutboxController: ObservableObject {
 
     private let store: RememberedRoomOutboxStore
     private var activeDispatch: ActiveDispatch?
-    private var deferredTerminalSettlementActivityID: String?
     private var didReconcileLaunch = false
     private weak var model: AppModel?
     private var expiryTask: Task<Void, Never>?
@@ -585,6 +589,7 @@ final class RememberedRoomOutboxController: ObservableObject {
     func refresh() {
         guard let model, didReconcileLaunch else { return }
         do {
+            try settleResolvedDispatch(sender: model.send)
             let snapshot = try store.refreshForExpiry()
             entries = snapshot.entries
             errorMessage = nil
@@ -637,6 +642,7 @@ final class RememberedRoomOutboxController: ObservableObject {
         }
 
         let claimed: RememberedRoomOutboxEntry
+        let claimedOfferID: String
         let invitation: FfiPairingInvite
         let settings: EnvoixRuntimeSettings
         do {
@@ -645,11 +651,8 @@ final class RememberedRoomOutboxController: ObservableObject {
                 return
             }
             claimed = next
-            activeDispatch = ActiveDispatch(
-                entryID: next.id,
-                offerID: offerID,
-                activityID: nil
-            )
+            claimedOfferID = offerID
+            activeDispatch = ActiveDispatch(entryID: next.id, offerID: offerID)
             refresh()
             invitation = try makePairingInvite(
                 role: .send,
@@ -671,7 +674,7 @@ final class RememberedRoomOutboxController: ObservableObject {
         }
 
         let offer = RoomControlTransferOffer(
-            id: activeDispatch?.offerID ?? UUID().uuidString.lowercased(),
+            id: claimedOfferID,
             transferInvite: invitation.payload,
             rootNames: claimed.rootNames,
             itemCount: UInt32(clamping: claimed.itemCount),
@@ -693,114 +696,58 @@ final class RememberedRoomOutboxController: ObservableObject {
         }
     }
 
-    func handleSendState(
-        _ state: TransferActivityState?,
-        workflow: ConnectionWorkflowState,
-        model: AppModel
-    ) {
-        guard let dispatch = activeDispatch,
-              let activityID = dispatch.activityID,
-              model.send.transferActivity?.activityId == activityID,
-              let state else {
-            return
-        }
-        let senderOwnsNativeOperation =
-            model.send.ownsNativeSendOperation(activityID: activityID)
-        if TransferPresentationPolicy.isTerminal(state), senderOwnsNativeOperation {
-            deferTerminalSettlement(
-                activityID: activityID,
-                workflow: workflow,
-                model: model
+    private func finishReleasedSend(activityID: String, sender: TransferViewModel) {
+        let matches = sender.ownsActivity(activityID)
+        let owned = sender.ownsNativeSendOperation(activityID: activityID)
+        if RememberedRoomOutboxDeliveryCleanupPolicy.canFinalize(
+            state: sender.presentationState,
+            activityMatches: matches,
+            senderOwnsNativeOperation: owned
+        ) {
+            activeDispatch?.resolution = .delivered(activityID: activityID)
+        } else if !owned {
+            let canReportFailure = RememberedRoomOutboxDeliveryCleanupPolicy.canPublishNeedsAttention(
+                state: sender.presentationState,
+                activityMatches: matches,
+                senderOwnsNativeOperation: owned
             )
-            workflow.setLocalTransferActive(true)
-            return
+            activeDispatch?.resolution = .needsAttention(
+                activityID: activityID,
+                message: canReportFailure && !sender.statusText.isEmpty
+                    ? sender.statusText
+                    : "The transfer did not finish. Check the peer before retrying."
+            )
         }
-        switch state {
-        case .delivered:
-            guard RememberedRoomOutboxDeliveryCleanupPolicy.canFinalize(
-                state: state,
-                activityMatches: true,
-                senderOwnsNativeOperation: senderOwnsNativeOperation
-            ) else {
-                return
-            }
-            do {
-                let removed = try store.remove(
-                    id: dispatch.entryID,
-                    expectedActivityID: activityID
-                )
-                activeDispatch = nil
-                refresh()
-                if let removed {
-                    Task { [weak self, store] in
-                        do {
-                            try await model.send.discardQueuedRoomManifestArtifacts([removed], store: store)
-                        } catch {
-                            self?.errorMessage =
-                                "Delivery finished, but some local cache files could not be cleaned: "
-                                + error.localizedDescription
-                        }
-                    }
-                }
-            } catch {
-                activeDispatch = nil
-                publish(error)
-            }
-        case .failed, .canceled:
-            guard RememberedRoomOutboxDeliveryCleanupPolicy.canPublishNeedsAttention(
-                state: state,
-                activityMatches: true,
-                senderOwnsNativeOperation: senderOwnsNativeOperation
-            ) else {
-                return
-            }
-            do {
-                _ = try store.markNeedsAttention(
-                    id: dispatch.entryID,
-                    message: model.send.statusText.isEmpty
-                        ? "The transfer did not finish. Check the peer before retrying."
-                        : model.send.statusText,
-                    expectedActivityID: activityID
-                )
-                activeDispatch = nil
-                refresh()
-            } catch {
-                activeDispatch = nil
-                publish(error)
-            }
-        case .preparing, .pairing, .connecting, .waitingForPeer,
-             .transferring, .verifying, .saving, .waitingForReceiverSave,
-             .finalizingDelivery, .awaitingDecision, .paused:
-            break
-        }
-        workflow.setLocalTransferActive(model.send.isBusy || model.receive.isBusy)
+        refresh()
     }
 
-    private func deferTerminalSettlement(
-        activityID: String,
-        workflow: ConnectionWorkflowState,
-        model: AppModel
-    ) {
-        guard deferredTerminalSettlementActivityID == nil else { return }
-        deferredTerminalSettlementActivityID = activityID
-        model.send.afterNativeSendOperationRelease(activityID: activityID) { [
-            weak self,
-            weak workflow,
-            weak model
-        ] in
-            guard let self else { return }
-            self.deferredTerminalSettlementActivityID = nil
-            guard let model,
-                  let workflow,
-                  self.activeDispatch?.activityID == activityID else {
-                return
+    /// Keep the result until the index accepts the write. A later refresh can
+    /// finish the same attempt if file protection temporarily blocked access.
+    private func settleResolvedDispatch(sender: TransferViewModel) throws {
+        guard let dispatch = activeDispatch, let result = dispatch.resolution else { return }
+        switch result {
+        case .delivered(let activityID):
+            let removed = try store.remove(id: dispatch.entryID, expectedActivityID: activityID)
+            if let removed {
+                Task { [weak self, store] in
+                    do {
+                        try await sender.discardQueuedRoomManifestArtifacts([removed], store: store)
+                    } catch {
+                        self?.errorMessage =
+                            "Delivery finished, but some local cache files could not be cleaned: "
+                            + error.localizedDescription
+                    }
+                }
             }
-            self.handleSendState(
-                model.send.presentationState,
-                workflow: workflow,
-                model: model
+        case .needsAttention(let activityID, let message):
+            _ = try store.markNeedsAttention(
+                id: dispatch.entryID,
+                message: message,
+                expectedOfferID: activityID == nil ? dispatch.offerID : nil,
+                expectedActivityID: activityID
             )
         }
+        activeDispatch = nil
     }
 
     func retry(id: String) {
@@ -889,42 +836,25 @@ final class RememberedRoomOutboxController: ObservableObject {
             return
         }
         guard accepted else {
-            do {
-                _ = try store.markNeedsAttention(
-                    id: entry.id,
-                    message: "The peer declined the offer or the room disconnected.",
-                    expectedOfferID: activeDispatch.offerID
-                )
-                self.activeDispatch = nil
-                refresh()
-            } catch {
-                self.activeDispatch = nil
-                publish(error)
-            }
+            self.activeDispatch?.resolution = .needsAttention(
+                activityID: nil, message: "The peer declined the offer or the room disconnected."
+            )
+            refresh()
             return
         }
 
         do {
+            let offerID = activeDispatch.offerID
             let activityID = try await model.send.startQueuedRoomManifest(
                 entry,
                 roomCode: invitation.roomCode,
-                settings: settings
-            )
-            guard var current = self.activeDispatch,
-                  current.entryID == entry.id,
-                  current.offerID == activeDispatch.offerID,
-                  try store.markTransferring(
-                      id: entry.id,
-                      offerID: activeDispatch.offerID,
-                      activityID: activityID
-                  ) else {
-                _ = model.send.cancel()
-                throw RuntimeSettingsError(
-                    "The queued transfer changed before the send could start."
-                )
+                settings: settings,
+                outbox: store
+            ) { [weak self, weak workflow, weak model] activityID in
+                guard let self, let model, self.activeDispatch?.offerID == offerID else { return }
+                self.finishReleasedSend(activityID: activityID, sender: model.send)
+                workflow?.setLocalTransferActive(model.send.isBusy || model.receive.isBusy)
             }
-            current.activityID = activityID
-            self.activeDispatch = current
             workflow.captureActivity(activityID)
             _ = model.assignActivityGroup(
                 activityID: activityID,
@@ -941,22 +871,13 @@ final class RememberedRoomOutboxController: ObservableObject {
     }
 
     private func failClaimedDispatch(claimedID: String?, error: Error) {
-        guard let claimedID,
-              let dispatch = activeDispatch,
-              dispatch.entryID == claimedID else {
+        guard let claimedID, activeDispatch?.entryID == claimedID else {
             publish(error)
             return
         }
-        do {
-            _ = try store.markNeedsAttention(
-                id: claimedID,
-                message: error.localizedDescription,
-                expectedOfferID: dispatch.offerID
-            )
-        } catch {
-            errorMessage = error.localizedDescription
-        }
-        activeDispatch = nil
+        activeDispatch?.resolution = .needsAttention(
+            activityID: nil, message: error.localizedDescription
+        )
         refresh()
     }
 

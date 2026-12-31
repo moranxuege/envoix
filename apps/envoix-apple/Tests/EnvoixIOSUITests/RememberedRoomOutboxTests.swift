@@ -188,6 +188,88 @@ final class RememberedRoomOutboxTests: XCTestCase {
     }
 
     @MainActor
+    private func start(
+        _ entry: RememberedRoomOutboxEntry,
+        using sender: TransferViewModel,
+        in store: RememberedRoomOutboxStore,
+        onRelease: @escaping @MainActor (String) -> Void
+    ) async throws -> String {
+        let settings = try RuntimeSettingsProvider.make(
+            concurrentTransfers: false, language: "en",
+            serverURL: "127.0.0.1:1", relayURL: "", speedLimit: 0
+        )
+        return try await sender.startQueuedRoomManifest(
+            entry, roomCode: "fixture", settings: settings, outbox: store, onRelease: onRelease
+        )
+    }
+
+    @MainActor
+    func testQueuedSendSetupFailureDoesNotLeaveAPreparingActivity() async throws {
+        let root = temporaryDirectory()
+        let files = FileManager.default
+        defer { try? files.removeItem(at: root) }
+        let original = root.appendingPathComponent("original.txt")
+        try Data("payload".utf8).write(to: original)
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        let store = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("outbox.json"))
+        let entry = try await queue([original], using: sender, in: store)
+        let offer = try XCTUnwrap(store.claimNext(relationshipID: "room"))
+        let session = TransferCacheStore.manifestRoot(in: root)
+            .appendingPathComponent("sessions")
+            .appendingPathComponent(entry.jobID)
+        try files.removeItem(at: session)
+        try Data("occupied".utf8).write(to: session)
+        do {
+            _ = try await start(offer, using: sender, in: store) { _ in XCTFail("No native send expected") }
+            _ = sender.cancel()
+            XCTFail("A non-directory session path must stop the send")
+        } catch {
+            XCTAssertFalse(sender.isBusy)
+            XCTAssertNil(sender.transferActivity)
+        }
+        XCTAssertEqual(try Data(contentsOf: session), Data("occupied".utf8))
+        XCTAssertEqual(try store.entries(), [offer])
+    }
+
+    @MainActor
+    func testOnlyTheCurrentOfferCanStartAndCancellationReportsAfterReleaseWithoutAView() async throws {
+        let root = temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let original = root.appendingPathComponent("original.txt")
+        try Data("payload".utf8).write(to: original)
+        let sender = TransferViewModel(applicationSupportDirectory: root)
+        let store = RememberedRoomOutboxStore(fileURL: root.appendingPathComponent("outbox.json"))
+        _ = try await queue([original], using: sender, in: store)
+        let stale = try XCTUnwrap(store.claimNext(relationshipID: "room"))
+        XCTAssertTrue(try store.requeue(id: stale.id, offerID: XCTUnwrap(stale.offerID)))
+        let current = try XCTUnwrap(store.claimNext(relationshipID: "room"))
+        do {
+            _ = try await start(stale, using: sender, in: store) { _ in XCTFail("Stale offer started") }
+            _ = sender.cancel()
+            XCTFail("A previous offer cannot start this attempt")
+        } catch {
+            XCTAssertNil(sender.transferActivity)
+            XCTAssertEqual(try store.entries(), [current])
+        }
+
+        var results: [String] = []
+        let id = try await start(current, using: sender, in: store) { activityID in
+            XCTAssertFalse(sender.ownsNativeSendOperation(activityID: activityID))
+            XCTAssertEqual(sender.presentationState, .canceled)
+            results.append(activityID)
+        }
+        XCTAssertEqual(try store.entries().first?.activityID, id)
+        XCTAssertTrue(sender.cancel())
+        XCTAssertTrue(results.isEmpty)
+        for _ in 0..<100 where results.isEmpty {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(results, [id])
+        XCTAssertFalse(sender.isBusy)
+        XCTAssertEqual(try Data(contentsOf: original), Data("payload".utf8))
+    }
+
+    @MainActor
     func testReplacingAndCancelingDraftsReleaseOnlyUnqueuedJobsWithoutRelaunch() async throws {
         let root = temporaryDirectory()
         let files = FileManager.default

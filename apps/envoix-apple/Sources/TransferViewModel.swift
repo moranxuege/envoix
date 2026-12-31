@@ -739,8 +739,6 @@ final class TransferViewModel: ObservableObject {
     private var pausedByUser = false
     private var displayLanguage = "en"
     private var nativeSendOperationJobID: String?
-    private var nativeSendReleaseActions:
-        [String: [@MainActor () -> Void]] = [:]
 
     var preparedShareDraftID: UUID? {
         (preparedSelection?.sourceAccess as? ShareDraftLease)?.id
@@ -783,17 +781,6 @@ final class TransferViewModel: ObservableObject {
 
     func ownsNativeSendJob(jobID: String) -> Bool {
         nativeSendOperationJobID == jobID
-    }
-
-    func afterNativeSendOperationRelease(
-        activityID: String,
-        perform action: @escaping @MainActor () -> Void
-    ) {
-        guard nativeSendOperationActivityID == activityID else {
-            action()
-            return
-        }
-        nativeSendReleaseActions[activityID, default: []].append(action)
     }
 
     func makeTransferObserver(
@@ -1166,11 +1153,14 @@ final class TransferViewModel: ObservableObject {
     func startQueuedRoomManifest(
         _ entry: RememberedRoomOutboxEntry,
         roomCode: String,
-        settings: EnvoixRuntimeSettings
+        settings: EnvoixRuntimeSettings,
+        outbox: RememberedRoomOutboxStore,
+        onRelease: @escaping @MainActor (String) -> Void
     ) async throws -> String {
         guard activeSend == nil, activeReceive == nil, !isBusy else {
             throw RuntimeSettingsError("Another transfer is already using this device.")
         }
+        let expected = operationID
         let job = try await restoreTransferJobV2(
             storeDirectory: try jobStoreDirectory(),
             jobId: entry.jobID
@@ -1179,12 +1169,21 @@ final class TransferViewModel: ObservableObject {
         guard snapshot.jobId == entry.jobID, snapshot.state == .sealed else {
             throw RuntimeSettingsError("The queued transfer is no longer ready to send.")
         }
-        let sourceAccess = try restoreOutboxedSourceAccess(entry)
-        displayLanguage = settings.language
-        beginActivity(direction: .send, mode: .room, roomCode: roomCode)
-        guard let activityID = transferActivity?.activityId else {
-            throw RuntimeSettingsError("Cannot start a queued transfer without an activity.")
+        try Task.checkCancellation()
+        guard expected == operationID, !isBusy else {
+            throw RuntimeSettingsError("Another transfer is already using this device.")
         }
+        let sourceAccess = try restoreOutboxedSourceAccess(entry)
+        let stateDirectory = try sessionStateDirectory(jobID: entry.jobID)
+        // Finish all fallible setup and claim this exact offer before publishing
+        // an activity or starting a native sender.
+        let activityID = UUID().uuidString
+        guard let offerID = entry.offerID,
+              try outbox.markTransferring(id: entry.id, offerID: offerID, activityID: activityID) else {
+            throw RuntimeSettingsError("The queued transfer changed before the send could start.")
+        }
+        displayLanguage = settings.language
+        beginActivity(direction: .send, mode: .room, roomCode: roomCode, activityID: activityID)
         launchSend(SendOperation(
             job: job,
             jobID: entry.jobID,
@@ -1196,11 +1195,16 @@ final class TransferViewModel: ObservableObject {
                 settings: settings,
                 code: roomCode
             ),
-            stateDirectory: try sessionStateDirectory(jobID: entry.jobID),
+            stateDirectory: stateDirectory,
             sourceAccess: sourceAccess,
             nearbyWifiAwareDeviceID: nil,
             rememberPersistence: nil
-        ))
+        )) { [weak self] in
+            // A queued retry owns its sealed job and negotiates a fresh invite.
+            // Keeping the previous one-shot operation would block the retry.
+            if self?.ownsActivity(activityID) == true { self?.activeSend = nil }
+            onRelease(activityID)
+        }
         return activityID
     }
 
@@ -1818,7 +1822,10 @@ final class TransferViewModel: ObservableObject {
         ))
     }
 
-    private func launchSend(_ operation: SendOperation) {
+    private func launchSend(
+        _ operation: SendOperation,
+        afterRelease: (@MainActor () -> Void)? = nil
+    ) {
         guard nativeSendOperationActivityID == nil,
               let activityID = transferActivity?.activityId else {
             handleFailed("The previous send is still finishing.")
@@ -1845,7 +1852,10 @@ final class TransferViewModel: ObservableObject {
         let credentialVault = RememberedCredentialVault(operation.rememberPersistence)
         task = Task { @MainActor [weak self] in
             guard let self else { return }
-            defer { finishNativeSendOperation(activityID: activityID) }
+            defer {
+                finishNativeSendOperation(activityID: activityID)
+                afterRelease?()
+            }
             guard
                   isCurrentOperation(expectedOperationID, activityID: activityID) else { return }
             do {
@@ -1926,8 +1936,6 @@ final class TransferViewModel: ObservableObject {
         guard nativeSendOperationActivityID == activityID else { return }
         nativeSendOperationJobID = nil
         nativeSendOperationActivityID = nil
-        let actions = nativeSendReleaseActions.removeValue(forKey: activityID) ?? []
-        actions.forEach { $0() }
     }
 
     private func startReceive(
@@ -2300,14 +2308,14 @@ final class TransferViewModel: ObservableObject {
     private func beginActivity(
         direction: FfiTransferDirection,
         mode: FfiTransferMode,
-        roomCode: String?
+        roomCode: String?,
+        activityID: String = UUID().uuidString
     ) {
         task?.cancel()
         task = nil
         cancellation?.cancel()
         cancelPendingNearbyHybridDestination()
         operationID = UUID()
-        let activityID = UUID().uuidString
         transferActivity = TransferActivityRecord(
             activityId: activityID,
             direction: direction,
